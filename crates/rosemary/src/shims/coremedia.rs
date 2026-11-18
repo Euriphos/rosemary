@@ -188,6 +188,35 @@ fn image_size(symbol: &str, ctx: &mut RegisterContext, _mem: &mut dyn GuestMemor
     Ok(())
 }
 
+/// `CGRect CMVideoFormatDescriptionGetCleanAperture(
+/// CMVideoFormatDescriptionRef videoDesc, Boolean originIsAtTopLeft)`.
+///
+/// A 32-byte `CGRect` uses a hidden return buffer in the guest SysV ABI. The
+/// host call is expressed with its real return type so Rust applies the host
+/// ABI, and the value is then written into the guest's buffer.
+fn clean_aperture(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    type Rect = coremedia::format_description::Rect;
+    // SAFETY: the declaration from CMFormatDescription.h.
+    let f = unsafe { entry::<extern "C" fn(u64, u8) -> Rect>(symbol)? };
+    let rect = f(ctx.rsi, ctx.rdx as u8);
+    let buffer = ctx.rdi;
+    if buffer == 0 {
+        return Err(super::bad_pointer(symbol, 0));
+    }
+    for (index, value) in [rect.x, rect.y, rect.width, rect.height]
+        .into_iter()
+        .enumerate()
+    {
+        mem.write_u64(buffer + index as u64 * 8, value.to_bits(), symbol)?;
+    }
+    ctx.rax = buffer;
+    Ok(())
+}
+
 /// `CAFrameRateRange`: three `float`s, which SysV returns two in `xmm0` and one
 /// in `xmm1`, and AAPCS64 in `s0`-`s2`.
 #[repr(C)]
@@ -328,6 +357,9 @@ pub fn shim_for(name: &str) -> Option<Shim> {
         }
         "CVImageBufferGetEncodedSize" => bind!("CVImageBufferGetEncodedSize" => image_size),
         "CVImageBufferGetDisplaySize" => bind!("CVImageBufferGetDisplaySize" => image_size),
+        "CMVideoFormatDescriptionGetCleanAperture" => {
+            bind!("CMVideoFormatDescriptionGetCleanAperture" => clean_aperture)
+        }
         "CAFrameRateRangeMake" => bind!("CAFrameRateRangeMake" => frame_rate_range_make),
         _ => return None,
     })
@@ -372,6 +404,12 @@ mod tests {
         ] {
             assert!(shim_for(name).is_some(), "{name}");
         }
+    }
+
+    #[test]
+    fn clean_aperture_uses_the_guest_struct_return_shim() {
+        assert_eq!(size_of::<coremedia::format_description::Rect>(), 32);
+        assert!(shim_for("CMVideoFormatDescriptionGetCleanAperture").is_some());
     }
 
     /// Twelve bytes and three members, which is what makes the SysV return

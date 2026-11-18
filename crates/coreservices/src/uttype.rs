@@ -45,8 +45,23 @@ const CONFORMS: &[(&str, &[&str])] = &[
     ("public.url", &["public.data"]),
     ("public.file-url", &["public.url"]),
     ("public.text", &["public.data", "public.content"]),
+    ("public.case-insensitive-text", &["public.text"]),
+    (
+        "public.filename-extension",
+        &["public.case-insensitive-text"],
+    ),
+    ("public.mime-type", &["public.case-insensitive-text"]),
+    ("com.apple.nspboard-type", &["public.text"]),
+    ("com.apple.ostype", &["public.text"]),
+    ("com.apple.device-model-code", &["public.text"]),
+    ("public.bluetooth-vendor-product-id", &["public.text"]),
     ("public.plain-text", &["public.text"]),
     ("public.utf8-plain-text", &["public.plain-text"]),
+    ("public.delimited-values-text", &["public.text"]),
+    (
+        "public.tab-separated-values-text",
+        &["public.plain-text", "public.delimited-values-text"],
+    ),
     ("public.html", &["public.text"]),
     ("public.rtf", &["public.text"]),
     ("public.json", &["public.text"]),
@@ -59,6 +74,10 @@ const CONFORMS: &[(&str, &[&str])] = &[
     ("com.compuserve.gif", &["public.image"]),
     ("com.microsoft.bmp", &["public.image"]),
     ("public.composite-content", &["public.content"]),
+    (
+        "com.adobe.postscript",
+        &["public.data", "public.composite-content"],
+    ),
     (
         "com.adobe.pdf",
         &["public.data", "public.composite-content"],
@@ -125,10 +144,7 @@ fn class() -> &'static Class {
 }
 
 fn is_declared(identifier: &str) -> bool {
-    CONFORMS.iter().any(|(id, _)| *id == identifier)
-        || corefoundation::uti::TYPES
-            .iter()
-            .any(|row| row.0 == identifier)
+    CONFORMS.iter().any(|(id, _)| *id == identifier) || crate::uti::declares(identifier)
 }
 
 /// The one object for `identifier`, made on first use and never freed.
@@ -181,11 +197,25 @@ unsafe fn text(text: Id) -> Option<String> {
 
 /// Whether `identifier` is `other` or reaches it through [`CONFORMS`].
 pub(crate) fn conforms(identifier: &str, other: &str) -> bool {
-    identifier == other
-        || CONFORMS
-            .iter()
-            .find(|(id, _)| *id == identifier)
-            .is_some_and(|(_, parents)| parents.iter().any(|parent| conforms(parent, other)))
+    let mut pending = vec![identifier.to_ascii_lowercase()];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(identifier) = pending.pop() {
+        if identifier.eq_ignore_ascii_case(other) {
+            return true;
+        }
+        if !visited.insert(identifier.clone()) {
+            continue;
+        }
+        if let Some((_, parents)) = CONFORMS.iter().find(|(id, _)| *id == identifier) {
+            pending.extend(parents.iter().map(|parent| (*parent).to_owned()));
+        }
+        pending.extend(
+            crate::uti::parents(&identifier)
+                .into_iter()
+                .map(|parent| parent.to_ascii_lowercase()),
+        );
+    }
+    false
 }
 
 unsafe extern "C" fn type_with_identifier(_class: Id, _sel: Sel, identifier: Id) -> Id {
@@ -196,14 +226,14 @@ unsafe extern "C" fn type_with_identifier(_class: Id, _sel: Sel, identifier: Id)
 unsafe extern "C" fn type_with_extension(_class: Id, _sel: Sel, extension: Id) -> Id {
     // SAFETY: an `NSString` or nil.
     unsafe { text(extension) }
-        .and_then(|tag| crate::uti::identifier_for(crate::uti::FILENAME_EXTENSION, &tag))
+        .and_then(|tag| crate::uti::identifier_for(crate::uti::FILENAME_EXTENSION, &tag, None))
         .map_or(std::ptr::null_mut(), |id| lookup(&id))
 }
 
 unsafe extern "C" fn type_with_mime_type(_class: Id, _sel: Sel, mime: Id) -> Id {
     // SAFETY: an `NSString` or nil.
     unsafe { text(mime) }
-        .and_then(|tag| crate::uti::identifier_for(crate::uti::MIME_TYPE, &tag))
+        .and_then(|tag| crate::uti::identifier_for(crate::uti::MIME_TYPE, &tag, None))
         .map_or(std::ptr::null_mut(), |id| lookup(&id))
 }
 
@@ -367,6 +397,11 @@ mod tests {
         assert!(conforms("com.apple.application-bundle", "com.apple.bundle"));
         assert!(conforms("com.apple.application-bundle", "public.directory"));
         assert!(conforms("public.file-url", "public.data"));
+        assert!(conforms(
+            "public.utf8-tab-separated-values-text",
+            "public.delimited-values-text"
+        ));
+        assert!(conforms("com.adobe.encapsulated-postscript", "public.data"));
         assert!(!conforms("public.directory", "public.data"));
         assert!(!conforms("public.bundle", "com.apple.application-bundle"));
     }

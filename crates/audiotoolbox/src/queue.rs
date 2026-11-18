@@ -7,8 +7,10 @@
 //! named. SDL 3's own CoreAudio backend is the program this was written for,
 //! and its callback only needs to be serialized, which SDL's thread is.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 const SUCCESS: i32 = 0;
@@ -23,6 +25,10 @@ const INVALID_PROPERTY: i32 = -66684;
 const CANNOT_START: i32 = -66681;
 /// `kAudioQueueErr_InvalidDevice`.
 const INVALID_DEVICE: i32 = -66680;
+/// `kAudioQueueErr_InvalidRunState`.
+const INVALID_RUN_STATE: i32 = -66678;
+/// `kAudioQueueErr_EnqueueDuringReset`.
+const ENQUEUE_DURING_RESET: i32 = -66632;
 /// `kAudioFormatUnsupportedDataFormatError`, `'fmt?'`.
 const UNSUPPORTED_FORMAT: i32 = i32::from_be_bytes(*b"fmt?");
 
@@ -112,25 +118,53 @@ fn sdl_spec(format: &Format) -> Option<sdl3::AudioSpec> {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Playback {
+    Stopped,
+    Running,
+    Paused,
+    Draining,
+}
+
+#[derive(Clone, Copy)]
+enum StreamAction {
+    Resume,
+    Pause,
+    Stop,
+    Destroy,
+}
+
+struct StreamCommand {
+    action: StreamAction,
+    generation: u64,
+    reply: Option<Sender<i32>>,
+}
+
 struct Queue {
     callback: OutputCallback,
     user_data: *mut c_void,
-    stream: sdl3::AudioStream,
+    commands: Sender<StreamCommand>,
     /// Every buffer allocated on this queue, freed with it.
     buffers: Vec<*mut Buffer>,
-    /// Buffers waiting for the device, in the order they were enqueued.
     enqueued: VecDeque<*mut Buffer>,
-    running: bool,
+    playback: Playback,
+    generation: u64,
+    feed_enabled: bool,
+    callback_active: bool,
+    /// The SDL callback can finish a drain after the public handle closes.
+    disposed: bool,
 }
 
-// SAFETY: the stream is SDL's handle, the buffers are this module's own
-// allocations, and the callback is a host-callable pointer; all are behind the
-// queue's mutex.
+// SAFETY: all buffer and callback state is protected by the queue's mutex.
 unsafe impl Send for Queue {}
 
 static QUEUES: Mutex<Vec<(usize, Arc<Mutex<Queue>>)>> = Mutex::new(Vec::new());
 
-fn queue_for(handle: *mut c_void) -> Option<Arc<Mutex<Queue>>> {
+thread_local! {
+    static IN_AUDIO_CALLBACK: Cell<bool> = const { Cell::new(false) };
+}
+
+fn queue_for_any(handle: *mut c_void) -> Option<Arc<Mutex<Queue>>> {
     QUEUES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -139,8 +173,115 @@ fn queue_for(handle: *mut c_void) -> Option<Arc<Mutex<Queue>>> {
         .map(|(_, q)| Arc::clone(q))
 }
 
-fn lock(queue: &Mutex<Queue>) -> std::sync::MutexGuard<'_, Queue> {
-    queue.lock().unwrap_or_else(|e| e.into_inner())
+fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Queue {
+    fn change_playback(&mut self, playback: Playback) {
+        self.generation = self.generation.wrapping_add(1);
+        self.playback = playback;
+    }
+
+    fn command(&self, action: StreamAction, reply: Option<Sender<i32>>) -> i32 {
+        match self.commands.send(StreamCommand {
+            action,
+            generation: self.generation,
+            reply,
+        }) {
+            Ok(()) => SUCCESS,
+            Err(_) => INVALID_DEVICE,
+        }
+    }
+
+    fn end_drain(&mut self) {
+        self.change_playback(Playback::Stopped);
+        self.feed_enabled = false;
+        self.enqueued.clear();
+        self.command(
+            if self.disposed {
+                StreamAction::Destroy
+            } else {
+                StreamAction::Pause
+            },
+            None,
+        );
+    }
+}
+
+/// The sole owner of SDL device operations. It may wait for SDL to finish a
+/// callback, so the callback submits commands without waiting for replies.
+fn control_stream(
+    queue: Arc<Mutex<Queue>>,
+    stream: sdl3::AudioStream,
+    commands: Receiver<StreamCommand>,
+) {
+    while let Ok(StreamCommand {
+        action,
+        generation,
+        reply,
+    }) = commands.recv()
+    {
+        let (status, destroyed) = match action {
+            StreamAction::Resume => {
+                // SAFETY: the controller owns the device and has not destroyed it.
+                let resumed = unsafe { sdl3::audio::resume(stream) };
+                let mut q = lock(&queue);
+                let current = q.generation == generation;
+                if resumed {
+                    // A failed or superseded resume cannot authorize feed.
+                    if current {
+                        q.feed_enabled = true;
+                    }
+                    (SUCCESS, false)
+                } else {
+                    if current {
+                        if q.playback == Playback::Draining {
+                            q.end_drain();
+                        } else {
+                            q.change_playback(Playback::Stopped);
+                            q.feed_enabled = false;
+                        }
+                    }
+                    (CANNOT_START, false)
+                }
+            }
+            StreamAction::Pause | StreamAction::Stop => {
+                // SAFETY: this is the live stream owned by the controller.
+                unsafe {
+                    sdl3::audio::pause(stream);
+                    if matches!(action, StreamAction::Stop) {
+                        sdl3::audio::clear(stream);
+                    }
+                }
+                (SUCCESS, false)
+            }
+            StreamAction::Destroy => {
+                let handle = Arc::as_ptr(&queue) as usize;
+                QUEUES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|(key, _)| *key != handle);
+                // SDL finishes any active feed before releasing the stream.
+                unsafe { sdl3::audio::destroy(stream) };
+                let buffers = std::mem::take(&mut lock(&queue).buffers);
+                for buffer in buffers {
+                    unsafe { free_buffer(buffer) };
+                }
+                (SUCCESS, true)
+            }
+        };
+        if let Some(reply) = reply {
+            let _ = reply.send(status);
+        }
+        if destroyed {
+            return;
+        }
+    }
+}
+
+fn in_callback() -> bool {
+    IN_AUDIO_CALLBACK.get()
 }
 
 /// SDL's stream callback: hand it enqueued buffers until it has what it asked
@@ -155,36 +296,51 @@ unsafe extern "C" fn feed(
     additional: i32,
     _total: i32,
 ) {
-    let Some(queue) = queue_for(userdata) else {
+    let Some(queue) = queue_for_any(userdata) else {
         return;
     };
     let mut wanted = additional.max(0) as usize;
     while wanted > 0 {
         let (buffer, callback, user_data) = {
             let mut q = lock(&queue);
-            if !q.running {
+            if !q.feed_enabled {
                 return;
             }
-            // Nothing enqueued is an underrun, and SDL plays silence for it.
             let Some(buffer) = q.enqueued.pop_front() else {
+                if q.playback == Playback::Draining {
+                    let generation = q.generation;
+                    drop(q);
+                    // This runs on SDL's stream callback, with no queue lock.
+                    // Flushing lets a converter deliver its final samples.
+                    let empty = unsafe {
+                        sdl3::audio::flush(stream);
+                        sdl3::audio::queued(stream) <= 0
+                    };
+                    if empty {
+                        let mut q = lock(&queue);
+                        if q.generation == generation {
+                            q.end_drain();
+                        }
+                    }
+                }
                 return;
             };
+            q.callback_active = true;
             (buffer, q.callback, q.user_data)
         };
-        // SAFETY: an allocation of this module's, live until the queue is
-        // disposed, which destroys this stream - and so waits for this call -
-        // first.
+        // SAFETY: the buffer stays allocated through the active callback.
         let bytes = unsafe {
             let b = &*buffer;
             std::slice::from_raw_parts(b.data as *const u8, b.byte_size as usize)
         };
-        // SAFETY: the stream this callback was registered on.
         unsafe { sdl3::audio::put(stream, bytes) };
         wanted = wanted.saturating_sub(bytes.len());
-        // The callback re-enqueues, which takes the queue's lock: not held here.
+
         let _darwin = darwin::tls::DarwinThread::enter();
-        // SAFETY: the program's callback, with the arguments it registered.
-        unsafe { callback(user_data, userdata, buffer) };
+        let previous = IN_AUDIO_CALLBACK.replace(true);
+        darwin::call_as_darwin!(unsafe { callback(user_data, userdata, buffer) });
+        IN_AUDIO_CALLBACK.set(previous);
+        lock(&queue).callback_active = false;
     }
 }
 
@@ -215,21 +371,35 @@ pub unsafe extern "C" fn AudioQueueNewOutput(
         );
         return UNSUPPORTED_FORMAT;
     };
+    let (commands, receiver) = mpsc::channel();
     let queue = Arc::new(Mutex::new(Queue {
         callback,
         user_data,
-        stream: std::ptr::null_mut(),
+        commands,
         buffers: Vec::new(),
         enqueued: VecDeque::new(),
-        running: false,
+        playback: Playback::Stopped,
+        generation: 0,
+        feed_enabled: false,
+        callback_active: false,
+        disposed: false,
     }));
     let handle = Arc::as_ptr(&queue) as *mut c_void;
-    // SAFETY: `feed` has the callback's prototype; `handle` is a registry key
-    // that `AudioQueueDispose` retires only after destroying the stream.
+    // SAFETY: SDL opens the stream paused; the handle is registered before start.
     let Some(stream) = (unsafe { sdl3::audio::open_playback(spec, Some(feed), handle) }) else {
         return INVALID_DEVICE;
     };
-    lock(&queue).stream = stream;
+    let open_queue = Arc::clone(&queue);
+    let address = stream as usize;
+    if std::thread::Builder::new()
+        .name("AudioQueue device".into())
+        .spawn(move || control_stream(open_queue, address as sdl3::AudioStream, receiver))
+        .is_err()
+    {
+        // SAFETY: the stream is still paused and there is no controller.
+        unsafe { sdl3::audio::destroy(stream) };
+        return INVALID_DEVICE;
+    }
     QUEUES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -266,10 +436,11 @@ pub unsafe extern "C" fn AudioQueueAllocateBuffer(
     capacity: u32,
     out: *mut *mut Buffer,
 ) -> i32 {
-    let Some(queue) = queue_for(handle) else {
+    let Some(queue) = queue_for_any(handle) else {
         return PARAM_ERR;
     };
-    if out.is_null() {
+    let mut q = lock(&queue);
+    if q.disposed || out.is_null() {
         return PARAM_ERR;
     }
     let data = Box::into_raw(vec![0u8; capacity as usize].into_boxed_slice()) as *mut u8;
@@ -282,7 +453,7 @@ pub unsafe extern "C" fn AudioQueueAllocateBuffer(
         packet_descriptions: std::ptr::null_mut(),
         packet_description_count: 0,
     }));
-    lock(&queue).buffers.push(buffer);
+    q.buffers.push(buffer);
     unsafe { *out = buffer };
     SUCCESS
 }
@@ -299,10 +470,16 @@ unsafe fn free_buffer(buffer: *mut Buffer) {
 
 /// `OSStatus AudioQueueFreeBuffer(AudioQueueRef, AudioQueueBufferRef)`
 pub unsafe extern "C" fn AudioQueueFreeBuffer(handle: *mut c_void, buffer: *mut Buffer) -> i32 {
-    let Some(queue) = queue_for(handle) else {
+    let Some(queue) = queue_for_any(handle) else {
         return PARAM_ERR;
     };
     let mut q = lock(&queue);
+    if q.disposed {
+        return PARAM_ERR;
+    }
+    if q.playback != Playback::Stopped || q.callback_active {
+        return INVALID_RUN_STATE;
+    }
     let Some(index) = q.buffers.iter().position(|b| *b == buffer) else {
         return INVALID_BUFFER;
     };
@@ -322,12 +499,18 @@ pub unsafe extern "C" fn AudioQueueEnqueueBuffer(
     _packet_count: u32,
     _packets: *const c_void,
 ) -> i32 {
-    let Some(queue) = queue_for(handle) else {
+    let Some(queue) = queue_for_any(handle) else {
         return PARAM_ERR;
     };
     let mut q = lock(&queue);
+    if q.disposed {
+        return PARAM_ERR;
+    }
     if !q.buffers.contains(&buffer) {
         return INVALID_BUFFER;
+    }
+    if q.playback == Playback::Draining {
+        return ENQUEUE_DURING_RESET;
     }
     // SAFETY: one of this queue's buffers.
     let b = unsafe { &*buffer };
@@ -341,80 +524,99 @@ pub unsafe extern "C" fn AudioQueueEnqueueBuffer(
     SUCCESS
 }
 
-/// `OSStatus AudioQueueStart(AudioQueueRef, const AudioTimeStamp *)`
-pub unsafe extern "C" fn AudioQueueStart(handle: *mut c_void, _start: *const c_void) -> i32 {
-    let Some(queue) = queue_for(handle) else {
+/// Submit a control operation in the same order as its state transition.
+/// Guest callbacks cannot wait for a worker that may be waiting on SDL.
+fn control(
+    handle: *mut c_void,
+    immediate: bool,
+    transition: impl FnOnce(&mut Queue) -> Result<Option<StreamAction>, i32>,
+) -> i32 {
+    let Some(queue) = queue_for_any(handle) else {
         return PARAM_ERR;
     };
     let mut q = lock(&queue);
-    q.running = true;
-    // SAFETY: the queue's own stream.
-    match unsafe { sdl3::audio::resume(q.stream) } {
-        true => SUCCESS,
-        false => {
-            q.running = false;
-            CANNOT_START
-        }
+    if q.disposed {
+        return PARAM_ERR;
     }
+    let action = match transition(&mut q) {
+        Ok(Some(action)) => action,
+        Ok(None) => return SUCCESS,
+        Err(error) => return error,
+    };
+    if !immediate || in_callback() {
+        return q.command(action, None);
+    }
+    let (reply, status) = mpsc::channel();
+    let sent = q.command(action, Some(reply));
+    drop(q);
+    match sent {
+        SUCCESS => status.recv().unwrap_or(INVALID_DEVICE),
+        error => error,
+    }
+}
+
+/// `OSStatus AudioQueueStart(AudioQueueRef, const AudioTimeStamp *)`
+pub unsafe extern "C" fn AudioQueueStart(handle: *mut c_void, _start: *const c_void) -> i32 {
+    control(handle, true, |q| {
+        q.change_playback(Playback::Running);
+        q.feed_enabled = false;
+        Ok(Some(StreamAction::Resume))
+    })
 }
 
 /// `OSStatus AudioQueuePause(AudioQueueRef)`
 pub unsafe extern "C" fn AudioQueuePause(handle: *mut c_void) -> i32 {
-    let Some(queue) = queue_for(handle) else {
-        return PARAM_ERR;
-    };
-    let mut q = lock(&queue);
-    q.running = false;
-    unsafe { sdl3::audio::pause(q.stream) };
-    SUCCESS
+    control(handle, true, |q| {
+        if q.playback == Playback::Stopped {
+            return Ok(None);
+        }
+        q.change_playback(Playback::Paused);
+        q.feed_enabled = false;
+        Ok(Some(StreamAction::Pause))
+    })
 }
 
-/// `OSStatus AudioQueueStop(AudioQueueRef, Boolean inImmediate)`
-///
-/// FIXME (ACCURACY): a deferred stop should play what is enqueued first; both
-/// stop at once and drop it, which only shortens the tail of what was playing.
-pub unsafe extern "C" fn AudioQueueStop(handle: *mut c_void, _immediate: u8) -> i32 {
-    let Some(queue) = queue_for(handle) else {
-        return PARAM_ERR;
-    };
-    let mut q = lock(&queue);
-    q.running = false;
-    q.enqueued.clear();
-    unsafe {
-        sdl3::audio::pause(q.stream);
-        sdl3::audio::clear(q.stream);
-    }
-    SUCCESS
+fn drain(queue: &mut Queue) -> Option<StreamAction> {
+    queue.change_playback(Playback::Draining);
+    // Enqueue is refused in this state, so only the buffers already present
+    // and SDL's converter tail remain eligible for playback.
+    (!queue.feed_enabled).then_some(StreamAction::Resume)
+}
+
+/// `OSStatus AudioQueueStop(AudioQueueRef, Boolean inImmediate)`.
+pub unsafe extern "C" fn AudioQueueStop(handle: *mut c_void, immediate: u8) -> i32 {
+    control(handle, immediate != 0, |q| {
+        if q.playback == Playback::Stopped {
+            return Err(INVALID_RUN_STATE);
+        }
+        if immediate == 0 {
+            return Ok(drain(q));
+        }
+        q.change_playback(Playback::Stopped);
+        q.feed_enabled = false;
+        q.enqueued.clear();
+        Ok(Some(StreamAction::Stop))
+    })
 }
 
 /// `OSStatus AudioQueueFlush(AudioQueueRef)`. A flush pushes a codec's
 /// remaining frames out; linear PCM has none held back.
 pub unsafe extern "C" fn AudioQueueFlush(handle: *mut c_void) -> i32 {
-    match queue_for(handle) {
-        Some(_) => SUCCESS,
-        None => PARAM_ERR,
-    }
+    control(handle, false, |_| Ok(None))
 }
 
-/// `OSStatus AudioQueueDispose(AudioQueueRef, Boolean inImmediate)`
-pub unsafe extern "C" fn AudioQueueDispose(handle: *mut c_void, _immediate: u8) -> i32 {
-    let queue = {
-        let mut queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(index) = queues.iter().position(|(h, _)| *h == handle as usize) else {
-            return PARAM_ERR;
-        };
-        queues.remove(index).1
-    };
-    let stream = std::mem::replace(&mut lock(&queue).stream, std::ptr::null_mut());
-    // Without the queue's lock: destroying waits for a running `feed`, whose
-    // callback may be enqueueing.
-    unsafe { sdl3::audio::destroy(stream) };
-    let mut q = lock(&queue);
-    q.enqueued.clear();
-    for buffer in std::mem::take(&mut q.buffers) {
-        unsafe { free_buffer(buffer) };
-    }
-    SUCCESS
+/// `OSStatus AudioQueueDispose(AudioQueueRef, Boolean inImmediate)`.
+pub unsafe extern "C" fn AudioQueueDispose(handle: *mut c_void, immediate: u8) -> i32 {
+    control(handle, immediate != 0, |q| {
+        q.disposed = true;
+        if immediate == 0 && q.playback != Playback::Stopped {
+            return Ok(drain(q));
+        }
+        q.change_playback(Playback::Stopped);
+        q.feed_enabled = false;
+        q.enqueued.clear();
+        Ok(Some(StreamAction::Destroy))
+    })
 }
 
 /// `OSStatus AudioQueueSetProperty(AudioQueueRef, AudioQueuePropertyID, const
@@ -429,7 +631,7 @@ pub unsafe extern "C" fn AudioQueueSetProperty(
     _data: *const c_void,
     _size: u32,
 ) -> i32 {
-    if queue_for(handle).is_none() {
+    if queue_for_any(handle).is_none_or(|queue| lock(&queue).disposed) {
         return PARAM_ERR;
     }
     let status = match id {
@@ -512,5 +714,121 @@ mod tests {
             ..interleaved(IS_FLOAT, 32, 2)
         };
         assert!(sdl_spec(&aac).is_none());
+    }
+
+    struct CallbackGate {
+        entered: Sender<()>,
+        release: Mutex<Receiver<()>>,
+    }
+
+    unsafe extern "C" fn hold_callback(
+        user_data: *mut c_void,
+        _queue: *mut c_void,
+        _buffer: *mut Buffer,
+    ) {
+        // SAFETY: the test owns the gate until the callback has returned.
+        let gate = unsafe { &*user_data.cast::<CallbackGate>() };
+        let _ = gate.entered.send(());
+        let _ = lock(&gate.release).recv_timeout(std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn deferred_stop_and_dispose_return_while_sdl_is_in_an_output_callback() {
+        const CHILD: &str = "ROSEMARY_AUDIOQUEUE_CALLBACK_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "queue::tests::deferred_stop_and_dispose_return_while_sdl_is_in_an_output_callback",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("SDL_AUDIO_DRIVER", "dummy")
+                .env("SDL_AUDIODRIVER", "dummy")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        if !sdl3::available() {
+            eprintln!("SDL3 unavailable, skipping AudioQueue callback exercise");
+            return;
+        }
+
+        let timeout = std::time::Duration::from_secs(3);
+        for dispose in [false, true] {
+            let (entered, in_callback) = mpsc::channel();
+            let (release_callback, release) = mpsc::channel();
+            let gate = Box::into_raw(Box::new(CallbackGate {
+                entered,
+                release: Mutex::new(release),
+            }));
+            let mut queue = std::ptr::null_mut();
+            let mut buffer = std::ptr::null_mut();
+            unsafe {
+                assert_eq!(
+                    AudioQueueNewOutput(
+                        &interleaved(IS_SIGNED_INTEGER, 16, 2),
+                        Some(hold_callback),
+                        gate.cast(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        0,
+                        &mut queue,
+                    ),
+                    SUCCESS
+                );
+                assert_eq!(AudioQueueAllocateBuffer(queue, 4096, &mut buffer), SUCCESS);
+                (*buffer).byte_size = 4096;
+                assert_eq!(
+                    AudioQueueEnqueueBuffer(queue, buffer, 0, std::ptr::null()),
+                    SUCCESS
+                );
+                assert_eq!(AudioQueueStart(queue, std::ptr::null()), SUCCESS);
+            }
+            in_callback
+                .recv_timeout(timeout)
+                .expect("live SDL callback");
+            let (finished, returned) = mpsc::channel();
+            let handle = queue as usize;
+            std::thread::spawn(move || {
+                let status = unsafe {
+                    if dispose {
+                        AudioQueueDispose(handle as *mut c_void, 0)
+                    } else {
+                        AudioQueueStop(handle as *mut c_void, 0)
+                    }
+                };
+                let _ = finished.send(status);
+            });
+            let status = returned.recv_timeout(timeout);
+            if status == Ok(SUCCESS) {
+                let expected = if dispose {
+                    PARAM_ERR
+                } else {
+                    ENQUEUE_DURING_RESET
+                };
+                assert_eq!(
+                    unsafe { AudioQueueEnqueueBuffer(queue, buffer, 0, std::ptr::null()) },
+                    expected
+                );
+            }
+            release_callback.send(()).unwrap();
+            assert_eq!(status, Ok(SUCCESS), "asynchronous control waited for SDL");
+
+            let start = std::time::Instant::now();
+            while queue_for_any(queue)
+                .is_some_and(|q| dispose || lock(&q).playback != Playback::Stopped)
+            {
+                assert!(start.elapsed() < timeout, "SDL never completed the drain");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if !dispose {
+                assert_eq!(unsafe { AudioQueueFreeBuffer(queue, buffer) }, SUCCESS);
+                assert_eq!(unsafe { AudioQueueDispose(queue, 1) }, SUCCESS);
+            }
+            // SAFETY: the callback was released and finished before the drain.
+            unsafe { drop(Box::from_raw(gate)) };
+        }
     }
 }

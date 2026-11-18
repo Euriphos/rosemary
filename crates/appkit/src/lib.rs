@@ -667,11 +667,7 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ),
     // Dragged files arrive as this type; the guest compares pasteboard types to it.
     ("_kUTTypeFileURL", "public.file-url"),
-    // SDL's clipboard offers text under this type and maps MIME types through
-    // the tag class. Both are CoreServices' but compared only as strings.
     ("_kUTTypeUTF8PlainText", "public.utf8-plain-text"),
-    ("_kUTTagClassMIMEType", "public.mime-type"),
-    ("_kUTTagClassFilenameExtension", "public.filename-extension"),
     // CoreGraphics names, passed back in as colour space names and as an
     // options key that is free to be ignored.
     (

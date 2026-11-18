@@ -652,6 +652,19 @@ pub unsafe extern "C" fn IORegisterForSystemPower(
     ROOT_POWER_DOMAIN
 }
 
+/// `IOReturn IODeregisterForSystemPower(io_object_t *notifier)`.
+pub unsafe extern "C" fn IODeregisterForSystemPower(notifier: *mut IoObject) -> IOReturn {
+    if !notifier.is_null() {
+        // SAFETY: the caller's in/out notifier handle.
+        let object = unsafe { notifier.read() };
+        if object != 0 {
+            unsafe { IOObjectRelease(object) };
+            unsafe { notifier.write(0) };
+        }
+    }
+    SUCCESS
+}
+
 /// `IOReturn IOAllowPowerChange(io_connect_t, intptr_t)` and
 /// `IOCancelPowerChange`: answers to a notification that never comes.
 pub unsafe extern "C" fn IOAllowPowerChange(
@@ -661,6 +674,15 @@ pub unsafe extern "C" fn IOAllowPowerChange(
     SUCCESS
 }
 
+/// `void IONotificationPortSetDispatchQueue(IONotificationPortRef, dispatch_queue_t)`.
+///
+/// FIXME (ACCURACY): the builtin port has no Mach event source to schedule.
+pub unsafe extern "C" fn IONotificationPortSetDispatchQueue(
+    _port: *mut c_void,
+    _queue: *mut c_void,
+) {
+}
+
 /// `mach_port_t IONotificationPortGetMachPort(IONotificationPortRef)`.
 ///
 /// `MACH_PORT_NULL`. A port from `darwin::mach` would be one nothing ever sends
@@ -668,6 +690,54 @@ pub unsafe extern "C" fn IOAllowPowerChange(
 /// cannot receive - which is the same nothing, arrived at more expensively.
 pub unsafe extern "C" fn IONotificationPortGetMachPort(_port: *mut c_void) -> u32 {
     0
+}
+
+/// `kern_return_t IOServiceAddInterestNotification(port, service, interestType,
+/// callback, refcon, io_object_t *)`.
+///
+/// Refused until notification ports can carry service events.
+pub unsafe extern "C" fn IOServiceAddInterestNotification(
+    _port: *mut c_void,
+    _service: IoObject,
+    _interest_type: *const c_char,
+    _callback: *const c_void,
+    _refcon: *mut c_void,
+    notification: *mut IoObject,
+) -> KernReturn {
+    if !notification.is_null() {
+        // SAFETY: an out parameter the caller sized.
+        unsafe { notification.write(0) };
+    }
+    UNSUPPORTED
+}
+
+#[cfg(test)]
+#[test]
+fn unsupported_interest_registration_has_no_notifier() {
+    unsafe extern "C" fn on_interest(
+        _refcon: *mut c_void,
+        _service: IoObject,
+        _message_type: u32,
+        _message: *mut c_void,
+    ) {
+    }
+    let mut notifier = u32::MAX;
+    unsafe {
+        let port = IONotificationPortCreate(0);
+        assert_eq!(
+            IOServiceAddInterestNotification(
+                port,
+                ROOT_POWER_DOMAIN,
+                c"IOGeneralInterest".as_ptr(),
+                on_interest as *const c_void,
+                std::ptr::null_mut(),
+                &mut notifier,
+            ),
+            UNSUPPORTED
+        );
+        IONotificationPortDestroy(port);
+    }
+    assert_eq!(notifier, 0);
 }
 
 /// `kern_return_t IOServiceAddMatchingNotification(port, type, matching,
@@ -751,7 +821,9 @@ exports::exports! {
         "IONotificationPortCreate" => IONotificationPortCreate,
         "IONotificationPortDestroy" => IONotificationPortDestroy,
         "IONotificationPortGetMachPort" => IONotificationPortGetMachPort,
+        "IONotificationPortSetDispatchQueue" => IONotificationPortSetDispatchQueue,
         "IOServiceAddMatchingNotification" => IOServiceAddMatchingNotification,
+        "IOServiceAddInterestNotification" => IOServiceAddInterestNotification,
         "IODispatchCalloutFromMessage" => IODispatchCalloutFromMessage,
         "IONotificationPortGetRunLoopSource" => IONotificationPortGetRunLoopSource,
         // `IOMainPort` is the same call under the name macOS 12 gave it.
@@ -763,6 +835,7 @@ exports::exports! {
         "IOCreatePlugInInterfaceForService" => IOCreatePlugInInterfaceForService,
         "IODestroyPlugInInterface" => IODestroyPlugInInterface,
         "IORegisterForSystemPower" => IORegisterForSystemPower,
+        "IODeregisterForSystemPower" => IODeregisterForSystemPower,
         "IOAllowPowerChange" | "IOCancelPowerChange" => IOAllowPowerChange,
     }
 }

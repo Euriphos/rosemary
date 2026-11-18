@@ -1572,6 +1572,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // An `IOPMAssertionID` is a `uint32_t`; the timeout in the middle of the
     // creation call is a `CFTimeInterval`, a `double`, and it is the only
     // floating-point argument in IOKit's whole surface here.
+    sig!("IOPMAssertionCreate", I32, P, U32, P),
+    sig!("IOPMAssertionCreateWithName", I32, P, U32, P, P),
     sig!(
         "IOPMAssertionCreateWithDescription",
         I32,
@@ -1595,6 +1597,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `IONotificationPortRef` is opaque, and the run-loop source it vends is
     // what puts the notification on the application's own run loop.
     sig!("IONotificationPortGetRunLoopSource", P, P),
+    sig!("IONotificationPortSetDispatchQueue", V, P, P),
     sig!("IONotificationPortDestroy", V, P),
     // The power-source family is pure CoreFoundation: an opaque blob, a list
     // over it, and a dictionary per source. Every one is a `CFTypeRef`.
@@ -1624,6 +1627,17 @@ pub static SIGNATURES: &[FunctionAbi] = &[
         I32,
         P,
         P,
+        P,
+        P,
+        P,
+        P
+    ),
+    cbsig!(
+        [3],
+        "IOServiceAddInterestNotification",
+        I32,
+        P,
+        U32,
         P,
         P,
         P,
