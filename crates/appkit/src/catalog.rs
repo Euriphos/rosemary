@@ -376,16 +376,99 @@ pub fn of_bundle(root: &Path) -> Option<Arc<Catalog>> {
     catalog
 }
 
+/// CoreUI's physical color table uses a 132-byte name key and twelve-byte values.
+struct PhysicalColors(HashMap<Vec<u8>, [u8; 12]>);
+
+impl PhysicalColors {
+    fn parse(data: &[u8]) -> Option<Self> {
+        let bom = Bom::parse(data)?;
+        let header = bom.block(*bom.vars.get("CARHEADER")?)?;
+        let swapped = match header.get(..4)? {
+            b"RATC" => false,
+            b"CTAR" => true,
+            _ => return None,
+        };
+        let mut colors = HashMap::new();
+        for (key, value) in bom.tree("COLORS")? {
+            if key.len() != 132 || value.len() != 12 {
+                continue;
+            }
+            if key[..4] != [0; 4] {
+                continue;
+            }
+            let key = &key[4..];
+            let end = key.iter().position(|b| *b == 0).unwrap_or(key.len());
+            let mut value: [u8; 12] = value.try_into().ok()?;
+            if swapped {
+                for word in value.as_chunks_mut::<4>().0 {
+                    word.reverse();
+                }
+            }
+            colors.insert(key[..end].to_vec(), value);
+        }
+        Some(Self(colors))
+    }
+
+    fn color(&self, name: &[u8]) -> Option<[f64; 4]> {
+        let end = name
+            .iter()
+            .position(|b| *b == 0)
+            .unwrap_or(name.len())
+            .min(127);
+        let value = self.0.get(&name[..end])?;
+        // CopyCustomColorCore maps the packed BGRA quad into an sRGB CGColor.
+        Some([
+            value[10] as f64 / 255.0,
+            value[9] as f64 / 255.0,
+            value[8] as f64 / 255.0,
+            value[11] as f64 / 255.0,
+        ])
+    }
+}
+
+pub(crate) fn system_color(name: &[u8], dark: bool) -> Option<[f64; 4]> {
+    type Cache = HashMap<PathBuf, Option<Arc<PhysicalColors>>>;
+    static LOADED: Mutex<Option<Cache>> = Mutex::new(None);
+    let files: &[&str] = if dark {
+        &["DarkAqua.car", "SystemAppearance.car"]
+    } else {
+        &["SystemAppearance.car"]
+    };
+    for file in files {
+        let guest = format!(
+            "/System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/{file}"
+        );
+        let path = prefix::ns::host_path(&guest);
+        let catalog = {
+            let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+            let loaded = loaded.get_or_insert_default();
+            loaded
+                .entry(path.clone())
+                .or_insert_with(|| {
+                    std::fs::read(&path)
+                        .ok()
+                        .and_then(|data| PhysicalColors::parse(&data))
+                        .map(Arc::new)
+                })
+                .clone()
+        };
+        if let Some(value) = catalog.and_then(|colors| colors.color(name)) {
+            return Some(value);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn be(v: u32) -> [u8; 4] {
         v.to_be_bytes()
     }
 
-    /// A store holding one colour asset, laid out as `actool` lays one out.
-    fn store(components: &[f64]) -> Vec<u8> {
+    /// A colour rendition's payload.
+    fn color_bytes(components: &[f64]) -> Vec<u8> {
         let mut payload = b"RLOC".to_vec();
         payload.extend(1u32.to_le_bytes());
         payload.extend(0u32.to_le_bytes());
@@ -393,11 +476,27 @@ mod tests {
         for c in components {
             payload.extend(c.to_le_bytes());
         }
-        store_of(LAYOUT_COLOR, b"\0\0\0\0", &payload)
+        payload
     }
 
-    /// A store holding one asset named `Tint` of one rendition.
+    fn store(components: &[f64]) -> Vec<u8> {
+        store_of(LAYOUT_COLOR, b"\0\0\0\0", &color_bytes(components))
+    }
+
+    pub(crate) fn store_with_dark(light: &[f64], dark: &[f64]) -> Vec<u8> {
+        store_variants(
+            LAYOUT_COLOR,
+            b"\0\0\0\0",
+            &color_bytes(light),
+            Some(&color_bytes(dark)),
+        )
+    }
+
     fn store_of(layout: u16, format: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        store_variants(layout, format, payload, None)
+    }
+
+    fn store_variants(layout: u16, format: &[u8; 4], light: &[u8], dark: Option<&[u8]>) -> Vec<u8> {
         let mut blocks: Vec<Vec<u8>> = vec![Vec::new()];
         let mut add = |b: Vec<u8>| {
             blocks.push(b);
@@ -417,37 +516,50 @@ mod tests {
         let facet_value = add(facet);
         let facet_key = add(b"Tint".to_vec());
 
-        let mut rendition = b"ISTC".to_vec();
-        rendition.resize(PIXEL_FORMAT_AT, 0);
-        rendition.extend(format);
-        rendition.resize(LAYOUT_AT, 0);
-        rendition.extend(layout.to_le_bytes());
-        rendition.resize(HEADER_LENGTH, 0);
-        rendition.extend(payload);
-        let rendition_value = add(rendition);
-        let mut key = 0u16.to_le_bytes().to_vec();
-        key.extend(42u16.to_le_bytes());
-        let rendition_key = add(key);
+        let mut rendition_pairs = Vec::new();
+        for (appearance, components) in [(0u16, light), (1u16, dark.unwrap_or(light))] {
+            if appearance == 1 && dark.is_none() {
+                continue;
+            }
+            let mut rendition = b"ISTC".to_vec();
+            rendition.resize(PIXEL_FORMAT_AT, 0);
+            rendition.extend(format);
+            rendition.resize(LAYOUT_AT, 0);
+            rendition.extend(layout.to_le_bytes());
+            rendition.resize(HEADER_LENGTH, 0);
+            rendition.extend(components);
+            let value = add(rendition);
+            let mut key = appearance.to_le_bytes().to_vec();
+            key.extend(42u16.to_le_bytes());
+            rendition_pairs.push((add(key), value));
+        }
 
-        // A tree of one leaf holding one pair.
-        let mut tree = |key: u32, value: u32| {
+        let appearance_pair = dark.map(|_| {
+            let key = add(b"DarkAqua".to_vec());
+            let value = add(1u16.to_le_bytes().to_vec());
+            (key, value)
+        });
+        let mut tree = |pairs: &[(u32, u32)]| {
             let mut leaf = 1u16.to_be_bytes().to_vec();
-            leaf.extend(1u16.to_be_bytes());
+            leaf.extend((pairs.len() as u16).to_be_bytes());
             leaf.extend(be(0));
             leaf.extend(be(0));
-            leaf.extend(be(value));
-            leaf.extend(be(key));
+            for (key, value) in pairs {
+                leaf.extend(be(*value));
+                leaf.extend(be(*key));
+            }
             let leaf = add(leaf);
             let mut head = b"tree".to_vec();
             head.extend(be(1));
             head.extend(be(leaf));
             head.extend(be(4096));
-            head.extend(be(1));
+            head.extend(be(pairs.len() as u32));
             head.push(0);
             add(head)
         };
-        let facets = tree(facet_key, facet_value);
-        let renditions = tree(rendition_key, rendition_value);
+        let facets = tree(&[(facet_key, facet_value)]);
+        let renditions = tree(&rendition_pairs);
+        let appearance = appearance_pair.map(|pair| tree(&[pair]));
 
         let mut out = b"BOMStore".to_vec();
         out.extend(be(1));
@@ -464,11 +576,14 @@ mod tests {
             out.extend(be(*len));
         }
         let vars = out.len() as u32;
-        let names = [
+        let mut names = vec![
             ("KEYFORMAT", keyformat),
             ("FACETKEYS", facets),
             ("RENDITIONS", renditions),
         ];
+        if let Some(appearance) = appearance {
+            names.push(("APPEARANCEKEYS", appearance));
+        }
         out.extend(be(names.len() as u32));
         for (name, block) in names {
             out.extend(be(block));
@@ -511,6 +626,72 @@ mod tests {
         assert!(refused.contains("deepmap2"), "{refused}");
     }
 
+    fn physical_store(swapped: bool) -> Vec<u8> {
+        let mut blocks: Vec<Vec<u8>> = vec![Vec::new()];
+        let mut add = |block: Vec<u8>| {
+            blocks.push(block);
+            blocks.len() as u32 - 1
+        };
+        let header = add(if swapped {
+            b"CTAR".to_vec()
+        } else {
+            b"RATC".to_vec()
+        });
+        let mut key = vec![0; 132];
+        key[4..9].copy_from_slice(b"Probe");
+        let key = add(key);
+        let normalized = [1, 2, 3, 4, 5, 6, 7, 8, 0x10, 0x20, 0x30, 0x40];
+        let value = add(match swapped {
+            false => normalized.to_vec(),
+            true => normalized
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|word| word.iter().rev().copied())
+                .collect(),
+        });
+        let mut leaf = 1u16.to_be_bytes().to_vec();
+        leaf.extend(1u16.to_be_bytes());
+        leaf.extend(be(0));
+        leaf.extend(be(0));
+        leaf.extend(be(value));
+        leaf.extend(be(key));
+        let leaf = add(leaf);
+        let mut tree = b"tree".to_vec();
+        tree.extend(be(1));
+        tree.extend(be(leaf));
+        tree.extend(be(4096));
+        tree.extend(be(1));
+        tree.push(0);
+        let colors = add(tree);
+
+        let mut out = b"BOMStore".to_vec();
+        out.extend(be(1));
+        out.resize(256, 0);
+        let mut addresses = Vec::new();
+        for block in &blocks {
+            addresses.push((out.len() as u32, block.len() as u32));
+            out.extend(block);
+        }
+        let index = out.len() as u32;
+        out.extend(be(addresses.len() as u32));
+        for (at, length) in addresses {
+            out.extend(be(at));
+            out.extend(be(length));
+        }
+        let vars = out.len() as u32;
+        out.extend(be(2));
+        for (name, block) in [("CARHEADER", header), ("COLORS", colors)] {
+            out.extend(be(block));
+            out.push(name.len() as u8);
+            out.extend(name.as_bytes());
+        }
+        out[12..16].copy_from_slice(&be(blocks.len() as u32));
+        out[16..20].copy_from_slice(&be(index));
+        out[24..28].copy_from_slice(&be(vars));
+        out
+    }
+
     #[test]
     fn reads_a_colour_asset() {
         let catalog = Catalog::parse(&store(&[0.25, 0.5, 0.75, 1.0])).expect("a catalog");
@@ -523,6 +704,20 @@ mod tests {
     fn a_grey_colour_asset_has_equal_components() {
         let catalog = Catalog::parse(&store(&[0.5, 0.25])).expect("a catalog");
         assert_eq!(catalog.color("Tint", false), Some([0.5, 0.5, 0.5, 0.25]));
+    }
+
+    #[test]
+    fn physical_colors_normalize_each_word_of_a_byte_swapped_store() {
+        let expected = [
+            0x30 as f64 / 255.0,
+            0x20 as f64 / 255.0,
+            0x10 as f64 / 255.0,
+            0x40 as f64 / 255.0,
+        ];
+        for swapped in [false, true] {
+            let colors = PhysicalColors::parse(&physical_store(swapped)).expect("physical colors");
+            assert_eq!(colors.color(b"Probe"), Some(expected));
+        }
     }
 
     #[test]

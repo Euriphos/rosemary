@@ -74,7 +74,7 @@ impl Matrix {
         }
     }
 
-    fn inverse(&self) -> Option<Matrix> {
+    pub(crate) fn inverse(&self) -> Option<Matrix> {
         let det = self.m11 * self.m22 - self.m12 * self.m21;
         if det.abs() < f64::EPSILON {
             return None;
@@ -120,10 +120,14 @@ fn new_transform(matrix: Matrix) -> Id {
     object
 }
 
-unsafe extern "C" fn transform(_class: Id, _sel: Sel) -> Id {
+pub(crate) fn identity() -> Id {
     let object = new_transform(Matrix::IDENTITY);
     // SAFETY: a fresh convenience-constructor result.
     unsafe { corefoundation::api::CFAutorelease(object as corefoundation::base::CFTypeRef) as Id }
+}
+
+unsafe extern "C" fn transform(_class: Id, _sel: Sel) -> Id {
+    identity()
 }
 
 unsafe extern "C" fn init(receiver: Id, _sel: Sel) -> Id {

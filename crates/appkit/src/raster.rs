@@ -6,6 +6,11 @@ pub struct Bitmap {
     pub pixels: Vec<u8>,
 }
 
+pub(crate) struct Decoded {
+    pub bitmap: Bitmap,
+    pub icc_profile: Option<Vec<u8>>,
+}
+
 impl std::fmt::Debug for Bitmap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -40,21 +45,106 @@ pub const TYPE_IDENTIFIERS: &[&str] = &[
     "com.apple.icns",
 ];
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Format {
+    Bmp = 1,
+    Tiff,
+    Png,
+    Icns,
+}
+
+impl Format {
+    pub(crate) fn from_type_identifier(identifier: &[u8]) -> Option<Self> {
+        match identifier {
+            b"com.microsoft.bmp" => Some(Self::Bmp),
+            b"public.tiff" => Some(Self::Tiff),
+            b"public.png" => Some(Self::Png),
+            b"com.apple.icns" => Some(Self::Icns),
+            _ => None,
+        }
+    }
+}
+
+fn matches_header(format: Format, bytes: &[u8]) -> bool {
+    if bytes.len() < 5 {
+        return false;
+    }
+    match format {
+        Format::Bmp => {
+            if bytes.len() < 18 || !bytes.starts_with(b"BM") {
+                return false;
+            }
+            let Some(header) = le32(bytes, 14) else {
+                return false;
+            };
+            matches!(header, 12 | 16 | 40 | 52 | 56 | 64 | 108 | 124)
+                && le32(bytes, 10).is_some_and(|offset| offset >= header + 14)
+        }
+        Format::Tiff => {
+            if bytes.len() < 46 {
+                return false;
+            }
+            let little = matches!(&bytes[..4], b"II*\0" | b"II+\0")
+                && (&bytes[..4] != b"II*\0" || &bytes[8..12] != b"CR\x02\0");
+            let big = matches!(&bytes[..4], b"MM\0*" | b"MM\0+")
+                && (&bytes[..4] != b"MM\0*" || &bytes[8..12] != b"\xba\xb0\xac\xbb");
+            little || big
+        }
+        Format::Png => bytes.len() >= 10 && bytes.starts_with(PNG_SIGNATURE),
+        Format::Icns => bytes.starts_with(b"icns"),
+    }
+}
+
+/// Reader selection precedes decoding, including its minimum probe lengths.
+pub(crate) fn identify(bytes: &[u8]) -> Option<Format> {
+    [Format::Bmp, Format::Tiff, Format::Png, Format::Icns]
+        .into_iter()
+        .find(|format| matches_header(*format, bytes))
+}
+
+pub(crate) fn identify_with_hint(
+    bytes: &[u8],
+    hint: Option<Format>,
+    fail_on_mismatch: bool,
+) -> Option<Format> {
+    if let Some(hint) = hint {
+        if matches_header(hint, bytes) {
+            return Some(hint);
+        }
+        if fail_on_mismatch {
+            return None;
+        }
+    }
+    identify(bytes)
+}
+
 /// Decode whatever `bytes` is, or `None` for a container this cannot read.
 pub fn decode(bytes: &[u8]) -> Option<Bitmap> {
-    if bytes.starts_with(b"BM") {
-        return bmp(bytes);
-    }
-    if bytes.starts_with(b"II") || bytes.starts_with(b"MM") {
-        return tiff(bytes);
-    }
-    if bytes.starts_with(PNG_SIGNATURE) {
-        return png(bytes);
-    }
-    if bytes.starts_with(b"icns") {
-        return icns(bytes);
-    }
-    None
+    Some(decode_profiled(bytes)?.bitmap)
+}
+
+pub(crate) fn decode_profiled(bytes: &[u8]) -> Option<Decoded> {
+    decode_as_profiled(bytes, identify(bytes)?)
+}
+
+pub(crate) fn decode_as_profiled(bytes: &[u8], format: Format) -> Option<Decoded> {
+    let bitmap = match format {
+        Format::Bmp => bmp(bytes),
+        Format::Tiff => tiff(bytes),
+        Format::Png => png(bytes),
+        Format::Icns => icns(bytes),
+    }?;
+    let icc_profile = match format {
+        Format::Bmp => bmp_profile(bytes),
+        Format::Tiff => tiff_profile(bytes),
+        Format::Png => png_profile(bytes),
+        Format::Icns => icns_profile(bytes),
+    };
+    Some(Decoded {
+        bitmap,
+        icc_profile,
+    })
 }
 
 fn le16(bytes: &[u8], at: usize) -> Option<u16> {
@@ -120,6 +210,25 @@ fn bmp(bytes: &[u8]) -> Option<Bitmap> {
     Some(out)
 }
 
+fn bmp_profile(bytes: &[u8]) -> Option<Vec<u8>> {
+    const V5_HEADER_SIZE: u32 = 124;
+    const PROFILE_EMBEDDED: u32 = 0x4d42_4544;
+    const COLOR_SPACE_OFFSET: usize = 56;
+    const PROFILE_DATA_OFFSET: usize = 112;
+    const PROFILE_SIZE_OFFSET: usize = 116;
+    const FILE_HEADER_SIZE: usize = 14;
+
+    if le32(bytes, FILE_HEADER_SIZE)? != V5_HEADER_SIZE
+        || le32(bytes, FILE_HEADER_SIZE + COLOR_SPACE_OFFSET)? != PROFILE_EMBEDDED
+    {
+        return None;
+    }
+    let offset = le32(bytes, FILE_HEADER_SIZE + PROFILE_DATA_OFFSET)? as usize;
+    let length = le32(bytes, FILE_HEADER_SIZE + PROFILE_SIZE_OFFSET)? as usize;
+    let start = FILE_HEADER_SIZE.checked_add(offset)?;
+    Some(bytes.get(start..start.checked_add(length)?)?.to_vec())
+}
+
 /// The TIFF tags this module writes and reads.
 mod tag {
     pub const WIDTH: u16 = 256;
@@ -133,9 +242,12 @@ mod tag {
     pub const STRIP_BYTE_COUNTS: u16 = 279;
     pub const PLANAR_CONFIGURATION: u16 = 284;
     pub const EXTRA_SAMPLES: u16 = 338;
+    pub const ICC_PROFILE: u16 = 34675;
 
+    pub const TYPE_BYTE: u16 = 1;
     pub const TYPE_SHORT: u16 = 3;
     pub const TYPE_LONG: u16 = 4;
+    pub const TYPE_UNDEFINED: u16 = 7;
 }
 
 /// `bitmap` as an uncompressed little-endian RGBA TIFF.
@@ -271,6 +383,31 @@ fn tiff(bytes: &[u8]) -> Option<Bitmap> {
         }
     }
     Some(out)
+}
+
+fn tiff_profile(bytes: &[u8]) -> Option<Vec<u8>> {
+    if !bytes.starts_with(b"II") || le16(bytes, 2)? != 42 {
+        return None;
+    }
+    let ifd = le32(bytes, 4)? as usize;
+    let count = le16(bytes, ifd)? as usize;
+    for index in 0..count {
+        let at = ifd.checked_add(2 + index.checked_mul(12)?)?;
+        if le16(bytes, at)? != tag::ICC_PROFILE {
+            continue;
+        }
+        let kind = le16(bytes, at + 2)?;
+        if !matches!(kind, tag::TYPE_BYTE | tag::TYPE_UNDEFINED) {
+            return None;
+        }
+        let length = le32(bytes, at + 4)? as usize;
+        let start = match length <= 4 {
+            true => at + 8,
+            false => le32(bytes, at + 8)? as usize,
+        };
+        return Some(bytes.get(start..start.checked_add(length)?)?.to_vec());
+    }
+    None
 }
 
 // zlib's one-shot inflate: the same copy of the library the guest's own zlib
@@ -500,6 +637,37 @@ fn png(bytes: &[u8]) -> Option<Bitmap> {
     Some(out)
 }
 
+fn png_profile(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut colour = None;
+    let mut compressed = None;
+    let mut at = PNG_SIGNATURE.len();
+    while at.checked_add(8)? <= bytes.len() {
+        let length = be32(bytes, at)? as usize;
+        let kind = bytes.get(at + 4..at + 8)?;
+        let end = (at + 8).checked_add(length)?;
+        let data = bytes.get(at + 8..end)?;
+        match kind {
+            b"IHDR" => colour = data.get(9).copied(),
+            b"iCCP" => {
+                let separator = data.iter().position(|byte| *byte == 0)?;
+                if !(1..=79).contains(&separator) || data.get(separator + 1) != Some(&0) {
+                    return None;
+                }
+                compressed = Some(data.get(separator + 2..)?);
+            }
+            b"IEND" => break,
+            _ => {}
+        }
+        at = end.checked_add(4)?;
+    }
+    let profile = inflate(compressed?)?;
+    let model = crate::icc::model(&profile)?;
+    match (colour?, model) {
+        (0 | 4, crate::icc::Model::Gray) | (2 | 3 | 6, crate::icc::Model::Rgb) => Some(profile),
+        _ => None,
+    }
+}
+
 /// Undo one row's filter, given the row above it already undone.
 ///
 /// The filters predict from the byte to the left, the byte above and the byte
@@ -586,19 +754,19 @@ enum Rep<'a> {
 
 /// The `.icns` representation nearest [`ICON_SIDE_LIMIT`] from below, or the
 /// smallest one when every entry is larger.
-fn icns(bytes: &[u8]) -> Option<Bitmap> {
+fn icns_representations(bytes: &[u8]) -> Option<Vec<(u32, Rep<'_>)>> {
     let mut entries: Vec<([u8; 4], &[u8])> = Vec::new();
-    let mut at = 8;
-    while at + 8 <= bytes.len() {
+    let mut at: usize = 8;
+    while at.checked_add(8)? <= bytes.len() {
         let kind: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
         let length = be32(bytes, at + 4)? as usize;
         if length < 8 {
             break;
         }
-        if let Some(data) = bytes.get(at + 8..at + length) {
+        if let Some(data) = bytes.get(at + 8..at.checked_add(length)?) {
             entries.push((kind, data));
         }
-        at += length;
+        at = at.checked_add(length)?;
     }
     let entry = |wanted: &[u8; 4]| {
         entries
@@ -633,13 +801,23 @@ fn icns(bytes: &[u8]) -> Option<Bitmap> {
             reps.push((*side, Rep::Argb(planes, *side)));
         }
     }
+    Some(reps)
+}
 
-    let best = reps
-        .iter()
-        .filter(|(side, _)| *side <= ICON_SIDE_LIMIT)
-        .max_by_key(|(side, _)| *side)
-        .or_else(|| reps.iter().min_by_key(|(side, _)| *side))?;
-    match &best.1 {
+fn best_representation<'a, 'b>(reps: &'a [(u32, Rep<'b>)]) -> Option<&'a Rep<'b>> {
+    Some(
+        &reps
+            .iter()
+            .filter(|(side, _)| *side <= ICON_SIDE_LIMIT)
+            .max_by_key(|(side, _)| *side)
+            .or_else(|| reps.iter().min_by_key(|(side, _)| *side))?
+            .1,
+    )
+}
+
+fn icns(bytes: &[u8]) -> Option<Bitmap> {
+    let reps = icns_representations(bytes)?;
+    match best_representation(&reps)? {
         Rep::Png(data) => png(data),
         Rep::Classic {
             data,
@@ -648,6 +826,14 @@ fn icns(bytes: &[u8]) -> Option<Bitmap> {
             leading_header,
         } => classic(data, *mask, *side, *leading_header),
         Rep::Argb(data, side) => argb(data, *side),
+    }
+}
+
+fn icns_profile(bytes: &[u8]) -> Option<Vec<u8>> {
+    let reps = icns_representations(bytes)?;
+    match best_representation(&reps)? {
+        Rep::Png(data) => png_profile(data),
+        Rep::Classic { .. } | Rep::Argb(..) => None,
     }
 }
 
@@ -824,6 +1010,25 @@ mod tests {
         file
     }
 
+    fn profiled_png(width: u32, height: u32, profile: &[u8]) -> Vec<u8> {
+        let mut header = width.to_be_bytes().to_vec();
+        header.extend_from_slice(&height.to_be_bytes());
+        header.extend_from_slice(&[8, 2, 0, 0, 0]);
+        let mut icc = b"profile\0\0".to_vec();
+        icc.extend_from_slice(&stored(profile));
+        let mut rows = vec![0; (width as usize * 3 + 1) * height as usize];
+        if rows.len() >= 4 {
+            rows[1..4].copy_from_slice(&[1, 2, 3]);
+        }
+
+        let mut file = PNG_SIGNATURE.to_vec();
+        file.extend_from_slice(&chunk(b"IHDR", &header));
+        file.extend_from_slice(&chunk(b"iCCP", &icc));
+        file.extend_from_slice(&chunk(b"IDAT", &stored(&rows)));
+        file.extend_from_slice(&chunk(b"IEND", &[]));
+        file
+    }
+
     /// The unfiltering is the whole of a PNG decoder that can be wrong without
     /// failing, so the two rows here are filtered differently: `Sub` predicts
     /// from the pixel to the left and `Up` from the row above.
@@ -848,6 +1053,52 @@ mod tests {
     fn a_png_without_alpha_is_opaque() {
         let decoded = decode(&png_file(1, 1, 2, &[0, 1, 2, 3])).expect("an RGB PNG");
         assert_eq!(&decoded.pixels[..], &[1, 2, 3, 0xff]);
+    }
+
+    #[test]
+    fn png_iccp_is_inflated_and_bound_to_the_decoded_pixels() {
+        let profile = crate::icc::srgb_profile();
+        let decoded = decode_profiled(&profiled_png(1, 1, &profile)).expect("profiled PNG");
+        assert_eq!(decoded.icc_profile.as_deref(), Some(profile.as_slice()));
+        assert_eq!(decoded.bitmap.pixels, [1, 2, 3, 0xff]);
+
+        let mut gray = profile;
+        gray[16..20].copy_from_slice(b"GRAY");
+        let decoded = decode_profiled(&profiled_png(1, 1, &gray)).expect("RGB pixels");
+        assert_eq!(decoded.icc_profile, None);
+    }
+
+    #[test]
+    fn tiff_and_bitmap_v5_profile_offsets_follow_their_container_headers() {
+        let profile = crate::icc::srgb_profile();
+
+        let ifd = 8usize;
+        let profile_at = ifd + 2 + 12 + 4;
+        let mut tiff = b"II".to_vec();
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&(ifd as u32).to_le_bytes());
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&tag::ICC_PROFILE.to_le_bytes());
+        tiff.extend_from_slice(&tag::TYPE_UNDEFINED.to_le_bytes());
+        tiff.extend_from_slice(&(profile.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&(profile_at as u32).to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(&profile);
+        assert_eq!(tiff_profile(&tiff).as_deref(), Some(profile.as_slice()));
+
+        const FILE_HEADER: usize = 14;
+        const V5_HEADER: usize = 124;
+        let profile_offset = V5_HEADER + 4;
+        let mut bmp = vec![0; FILE_HEADER + profile_offset + profile.len()];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[FILE_HEADER..FILE_HEADER + 4].copy_from_slice(&(V5_HEADER as u32).to_le_bytes());
+        bmp[FILE_HEADER + 56..FILE_HEADER + 60].copy_from_slice(&0x4d42_4544u32.to_le_bytes());
+        bmp[FILE_HEADER + 112..FILE_HEADER + 116]
+            .copy_from_slice(&(profile_offset as u32).to_le_bytes());
+        bmp[FILE_HEADER + 116..FILE_HEADER + 120]
+            .copy_from_slice(&(profile.len() as u32).to_le_bytes());
+        bmp[FILE_HEADER + profile_offset..].copy_from_slice(&profile);
+        assert_eq!(bmp_profile(&bmp).as_deref(), Some(profile.as_slice()));
     }
 
     /// Sixteen-bit samples are rounded to eight bits, as drawing them into
@@ -931,6 +1182,16 @@ mod tests {
         let decoded =
             decode(&icns_file(&[(b"ic11", small), (b"ic10", large)])).expect("an icns of two PNGs");
         assert_eq!(decoded.width, 32);
+    }
+
+    #[test]
+    fn icns_keeps_the_profile_of_the_representation_it_selects() {
+        let profile = crate::icc::srgb_profile();
+        let selected = profiled_png(32, 32, &profile);
+        let too_large = png_file(1024, 1024, 6, &[]);
+        let decoded = decode_profiled(&icns_file(&[(b"ic11", selected), (b"ic10", too_large)]))
+            .expect("profiled icns");
+        assert_eq!(decoded.icc_profile.as_deref(), Some(profile.as_slice()));
     }
 
     /// A compression this module cannot read is declined rather than read as if

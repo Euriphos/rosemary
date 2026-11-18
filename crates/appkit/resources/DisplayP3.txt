@@ -1,0 +1,10 @@
+Display P3 ICC profile
+
+Generated with Little CMS using the primaries, D65 white point and transfer
+curve from Apple's Display P3 encoding specification in the ICC registry.
+https://registry.color.org/rgb-registry/displayp3
+
+ICC v4.3, CC0 1.0. The profile uses a parametric curve and a chromatically
+adapted matrix. Its timestamp is set to the specification's publication date.
+
+SHA-256: 9831e8fd604d4a3ae5d0543ea73b49f79d3c6155dad1d1493060006ff2757a4d

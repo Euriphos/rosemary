@@ -54,8 +54,12 @@ pub struct View {
     /// from [`PLACEMENT_SHIFT`] up.
     layer_backing: usize,
     /// `-setBoundsOrigin:`: where the view's own coordinates start, which is
-    /// how a clip view scrolls its document. The bounds' size is the frame's.
+    /// how a clip view scrolls its document.
     bounds_origin: NSPoint,
+    /// Frame points per bounds unit. Zero is the untouched identity default.
+    bounds_scale: NSSize,
+    /// Batch the selector calls made by `-setBounds:` into one visible update.
+    bounds_update_depth: usize,
 }
 
 /// The bits of [`View::layer_backing`]: the view asked for a layer, and the
@@ -2094,12 +2098,34 @@ fn y_from_superview(frame: NSRect, flipped: bool, outer_flipped: bool, y: f64) -
     }
 }
 
+fn bounds_scale(view: Id) -> NSSize {
+    let scale = view_of(view).bounds_scale;
+    NSSize {
+        width: if scale.width == 0.0 { 1.0 } else { scale.width },
+        height: if scale.height == 0.0 {
+            1.0
+        } else {
+            scale.height
+        },
+    }
+}
+
+fn bounds_size(view: Id) -> NSSize {
+    let frame = view_of(view).frame.size;
+    let scale = bounds_scale(view);
+    NSSize {
+        width: frame.width / scale.width,
+        height: frame.height / scale.height,
+    }
+}
+
 /// A point in `view`'s coordinates, in its superview's.
 fn to_superview(view: Id, point: NSPoint) -> NSPoint {
+    let scale = bounds_scale(view);
     let v = view_of(view);
     let local = NSPoint {
-        x: point.x - v.bounds_origin.x,
-        y: point.y - v.bounds_origin.y,
+        x: (point.x - v.bounds_origin.x) * scale.width,
+        y: (point.y - v.bounds_origin.y) * scale.height,
     };
     NSPoint {
         x: local.x + v.frame.origin.x,
@@ -2109,10 +2135,12 @@ fn to_superview(view: Id, point: NSPoint) -> NSPoint {
 
 /// A point in `view`'s superview's coordinates, in the view's own.
 fn from_superview(view: Id, point: NSPoint) -> NSPoint {
+    let scale = bounds_scale(view);
     let v = view_of(view);
     NSPoint {
-        x: point.x - v.frame.origin.x + v.bounds_origin.x,
+        x: (point.x - v.frame.origin.x) / scale.width + v.bounds_origin.x,
         y: y_from_superview(v.frame, is_flipped(view), is_flipped(v.superview), point.y)
+            / scale.height
             + v.bounds_origin.y,
     }
 }
@@ -2175,21 +2203,19 @@ fn rect_between(rect: NSRect, map: impl Fn(NSPoint) -> NSPoint) -> NSRect {
 /// A view's bounds in its window's base coordinates.
 pub fn rect_in_window(view: Id) -> NSRect {
     let bounds = match is_view(view) {
-        true => NSRect {
-            origin: view_of(view).bounds_origin,
-            size: view_of(view).frame.size,
-        },
+        true => bounds_of(view),
         false => NSRect::default(),
     };
     rect_between(bounds, |point| point_to_window(view, point))
 }
 
-/// Where a view's subviews' frames are measured from: its bounds origin, which
-/// a clip view moves to scroll.
-pub(crate) fn bounds_origin_of(view: Id) -> NSPoint {
+pub(crate) fn bounds_scale_of(view: Id) -> NSSize {
     match is_view(view) {
-        true => view_of(view).bounds_origin,
-        false => NSPoint::default(),
+        true => bounds_scale(view),
+        false => NSSize {
+            width: 1.0,
+            height: 1.0,
+        },
     }
 }
 
@@ -2732,18 +2758,72 @@ unsafe extern "C" fn safe_area_insets(_receiver: Id, _sel: Sel) -> crate::contro
 unsafe extern "C" fn bounds(receiver: Id, _sel: Sel) -> NSRect {
     NSRect {
         origin: view_of(receiver).bounds_origin,
-        size: view_of(receiver).frame.size,
+        size: bounds_size(receiver),
     }
 }
 
-/// FIXME (ACCURACY): a bounds size other than the frame's would scale the
-/// view's coordinates; here it resizes the frame instead.
-unsafe extern "C" fn set_bounds(receiver: Id, sel: Sel, bounds: NSRect) {
-    let before = view_of(receiver).frame;
-    view_of(receiver).frame.size = bounds.size;
-    note_geometry_change(receiver, before);
-    // SAFETY: as `-setBoundsOrigin:`.
-    unsafe { set_bounds_origin(receiver, sel, bounds.origin) };
+/// `-setBounds:`: keep the frame fixed and establish its scale from bounds
+/// units to frame points, as AppKit's draw matrix does.
+unsafe extern "C" fn set_bounds(receiver: Id, _sel: Sel, bounds: NSRect) {
+    let before = bounds_of(receiver);
+    view_of(receiver).bounds_update_depth += 1;
+    // SAFETY: both functions are NSView's registered selectors. Dispatch lets
+    // a subclass adjust either part of the new bounds before committing it.
+    unsafe {
+        let set_size: unsafe extern "C" fn(Id, Sel, NSSize) =
+            std::mem::transmute(objc::msg::entry());
+        let set_origin: unsafe extern "C" fn(Id, Sel, NSPoint) =
+            std::mem::transmute(objc::msg::entry());
+        darwin::call_as_darwin!(set_size(
+            receiver,
+            objc::sel::get("setBoundsSize:"),
+            bounds.size
+        ));
+        darwin::call_as_darwin!(set_origin(
+            receiver,
+            objc::sel::get("setBoundsOrigin:"),
+            bounds.origin
+        ));
+    }
+    view_of(receiver).bounds_update_depth -= 1;
+    if before != bounds_of(receiver) {
+        bounds_did_change(receiver);
+    }
+}
+
+unsafe extern "C" fn set_bounds_size(receiver: Id, _sel: Sel, size: NSSize) {
+    if bounds_size(receiver) == size {
+        return;
+    }
+    let frame = view_of(receiver).frame.size;
+    view_of(receiver).bounds_scale = NSSize {
+        width: if frame.width == 0.0 || size.width == 0.0 {
+            1.0
+        } else {
+            frame.width / size.width
+        },
+        height: if frame.height == 0.0 || size.height == 0.0 {
+            1.0
+        } else {
+            frame.height / size.height
+        },
+    };
+    bounds_did_change(receiver);
+}
+
+fn bounds_did_change(receiver: Id) {
+    if view_of(receiver).bounds_update_depth != 0 {
+        return;
+    }
+    let layer = view_of(receiver).layer;
+    if !layer.is_null() {
+        crate::layer::set_bounds_of(layer, bounds_of(receiver));
+    }
+    crate::backing::needs_display(receiver);
+    if view_of(receiver).quiet & POSTS_BOUNDS == 0 {
+        foundation::notification::post(BOUNDS_DID_CHANGE, receiver, std::ptr::null_mut());
+    }
+    notify_metal_scene(receiver);
 }
 
 /// `-setBoundsOrigin:`: the subviews move the other way, and the whole view
@@ -2754,14 +2834,7 @@ pub(crate) unsafe extern "C" fn set_bounds_origin(receiver: Id, _sel: Sel, origi
         return;
     }
     view.bounds_origin = origin;
-    let layer = view.layer;
-    if !layer.is_null() {
-        crate::layer::set_bounds_of(layer, bounds_of(receiver));
-    }
-    crate::backing::needs_display(receiver);
-    if view_of(receiver).quiet & POSTS_BOUNDS == 0 {
-        foundation::notification::post(BOUNDS_DID_CHANGE, receiver, std::ptr::null_mut());
-    }
+    bounds_did_change(receiver);
 }
 
 /// `-translateOriginToPoint:`.
@@ -3728,6 +3801,7 @@ pub(crate) fn install() {
         "safeAreaInsets" => safe_area_insets, c"{NSEdgeInsets=dddd}16@0:8";
         "visibleRect" => visible_rect, c"{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8";
         "setBounds:" => set_bounds, c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
+        "setBoundsSize:" => set_bounds_size, c"v32@0:8{CGSize=dd}16";
         "setBoundsOrigin:" => set_bounds_origin, c"v32@0:8{CGPoint=dd}16";
         "translateOriginToPoint:" => translate_origin, c"v32@0:8{CGPoint=dd}16";
         "convertRectToBacking:" => convert_rect_to_backing,
@@ -3960,6 +4034,105 @@ mod tests {
         unsafe { add_subview(superview, objc::sel::get("addSubview:"), subview) };
         view_of(subview).autoresizing_mask = mask;
         (superview, subview)
+    }
+
+    #[test]
+    fn bounds_size_scales_coordinates_without_resizing_the_frame() {
+        let pool = objc::arc::pool_push();
+        let object = view(rect(10.0, 20.0, 100.0, 80.0));
+        unsafe {
+            set_bounds(
+                object,
+                objc::sel::get("setBounds:"),
+                rect(5.0, 7.0, 50.0, 40.0),
+            );
+        }
+        assert_eq!(frame_of(object), rect(10.0, 20.0, 100.0, 80.0));
+        assert_eq!(bounds_of(object), rect(5.0, 7.0, 50.0, 40.0));
+        assert_eq!(
+            point_to_window(object, NSPoint { x: 5.0, y: 7.0 }),
+            NSPoint { x: 10.0, y: 20.0 }
+        );
+        assert_eq!(
+            point_to_window(object, NSPoint { x: 55.0, y: 47.0 }),
+            NSPoint { x: 110.0, y: 100.0 }
+        );
+        assert_eq!(
+            point_from_window(object, NSPoint { x: 60.0, y: 60.0 }),
+            NSPoint { x: 30.0, y: 27.0 }
+        );
+        unsafe {
+            set_frame_size(
+                object,
+                objc::sel::get("setFrameSize:"),
+                NSSize {
+                    width: 200.0,
+                    height: 160.0,
+                },
+            );
+        }
+        assert_eq!(bounds_of(object), rect(5.0, 7.0, 100.0, 80.0));
+        objc::arc::release(object);
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn set_bounds_dispatches_both_overrides_and_posts_one_coherent_change() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static NOTIFICATIONS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn size_override(receiver: Id, sel: Sel, mut size: NSSize) {
+            size.width += 10.0;
+            unsafe { set_bounds_size(receiver, sel, size) };
+        }
+        unsafe extern "C" fn origin_override(receiver: Id, sel: Sel, mut origin: NSPoint) {
+            assert_eq!(bounds_size(receiver).width, 60.0);
+            origin.y += 1.0;
+            unsafe { set_bounds_origin(receiver, sel, origin) };
+        }
+        unsafe extern "C" fn observed(receiver: Id, _sel: Sel, _notification: Id) {
+            assert_eq!(bounds_of(receiver), rect(5.0, 8.0, 60.0, 40.0));
+            NOTIFICATIONS.fetch_add(1, Ordering::Relaxed);
+        }
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let class = objc::class::allocate_pair(
+            objc::class::lookup(c"NSView"),
+            c"RosemaryTestBoundsOverrides",
+            0,
+        )
+        .unwrap();
+        methods!(class, {
+            "setBoundsSize:" => size_override, c"v32@0:8{CGSize=dd}16";
+            "setBoundsOrigin:" => origin_override, c"v32@0:8{CGPoint=dd}16";
+            "observeBounds:" => observed, c"v24@0:8@16";
+        });
+        objc::class::register_pair(class);
+        let object = objc::object::create_instance(class, 0);
+        unsafe {
+            init_with_frame(object, Sel::default(), rect(0.0, 0.0, 100.0, 80.0));
+            let center = objc::class::lookup(c"NSNotificationCenter").unwrap();
+            let get: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+            let add: unsafe extern "C" fn(Id, Sel, Id, Sel, Id, Id) =
+                std::mem::transmute(objc::msg::entry());
+            let center = darwin::call_as_darwin!(get(
+                objc::class::ptr(center).cast(),
+                objc::sel::get("defaultCenter")
+            ));
+            let name = foundation::notification::name_object(BOUNDS_DID_CHANGE) as Id;
+            darwin::call_as_darwin!(add(
+                center,
+                objc::sel::get("addObserver:selector:name:object:"),
+                object,
+                objc::sel::get("observeBounds:"),
+                name,
+                object
+            ));
+            set_bounds(object, Sel::default(), rect(5.0, 7.0, 50.0, 40.0));
+            assert_eq!(NOTIFICATIONS.load(Ordering::Relaxed), 1);
+        }
+        objc::arc::release(object);
+        objc::arc::pool_pop(pool);
     }
 
     /// A view starts opaque, reads back the clamped alpha it was given, and

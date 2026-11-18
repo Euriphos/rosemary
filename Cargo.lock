@@ -168,6 +168,7 @@ dependencies = [
  "gamecontroller",
  "iosurface",
  "libc",
+ "md-5",
  "objc",
  "owned_ttf_parser",
  "prefix",
@@ -183,7 +184,6 @@ dependencies = [
 name = "applicationservices"
 version = "0.5.0"
 dependencies = [
- "appkit",
  "exports",
 ]
 
@@ -839,6 +839,7 @@ dependencies = [
  "corefoundation",
  "exports",
  "foundation",
+ "objc",
  "owned_ttf_parser",
  "prefix",
 ]

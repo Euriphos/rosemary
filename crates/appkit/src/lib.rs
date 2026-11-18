@@ -113,6 +113,7 @@ pub fn bootstrap() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         foundation::bootstrap();
+        coretext::install_font_classes();
         decor::install();
         classes::install();
         accessibility::install();
@@ -211,7 +212,9 @@ exports::exports! {
         "CGReleaseDisplayFadeReservation" => screen::CGReleaseDisplayFadeReservation,
         "CGDisplayFade" => screen::CGDisplayFade,
         "CGShieldingWindowLevel" => screen::CGShieldingWindowLevel,
+        "CGWindowLevelForKey" => screen::CGWindowLevelForKey,
         "CGDisplayIsBuiltin" => screen::CGDisplayIsBuiltin,
+        "CGDisplayUsesForceToGray" | "SLDisplayUsesForceToGray" => screen::CGDisplayUsesForceToGray,
         "CGDisplayPrimaryDisplay" => screen::CGDisplayPrimaryDisplay,
         "CGDisplayRelease" => screen::CGDisplayRelease,
         "CGDisplayRotation" => screen::CGDisplayRotation,
@@ -245,6 +248,9 @@ exports::exports! {
         "NSBestDepth" => screen::NSBestDepth,
         "CGGetOnlineDisplayList" | "CGGetActiveDisplayList" => screen::CGGetOnlineDisplayList,
         "CGDisplayIDToOpenGLDisplayMask" => screen::CGDisplayIDToOpenGLDisplayMask,
+        "CGDisplayUnitNumber" => screen::CGDisplayUnitNumber,
+        "CGOpenGLDisplayMaskToDisplayID" => screen::CGOpenGLDisplayMaskToDisplayID,
+        "CGDisplayGammaTableCapacity" => screen::CGDisplayGammaTableCapacity,
         "CGDisplayIOServicePort" => screen::CGDisplayIOServicePort,
         "CGDisplayHideCursor" => cursor::CGDisplayHideCursor,
         "CGDisplayShowCursor" => cursor::CGDisplayShowCursor,
@@ -271,6 +277,12 @@ exports::exports! {
         "CGDisplayModeCopyPixelEncoding" => screen::CGDisplayModeCopyPixelEncoding,
         "CGColorSpaceCreateWithName" => graphics::CGColorSpaceCreateWithName,
         "CGColorSpaceCreateDeviceRGB" => graphics::CGColorSpaceCreateDeviceRGB,
+        "CGColorSpaceCreateSRGB" => graphics::CGColorSpaceCreateSRGB,
+        "CGColorSpaceCreateWithICCData" => graphics::CGColorSpaceCreateWithICCData,
+        "CGColorSpaceCreateWithICCProfile" => graphics::CGColorSpaceCreateWithICCProfile,
+        "CGDisplayCopyColorSpace" | "SLDisplayCopyColorSpace" => screen::CGDisplayCopyColorSpace,
+        "CGColorSpaceCopyICCData" => graphics::CGColorSpaceCopyICCData,
+        "CGColorSpaceCopyICCProfile" => graphics::CGColorSpaceCopyICCProfile,
         "CGColorSpaceCreateDeviceGray" => graphics::CGColorSpaceCreateDeviceGray,
         "CGColorSpaceCreateWithPlatformColorSpace" => graphics::CGColorSpaceCreateWithPlatformColorSpace,
         "CGColorSpaceCreatePattern" => graphics::CGColorSpaceCreatePattern,
@@ -295,6 +307,10 @@ exports::exports! {
         "CGImageGetAlphaInfo" => graphics::CGImageGetAlphaInfo,
         "CGImageGetColorSpace" => graphics::CGImageGetColorSpace,
         "CGImageSourceCreateWithData" => graphics::CGImageSourceCreateWithData,
+        "CGImageSourceCreateIncremental" => graphics::CGImageSourceCreateIncremental,
+        "CGImageSourceUpdateData" => graphics::CGImageSourceUpdateData,
+        "CGImageSourceUpdateDataProvider" => graphics::CGImageSourceUpdateDataProvider,
+        "CGImageSourceGetStatus" => graphics::CGImageSourceGetStatus,
         "CGImageSourceCopyTypeIdentifiers" => graphics::CGImageSourceCopyTypeIdentifiers,
         "CGImageDestinationCopyTypeIdentifiers" => graphics::CGImageDestinationCopyTypeIdentifiers,
         "CGImageDestinationCreateWithData" => graphics::CGImageDestinationCreateWithData,
@@ -484,6 +500,7 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
     text::DID_CHANGE_SELECTION,
     text::CONTROL_DID_CHANGE,
     application::DID_CHANGE_SCREEN_PARAMETERS,
+    screen::COLOR_SPACE_DID_CHANGE,
     workspace::WILL_SLEEP,
     workspace::DID_WAKE,
     workspace::SCREENS_DID_SLEEP,
@@ -595,6 +612,7 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ("_kCATransactionAnimationDuration", "animationDuration"),
     ("_kCATransactionDisableActions", "disableActions"),
     ("_kCGColorSpaceGenericRGB", "kCGColorSpaceGenericRGB"),
+    ("_kCGColorSpaceGenericCMYK", "kCGColorSpaceGenericCMYK"),
     (
         "_kCGImageSourceShouldAllowFloat",
         "kCGImageSourceShouldAllowFloat",

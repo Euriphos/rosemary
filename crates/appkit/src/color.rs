@@ -1,5 +1,9 @@
 use std::cell::Cell;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicPtr, Ordering};
+
+mod catalog;
+mod space;
 
 use foundation::geometry::{CGFloat, NSPoint, NSRect, NSSize};
 use objc::object::Id;
@@ -14,9 +18,25 @@ pub struct Color {
     green: CGFloat,
     blue: CGFloat,
     alpha: CGFloat,
+    cached: AtomicPtr<c_void>,
 }
 
-pub const INSTANCE_SIZE: usize = size_of::<Color>();
+#[repr(C)]
+struct WhiteColor {
+    isa: *const c_void,
+    white: CGFloat,
+    alpha: CGFloat,
+    cached: AtomicPtr<c_void>,
+}
+
+pub const INSTANCE_SIZE: usize = size_of::<usize>();
+pub(crate) const RGB_INSTANCE_SIZE: usize = size_of::<Color>();
+pub(crate) const WHITE_INSTANCE_SIZE: usize = size_of::<WhiteColor>();
+pub(crate) const COLOR_SPACE_INSTANCE_SIZE: usize = space::COCOA_INSTANCE_SIZE;
+pub(crate) const SPACE_INSTANCE_SIZE: usize = space::INSTANCE_SIZE;
+pub(crate) const CATALOG_INSTANCE_SIZE: usize = catalog::INSTANCE_SIZE;
+pub(crate) const DYNAMIC_INSTANCE_SIZE: usize = catalog::DYNAMIC_INSTANCE_SIZE;
+pub(crate) const CORE_UI_INSTANCE_SIZE: usize = catalog::CORE_UI_INSTANCE_SIZE;
 
 /// The components of `color`, or opaque black for anything that is not one.
 ///
@@ -24,15 +44,76 @@ pub const INSTANCE_SIZE: usize = size_of::<Color>();
 ///
 /// `color` must be null or an object this runtime allocated.
 pub unsafe fn components(color: Id) -> (f64, f64, f64, f64) {
-    let is_color = unsafe { objc::object::class_of(color) }.is_some_and(|c| {
+    let actual = unsafe { objc::object::class_of(color) };
+    let is_color = actual.is_some_and(|c| {
         objc::class::lookup(c"NSColor").is_some_and(|k| c.chain().any(|x| std::ptr::eq(x, k)))
     });
     if !is_color {
         return (0.0, 0.0, 0.0, 1.0);
     }
-    // SAFETY: the check above says it is one of this crate's colours.
-    let c = unsafe { &*(color as *const Color) };
-    (c.red, c.green, c.blue, c.alpha)
+    if actual.is_some_and(|class| {
+        objc::class::lookup(c"NSCalibratedWhiteColor").is_some_and(|white| {
+            class
+                .chain()
+                .any(|candidate| std::ptr::eq(candidate, white))
+        })
+    }) {
+        let color = unsafe { &*color.cast::<WhiteColor>() };
+        return (color.white, color.white, color.white, color.alpha);
+    }
+    if actual.is_some_and(|class| {
+        objc::class::lookup(c"NSColorSpaceColor").is_some_and(|space| {
+            class
+                .chain()
+                .any(|candidate| std::ptr::eq(candidate, space))
+        })
+    }) && let Some(components) = unsafe { space::rgba_components(color) }
+    {
+        return components;
+    }
+    let color = if actual.is_some_and(catalog::is_catalog) {
+        // Catalogs must resolve before public RGB extraction.
+        unsafe {
+            let get: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+            let convert: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let class = objc::class::lookup(c"NSColorSpace").expect("registered space");
+            let space = darwin::call_as_darwin!(get(
+                objc::class::ptr(class) as Id,
+                objc::sel::get("sRGBColorSpace")
+            ));
+            let converted = darwin::call_as_darwin!(convert(
+                color,
+                objc::sel::get("colorUsingColorSpace:"),
+                space
+            ));
+            if converted.is_null() {
+                return (0.0, 0.0, 0.0, 1.0);
+            }
+            if converted != color {
+                return components(converted);
+            }
+            converted
+        }
+    } else {
+        color
+    };
+    // NSColor is abstract; a subclass may own catalog names or a component tail.
+    let mut rgba = [0.0, 0.0, 0.0, 1.0];
+    // SAFETY: this is the public RGB extraction message, including guest overrides.
+    unsafe {
+        let get: unsafe extern "C" fn(Id, Sel, *mut f64, *mut f64, *mut f64, *mut f64) =
+            std::mem::transmute(objc::msg::entry());
+        darwin::call_as_darwin!(get(
+            color,
+            objc::sel::get("getRed:green:blue:alpha:"),
+            &mut rgba[0],
+            &mut rgba[1],
+            &mut rgba[2],
+            &mut rgba[3]
+        ));
+    }
+    (rgba[0], rgba[1], rgba[2], rgba[3])
 }
 
 /// A colour object holding these components, owned by nobody: the caller gets it
@@ -43,7 +124,7 @@ fn make(red: f64, green: f64, blue: f64, alpha: f64) -> Id {
 
 /// A colour object with a reference this function keeps.
 fn allocate(red: f64, green: f64, blue: f64, alpha: f64) -> Id {
-    let class = objc::class::lookup(c"NSColor").expect("declared before its methods");
+    let class = objc::class::lookup(c"NSCalibratedRGBColor").expect("declared before its methods");
     // SAFETY: `Color` is the layout the class was registered with.
     let color = unsafe { corefoundation::base::allocate::<Color>(class) };
     // SAFETY: freshly allocated; every field is written before it is read.
@@ -56,19 +137,7 @@ fn allocate(red: f64, green: f64, blue: f64, alpha: f64) -> Id {
     color as Id
 }
 
-/// The object for one named colour, made once and kept for the process.
-///
-/// **Not autoreleased, and that is the whole point.** `+controlTextColor` on a Mac
-/// answers the same object every time and that object lives for ever, so a caller
-/// may put one straight into a `static` - which is exactly what a widget toolkit
-/// does: Qt's Cocoa theme fills a file-scope table of role colours from these in a
-/// module initializer and reads it back whenever it builds a palette. An
-/// autoreleased colour there is freed when the pool drains and the table is left
-/// holding dangling pointers, which surfaces much later as a message sent to freed
-/// memory in code that has nothing to do with colours.
-///
-/// Interned by name rather than per call for the same reason identity matters
-/// elsewhere in this tree: a caller comparing two `+textColor`s expects one object.
+/// Keep legacy component-color singletons alive across autorelease pools.
 fn singleton(name: &str, red: f64, green: f64, blue: f64, alpha: f64) -> Id {
     static COLORS: std::sync::Mutex<Vec<(String, usize)>> = std::sync::Mutex::new(Vec::new());
     let mut colors = COLORS.lock().unwrap_or_else(|e| e.into_inner());
@@ -83,100 +152,135 @@ fn singleton(name: &str, red: f64, green: f64, blue: f64, alpha: f64) -> Id {
     color
 }
 
-/// The named colours, as `(selector, r, g, b, a)`.
+fn white_singleton(name: &str, white: f64, alpha: f64) -> Id {
+    static COLORS: std::sync::Mutex<Vec<(String, usize)>> = std::sync::Mutex::new(Vec::new());
+    let mut colors = COLORS.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((_, object)) = colors.iter().find(|(candidate, _)| candidate == name) {
+        return *object as Id;
+    }
+    let color = space::cached_gray(white, alpha);
+    objc::arc::make_immortal(color);
+    colors.push((name.to_owned(), color as usize));
+    color
+}
+
+fn basic_white(name: &str) -> Option<(f64, f64)> {
+    match name {
+        "clearColor" => Some((0.0, 0.0)),
+        "blackColor" => Some((0.0, 1.0)),
+        "whiteColor" => Some((1.0, 1.0)),
+        "grayColor" => Some((0.5, 1.0)),
+        "lightGrayColor" => Some((2.0 / 3.0, 1.0)),
+        "darkGrayColor" => Some((1.0 / 3.0, 1.0)),
+        _ => None,
+    }
+}
+
+macro_rules! color8 {
+    ($name:literal, $red:expr, $green:expr, $blue:expr, $alpha:expr) => {
+        (
+            $name,
+            ($red as f64) / 255.0,
+            ($green as f64) / 255.0,
+            ($blue as f64) / 255.0,
+            ($alpha as f64) / 255.0,
+        )
+    };
+}
+
+/// Legacy component palette, separate from the catalog/dynamic color classes.
 ///
-/// The first group is the device colours, whose values are their names. The
-/// second is the semantic ones - `+textColor` and its relatives - whose value
-/// depends on the appearance. These are the light values; the semantic roles
-/// below resolve against the current drawing appearance when requested.
+/// Physical entries preserve the exact BGRA bytes in macOS 15's Aqua catalog.
+/// Selection entries absent from that table are the default blue-accent
+/// fallbacks used when CoreUI's computed tint effects are unavailable.
 static NAMED: &[(&str, f64, f64, f64, f64)] = &[
-    ("textColor", 0.0, 0.0, 0.0, 1.0),
-    ("labelColor", 0.0, 0.0, 0.0, 1.0),
-    ("windowBackgroundColor", 0.93, 0.93, 0.93, 1.0),
-    ("controlColor", 0.93, 0.93, 0.93, 1.0),
-    ("controlTextColor", 0.0, 0.0, 0.0, 1.0),
-    ("controlBackgroundColor", 1.0, 1.0, 1.0, 1.0),
-    ("textBackgroundColor", 1.0, 1.0, 1.0, 1.0),
-    ("selectedTextColor", 0.0, 0.0, 0.0, 1.0),
-    ("windowFrameTextColor", 0.0, 0.0, 0.0, 1.0),
-    ("disabledControlTextColor", 0.53, 0.53, 0.53, 1.0),
+    color8!("textColor", 0, 0, 0, 255),
+    color8!("labelColor", 0, 0, 0, 216),
+    color8!("windowBackgroundColor", 236, 236, 236, 255),
+    color8!("controlColor", 255, 255, 255, 255),
+    color8!("controlTextColor", 0, 0, 0, 216),
+    color8!("controlBackgroundColor", 255, 255, 255, 255),
+    color8!("textBackgroundColor", 255, 255, 255, 255),
+    color8!("selectedTextColor", 0, 0, 0, 255),
+    color8!("windowFrameTextColor", 0, 0, 0, 216),
+    color8!("disabledControlTextColor", 0, 0, 0, 63),
     // The selection and header colours a widget toolkit builds a palette out of.
     // Qt asks for all of these while its Cocoa plugin is still loading, and one
     // it cannot get is not a wrong shade - it is an unrecognised selector and a
     // program that stops. The accent-dependent ones are the blue accent's, which
     // is the default and the only one this runtime has: there is no
     // `NSColorAppearance` here to read another from.
-    ("headerTextColor", 0.0, 0.0, 0.0, 1.0),
-    ("headerColor", 0.93, 0.93, 0.93, 1.0),
-    ("selectedControlColor", 0.70, 0.84, 1.0, 1.0),
-    ("selectedControlTextColor", 0.0, 0.0, 0.0, 1.0),
-    ("selectedTextBackgroundColor", 0.70, 0.84, 1.0, 1.0),
-    ("alternateSelectedControlColor", 0.0, 0.39, 0.88, 1.0),
-    ("alternateSelectedControlTextColor", 1.0, 1.0, 1.0, 1.0),
-    ("selectedContentBackgroundColor", 0.0, 0.39, 0.88, 1.0),
-    ("selectedMenuItemTextColor", 1.0, 1.0, 1.0, 1.0),
+    color8!("headerTextColor", 0, 0, 0, 216),
+    color8!("headerColor", 170, 170, 170, 255),
+    color8!("selectedControlColor", 179, 215, 255, 255),
+    color8!("selectedControlTextColor", 0, 0, 0, 216),
+    color8!("selectedTextBackgroundColor", 179, 215, 255, 255),
+    color8!("alternateSelectedControlColor", 0, 100, 224, 255),
+    color8!("alternateSelectedControlTextColor", 255, 255, 255, 255),
+    color8!("selectedContentBackgroundColor", 0, 100, 224, 255),
+    color8!("selectedMenuItemTextColor", 255, 255, 255, 255),
     // "Unemphasized" is the selection in a view that is not the first responder:
     // grey rather than accented, with the ordinary text colour on top.
-    (
+    color8!(
         "unemphasizedSelectedContentBackgroundColor",
-        0.86,
-        0.86,
-        0.86,
-        1.0,
+        220,
+        220,
+        220,
+        255
     ),
-    (
+    color8!(
         "unemphasizedSelectedTextBackgroundColor",
-        0.86,
-        0.86,
-        0.86,
-        1.0,
+        220,
+        220,
+        220,
+        255
     ),
-    ("unemphasizedSelectedTextColor", 0.0, 0.0, 0.0, 1.0),
+    color8!("unemphasizedSelectedTextColor", 0, 0, 0, 255),
     // The focus ring is drawn over what it surrounds, so its alpha is part of
     // the colour rather than something the caller applies.
-    ("keyboardFocusIndicatorColor", 0.0, 0.37, 0.89, 0.25),
-    ("linkColor", 0.0, 0.41, 0.85, 1.0),
-    ("shadowColor", 0.0, 0.0, 0.0, 1.0),
-    ("highlightColor", 1.0, 1.0, 1.0, 1.0),
-    ("gridColor", 0.90, 0.90, 0.90, 1.0),
-    ("controlHighlightColor", 0.84, 0.84, 0.84, 1.0),
-    ("secondarySelectedControlColor", 0.83, 0.83, 0.83, 1.0),
-    ("scrollBarColor", 0.67, 0.67, 0.67, 1.0),
+    color8!("keyboardFocusIndicatorColor", 59, 153, 252, 255),
+    color8!("linkColor", 0, 104, 218, 255),
+    color8!("shadowColor", 0, 0, 0, 255),
+    color8!("highlightColor", 255, 255, 255, 255),
+    color8!("gridColor", 204, 204, 204, 255),
+    color8!("controlHighlightColor", 255, 255, 255, 255),
+    color8!("secondarySelectedControlColor", 220, 220, 220, 255),
+    color8!("scrollBarColor", 170, 170, 170, 255),
     // The label tiers and the separator differ from `labelColor` only in alpha,
     // which is how AppKit defines them.
-    ("secondaryLabelColor", 0.0, 0.0, 0.0, 0.5),
-    ("tertiaryLabelColor", 0.0, 0.0, 0.0, 0.26),
-    ("quaternaryLabelColor", 0.0, 0.0, 0.0, 0.1),
-    ("placeholderTextColor", 0.0, 0.0, 0.0, 0.25),
-    ("separatorColor", 0.0, 0.0, 0.0, 0.1),
-    ("underPageBackgroundColor", 0.60, 0.60, 0.60, 1.0),
-    ("alternatingContentBackgroundColor", 0.96, 0.96, 0.96, 1.0),
+    color8!("secondaryLabelColor", 0, 0, 0, 127),
+    color8!("tertiaryLabelColor", 0, 0, 0, 63),
+    color8!("quaternaryLabelColor", 0, 0, 0, 25),
+    color8!("placeholderTextColor", 0, 0, 0, 63),
+    color8!("separatorColor", 0, 0, 0, 25),
+    color8!("underPageBackgroundColor", 150, 150, 150, 229),
+    color8!("alternatingContentBackgroundColor", 245, 245, 245, 255),
     // The `systemX` palette, whose values are Apple's published sRGB ones. A
     // program picks one to draw with rather than asking the appearance about it.
-    ("systemRedColor", 1.0, 0.23, 0.19, 1.0),
-    ("systemGreenColor", 0.16, 0.80, 0.25, 1.0),
-    ("systemBlueColor", 0.0, 0.48, 1.0, 1.0),
-    ("systemOrangeColor", 1.0, 0.58, 0.0, 1.0),
-    ("systemYellowColor", 1.0, 0.80, 0.0, 1.0),
-    ("systemPinkColor", 1.0, 0.18, 0.33, 1.0),
-    ("systemPurpleColor", 0.69, 0.32, 0.87, 1.0),
-    ("systemTealColor", 0.35, 0.78, 0.98, 1.0),
-    ("systemIndigoColor", 0.35, 0.34, 0.84, 1.0),
-    ("systemBrownColor", 0.64, 0.52, 0.37, 1.0),
-    ("systemGrayColor", 0.56, 0.56, 0.58, 1.0),
-    ("controlAccentColor", 0.0, 0.39, 0.88, 1.0),
-    ("blackColor", 0.0, 0.0, 0.0, 1.0),
-    ("whiteColor", 1.0, 1.0, 1.0, 1.0),
-    ("clearColor", 0.0, 0.0, 0.0, 0.0),
-    ("redColor", 1.0, 0.0, 0.0, 1.0),
-    ("greenColor", 0.0, 1.0, 0.0, 1.0),
-    ("blueColor", 0.0, 0.0, 1.0, 1.0),
-    ("yellowColor", 1.0, 1.0, 0.0, 1.0),
-    ("cyanColor", 0.0, 1.0, 1.0, 1.0),
-    ("magentaColor", 1.0, 0.0, 1.0, 1.0),
+    color8!("systemRedColor", 255, 59, 48, 255),
+    color8!("systemGreenColor", 40, 205, 65, 255),
+    color8!("systemBlueColor", 0, 122, 255, 255),
+    color8!("systemOrangeColor", 255, 149, 0, 255),
+    color8!("systemYellowColor", 255, 204, 0, 255),
+    color8!("systemPinkColor", 255, 45, 85, 255),
+    color8!("systemPurpleColor", 175, 82, 222, 255),
+    color8!("systemTealColor", 90, 200, 250, 255),
+    color8!("systemIndigoColor", 88, 86, 214, 255),
+    color8!("systemBrownColor", 162, 132, 94, 255),
+    color8!("systemGrayColor", 142, 142, 147, 255),
+    color8!("controlAccentColor", 0, 122, 255, 255),
+    color8!("blackColor", 0, 0, 0, 255),
+    color8!("whiteColor", 255, 255, 255, 255),
+    color8!("clearColor", 0, 0, 0, 0),
+    color8!("redColor", 255, 0, 0, 255),
+    color8!("greenColor", 0, 255, 0, 255),
+    color8!("blueColor", 0, 0, 255, 255),
+    color8!("yellowColor", 255, 255, 0, 255),
+    color8!("cyanColor", 0, 255, 255, 255),
+    color8!("magentaColor", 255, 0, 255, 255),
     ("grayColor", 0.5, 0.5, 0.5, 1.0),
-    ("lightGrayColor", 2.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0, 1.0),
-    ("darkGrayColor", 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0),
+    color8!("lightGrayColor", 170, 170, 170, 255),
+    color8!("darkGrayColor", 85, 85, 85, 255),
 ];
 
 /// One `+namedColor`, resolved by the selector it was sent.
@@ -189,6 +293,9 @@ unsafe extern "C" fn named(_class: Id, sel: Sel) -> Id {
     // SAFETY: a registered selector is a NUL-terminated interned name.
     let name = unsafe { std::ffi::CStr::from_ptr(sel) };
     let name = name.to_string_lossy();
+    if let Some((white, alpha)) = basic_white(&name) {
+        return white_singleton(&name, white, alpha);
+    }
     let dark = dark_variant(&name).is_some() && crate::appearance::is_dark();
     let key = match dark {
         true => format!("{name}:dark"),
@@ -202,32 +309,61 @@ unsafe extern "C" fn named(_class: Id, sel: Sel) -> Id {
     }
 }
 
-/// The gray and alpha a semantic colour has in the dark appearance, or `None`
-/// for one that looks the same in both.
-fn dark_variant(name: &str) -> Option<(f64, f64)> {
-    match name {
-        "textColor"
-        | "labelColor"
-        | "controlTextColor"
-        | "selectedTextColor"
-        | "windowFrameTextColor"
-        | "headerTextColor"
-        | "selectedControlTextColor"
-        | "unemphasizedSelectedTextColor" => Some((1.0, 1.0)),
-        "secondaryLabelColor" => Some((1.0, 0.5)),
-        "tertiaryLabelColor" => Some((1.0, 0.26)),
-        "quaternaryLabelColor" => Some((1.0, 0.1)),
-        "placeholderTextColor" => Some((1.0, 0.25)),
-        "separatorColor" => Some((1.0, 0.1)),
-        "windowBackgroundColor" | "controlColor" | "headerColor" => Some((0.18, 1.0)),
-        "controlBackgroundColor" | "textBackgroundColor" => Some((0.12, 1.0)),
-        "unemphasizedSelectedContentBackgroundColor"
-        | "unemphasizedSelectedTextBackgroundColor" => Some((0.30, 1.0)),
-        "gridColor" => Some((0.30, 1.0)),
-        "underPageBackgroundColor" => Some((0.10, 1.0)),
-        "alternatingContentBackgroundColor" => Some((0.16, 1.0)),
-        _ => None,
-    }
+/// Exact Dark Aqua physical records plus the computed aliases that have no
+/// standalone record in the catalog.
+static DARK: &[(&str, f64, f64, f64, f64)] = &[
+    color8!("textColor", 255, 255, 255, 255),
+    color8!("labelColor", 255, 255, 255, 216),
+    color8!("windowBackgroundColor", 50, 50, 50, 255),
+    color8!("controlColor", 255, 255, 255, 63),
+    color8!("controlTextColor", 255, 255, 255, 216),
+    color8!("controlBackgroundColor", 30, 30, 30, 255),
+    color8!("textBackgroundColor", 30, 30, 30, 255),
+    color8!("selectedTextColor", 255, 255, 255, 255),
+    color8!("windowFrameTextColor", 255, 255, 255, 216),
+    color8!("disabledControlTextColor", 255, 255, 255, 63),
+    color8!("headerTextColor", 255, 255, 255, 255),
+    color8!("headerColor", 255, 255, 255, 255),
+    color8!("selectedControlTextColor", 255, 255, 255, 216),
+    color8!("unemphasizedSelectedTextColor", 255, 255, 255, 255),
+    color8!(
+        "unemphasizedSelectedContentBackgroundColor",
+        70,
+        70,
+        70,
+        255
+    ),
+    color8!("unemphasizedSelectedTextBackgroundColor", 70, 70, 70, 255),
+    color8!("keyboardFocusIndicatorColor", 37, 173, 255, 127),
+    color8!("linkColor", 65, 156, 255, 255),
+    color8!("highlightColor", 180, 180, 180, 255),
+    color8!("gridColor", 26, 26, 26, 255),
+    color8!("controlHighlightColor", 255, 255, 255, 25),
+    color8!("secondarySelectedControlColor", 70, 70, 70, 255),
+    color8!("secondaryLabelColor", 255, 255, 255, 140),
+    color8!("tertiaryLabelColor", 255, 255, 255, 63),
+    color8!("quaternaryLabelColor", 255, 255, 255, 25),
+    color8!("placeholderTextColor", 255, 255, 255, 63),
+    color8!("separatorColor", 255, 255, 255, 25),
+    color8!("underPageBackgroundColor", 40, 40, 40, 255),
+    color8!("alternatingContentBackgroundColor", 41, 41, 41, 255),
+    color8!("systemRedColor", 255, 69, 58, 255),
+    color8!("systemGreenColor", 50, 215, 75, 255),
+    color8!("systemBlueColor", 10, 132, 255, 255),
+    color8!("systemOrangeColor", 255, 159, 10, 255),
+    color8!("systemYellowColor", 255, 214, 10, 255),
+    color8!("systemPinkColor", 255, 55, 95, 255),
+    color8!("systemPurpleColor", 191, 90, 242, 255),
+    color8!("systemTealColor", 106, 196, 220, 255),
+    color8!("systemIndigoColor", 94, 92, 230, 255),
+    color8!("systemBrownColor", 172, 142, 104, 255),
+    color8!("systemGrayColor", 152, 152, 157, 255),
+];
+
+fn dark_variant(name: &str) -> Option<(f64, f64, f64, f64)> {
+    DARK.iter()
+        .find(|(candidate, ..)| *candidate == name)
+        .map(|(_, red, green, blue, alpha)| (*red, *green, *blue, *alpha))
 }
 
 /// The straight RGBA of the named system colour `name` in the current
@@ -237,8 +373,8 @@ pub(crate) fn named_components(name: &str) -> Option<(f64, f64, f64, f64)> {
 }
 
 fn components_in(name: &str, dark: bool) -> Option<(f64, f64, f64, f64)> {
-    if let Some((gray, alpha)) = dark_variant(name).filter(|_| dark) {
-        return Some((gray, gray, gray, alpha));
+    if let Some(components) = dark_variant(name).filter(|_| dark) {
+        return Some(components);
     }
     NAMED
         .iter()
@@ -263,27 +399,17 @@ pub(crate) fn named_color(name: &str) -> Option<Id> {
 /// `+colorNamed:bundle:`: the colour asset of that name in the bundle's asset
 /// catalog, the main bundle's for nil, or nil for a name it does not have.
 ///
-/// Resolved for the current appearance when asked, where Apple's answer is a
-/// dynamic colour that resolves when drawn.
-// FIXME (ACCURACY): a colour asset with a dark variant does not follow an
-// appearance change made after it was looked up.
+/// Resolved for the current appearance when drawn, as AppKit's dynamic
+/// `NSCoreUICatalogColor` is.
 unsafe extern "C" fn color_named_bundle(_class: Id, _sel: Sel, name: Id, bundle: Id) -> Id {
     if name.is_null() {
         return std::ptr::null_mut();
     }
-    // SAFETY: an `NSString`.
-    let name = String::from_utf8_lossy(&unsafe { foundation::string::bytes(name) }).into_owned();
     // SAFETY: nil or the `NSBundle` the selector takes.
     let Some(layout) = (unsafe { foundation::bundle::layout_of(bundle) }) else {
         return std::ptr::null_mut();
     };
-    let Some(catalog) = crate::catalog::of_bundle(&layout.root) else {
-        return std::ptr::null_mut();
-    };
-    match catalog.color(&name, crate::appearance::is_dark()) {
-        Some([r, g, b, a]) => make(r, g, b, a),
-        None => std::ptr::null_mut(),
-    }
+    unsafe { catalog::asset_color(name, layout) }
 }
 
 unsafe extern "C" fn color_named(class: Id, sel: Sel, name: Id) -> Id {
@@ -319,17 +445,116 @@ unsafe extern "C" fn alternating_row_colors(_class: Id, _sel: Sel) -> Id {
     array as Id
 }
 
-/// `-highlightWithLevel:`
-unsafe extern "C" fn highlight_with_level(receiver: Id, _sel: Sel, level: CGFloat) -> Id {
-    // SAFETY: a colour of this crate's.
-    let (r, g, b, a) = unsafe { components(receiver) };
-    let t = if level.is_nan() {
-        0.0
-    } else {
-        level.clamp(0.0, 1.0)
+/// Blend in calibrated RGB, converting both operands before testing the fraction.
+unsafe extern "C" fn blended(receiver: Id, _sel: Sel, fraction: f64, other: Id) -> Id {
+    if receiver == other {
+        return receiver;
+    }
+    let space = foundation::notification::name_object("NSCalibratedRGBColorSpace") as Id;
+    let convert: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+        unsafe { std::mem::transmute(objc::msg::entry()) };
+    let left = unsafe {
+        darwin::call_as_darwin!(convert(
+            receiver,
+            objc::sel::get("colorUsingColorSpaceName:"),
+            space
+        ))
     };
-    let mix = |c: f64| c + (1.0 - c) * t;
-    make(mix(r), mix(g), mix(b), a)
+    if left.is_null() {
+        return left;
+    }
+    let right = unsafe {
+        darwin::call_as_darwin!(convert(
+            other,
+            objc::sel::get("colorUsingColorSpaceName:"),
+            space
+        ))
+    };
+    if right.is_null() {
+        return right;
+    }
+    if fraction >= 1.0 {
+        return right;
+    }
+    if fraction <= 0.0 {
+        return left;
+    }
+    // Unordered SSE comparisons take the arithmetic path, preserving NaN propagation.
+    let (lr, lg, lb, la) = unsafe { components(left) };
+    let (rr, rg, rb, ra) = unsafe { components(right) };
+    let remaining = 1.0 - fraction;
+    let class = objc::class::lookup(c"NSColor").expect("registered color");
+    unsafe {
+        color_with_rgba(
+            objc::class::ptr(class) as Id,
+            objc::sel::get("colorWithCalibratedRed:green:blue:alpha:"),
+            rr * fraction + lr * remaining,
+            rg * fraction + lg * remaining,
+            rb * fraction + lb * remaining,
+            fraction * ra + remaining * la,
+        )
+    }
+}
+
+unsafe fn shade(receiver: Id, level: f64, selector: &str) -> Id {
+    let class = objc::class::ptr(objc::class::lookup(c"NSColor").expect("registered color")) as Id;
+    let get: unsafe extern "C" fn(Id, Sel) -> Id =
+        unsafe { std::mem::transmute(objc::msg::entry()) };
+    let target = unsafe { darwin::call_as_darwin!(get(class, objc::sel::get(selector))) };
+    let blend: unsafe extern "C" fn(Id, Sel, f64, Id) -> Id =
+        unsafe { std::mem::transmute(objc::msg::entry()) };
+    unsafe {
+        darwin::call_as_darwin!(blend(
+            receiver,
+            objc::sel::get("blendedColorWithFraction:ofColor:"),
+            level,
+            target
+        ))
+    }
+}
+
+unsafe extern "C" fn highlight_with_level(receiver: Id, _sel: Sel, level: f64) -> Id {
+    unsafe { shade(receiver, level, "highlightColor") }
+}
+
+unsafe extern "C" fn shadow_with_level(receiver: Id, _sel: Sel, level: f64) -> Id {
+    unsafe { shade(receiver, level, "shadowColor") }
+}
+
+unsafe extern "C" fn cached_device_white(_class: Id, sel: Sel) -> Id {
+    static CACHE: std::sync::Mutex<[usize; 2]> = std::sync::Mutex::new([0; 2]);
+    let gray221 = unsafe { std::ffi::CStr::from_ptr(sel) }.to_bytes() == b"_gray221Color";
+    let index = usize::from(gray221);
+    let existing = CACHE.lock().unwrap_or_else(|e| e.into_inner())[index];
+    if existing != 0 {
+        return existing as Id;
+    }
+    let gray = if gray221 {
+        f64::from_bits(0x3feb_bbbb_bbbb_bbbc)
+    } else {
+        f64::from_bits(0x3fe5_5555_5555_5555)
+    };
+    let class = objc::class::ptr(objc::class::lookup(c"NSColor").expect("registered color")) as Id;
+    let create: unsafe extern "C" fn(Id, Sel, f64, f64) -> Id =
+        unsafe { std::mem::transmute(objc::msg::entry()) };
+    let candidate = objc::arc::retain(unsafe {
+        darwin::call_as_darwin!(create(
+            class,
+            objc::sel::get("colorWithDeviceWhite:alpha:"),
+            gray,
+            1.0
+        ))
+    });
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache[index] == 0 {
+        cache[index] = candidate as usize;
+        candidate
+    } else {
+        let winner = cache[index] as Id;
+        drop(cache);
+        objc::arc::release(candidate);
+        winner
+    }
 }
 
 /// `-colorWithAlphaComponent:`: the receiver's colour with its alpha replaced,
@@ -352,51 +577,224 @@ unsafe extern "C" fn color_with_cg_color(_class: Id, _sel: Sel, color: *const c_
     }
     // SAFETY: four components, as above.
     let [red, green, blue, alpha] = unsafe { *(components as *const [f64; 4]) };
-    make(red, green, blue, alpha)
+    space::srgb([red, green, blue, alpha])
 }
 
 unsafe extern "C" fn color_with_rgba(
     _class: Id,
-    _sel: Sel,
+    sel: Sel,
     red: CGFloat,
     green: CGFloat,
     blue: CGFloat,
     alpha: CGFloat,
 ) -> Id {
-    make(red, green, blue, alpha)
+    let name = unsafe { std::ffi::CStr::from_ptr(sel) }.to_bytes();
+    if name == b"colorWithSRGBRed:green:blue:alpha:" {
+        return space::srgb([red, green, blue, alpha]);
+    }
+    let class = if name == b"colorWithDeviceRed:green:blue:alpha:" {
+        objc::class::lookup(c"NSDeviceRGBColor")
+    } else {
+        objc::class::lookup(c"NSCalibratedRGBColor")
+    }
+    .expect("registered RGB class");
+    let color = unsafe { corefoundation::base::allocate::<Color>(class) };
+    let color = unsafe {
+        init_rgb(
+            color.cast(),
+            objc::sel::get("initWithRed:green:blue:alpha:"),
+            red,
+            green,
+            blue,
+            alpha,
+        )
+    };
+    objc::arc::autorelease(color)
 }
 
-unsafe extern "C" fn color_with_white(_class: Id, _sel: Sel, white: CGFloat, alpha: CGFloat) -> Id {
-    make(white, white, white, alpha)
+unsafe extern "C" fn init_rgb(receiver: Id, _sel: Sel, r: f64, g: f64, b: f64, a: f64) -> Id {
+    if receiver.is_null() {
+        return receiver;
+    }
+    let color = unsafe { &mut *receiver.cast::<Color>() };
+    color.red = r.clamp(0.0, 1.0);
+    color.green = g.clamp(0.0, 1.0);
+    color.blue = b.clamp(0.0, 1.0);
+    color.alpha = a.clamp(0.0, 1.0);
+    receiver
+}
+
+fn native_unit(value: f64) -> f64 {
+    if value < 0.0 { 0.0 } else { value.min(1.0) }
+}
+
+unsafe extern "C" fn init_white(receiver: Id, _sel: Sel, white: f64, alpha: f64) -> Id {
+    if receiver.is_null() {
+        return receiver;
+    }
+    let color = unsafe { &mut *receiver.cast::<WhiteColor>() };
+    color.white = native_unit(white);
+    color.alpha = native_unit(alpha);
+    receiver
+}
+
+unsafe extern "C" fn color_with_white(_class: Id, sel: Sel, white: CGFloat, alpha: CGFloat) -> Id {
+    let name = unsafe { std::ffi::CStr::from_ptr(sel) }.to_bytes();
+    if name == b"colorWithWhite:alpha:" {
+        return space::gray(white, alpha, !(0.0..=1.0).contains(&white));
+    }
+    let class = match name {
+        b"colorWithDeviceWhite:alpha:" => objc::class::lookup(c"NSDeviceWhiteColor"),
+        _ => objc::class::lookup(c"NSCalibratedWhiteColor"),
+    }
+    .expect("registered white color");
+    let color = unsafe { corefoundation::base::allocate::<WhiteColor>(class) };
+    let color = unsafe { init_white(color.cast(), sel, white, alpha) };
+    objc::arc::autorelease(color)
+}
+
+unsafe extern "C" fn white_component_value(receiver: Id, _sel: Sel) -> f64 {
+    unsafe { (*receiver.cast::<WhiteColor>()).white }
+}
+
+unsafe extern "C" fn white_alpha(receiver: Id, _sel: Sel) -> f64 {
+    unsafe { (*receiver.cast::<WhiteColor>()).alpha }
+}
+
+unsafe extern "C" fn white_get(receiver: Id, _sel: Sel, white: *mut f64, alpha: *mut f64) {
+    let color = unsafe { &*receiver.cast::<WhiteColor>() };
+    if !white.is_null() {
+        unsafe { white.write(color.white) };
+    }
+    if !alpha.is_null() {
+        unsafe { alpha.write(color.alpha) };
+    }
+}
+
+unsafe extern "C" fn white_component_count(_receiver: Id, _sel: Sel) -> isize {
+    2
+}
+
+unsafe extern "C" fn white_get_components(receiver: Id, _sel: Sel, out: *mut f64) {
+    if out.is_null() {
+        return;
+    }
+    let color = unsafe { &*receiver.cast::<WhiteColor>() };
+    unsafe { std::ptr::copy_nonoverlapping([color.white, color.alpha].as_ptr(), out, 2) };
+}
+
+unsafe extern "C" fn calibrated_white_space_name(_receiver: Id, _sel: Sel) -> Id {
+    foundation::notification::name_object("NSCalibratedWhiteColorSpace") as Id
+}
+
+unsafe extern "C" fn device_white_space_name(_receiver: Id, _sel: Sel) -> Id {
+    foundation::notification::name_object("NSDeviceWhiteColorSpace") as Id
+}
+
+unsafe fn named_space(selector: &'static str) -> Id {
+    let class = objc::class::lookup(c"NSColorSpace").expect("registered color space");
+    let get: unsafe extern "C" fn(Id, Sel) -> Id =
+        unsafe { std::mem::transmute(objc::msg::entry()) };
+    unsafe { darwin::call_as_darwin!(get(objc::class::ptr(class) as Id, objc::sel::get(selector))) }
+}
+
+pub(crate) fn bitmap_color_space(name: Id) -> Option<(isize, Id, Option<usize>)> {
+    space::bitmap_space(name)
+}
+
+pub(crate) fn profile_space(profile: &[u8]) -> Option<Id> {
+    space::profile_space(profile)
+}
+
+unsafe extern "C" fn calibrated_white_space(_receiver: Id, _sel: Sel) -> Id {
+    unsafe { named_space("genericGrayColorSpace") }
+}
+
+unsafe extern "C" fn device_white_space(_receiver: Id, _sel: Sel) -> Id {
+    unsafe { named_space("deviceGrayColorSpace") }
+}
+
+unsafe extern "C" fn calibrated_rgb_space(_receiver: Id, _sel: Sel) -> Id {
+    unsafe { named_space("genericRGBColorSpace") }
+}
+
+unsafe extern "C" fn device_rgb_space(_receiver: Id, _sel: Sel) -> Id {
+    unsafe { named_space("deviceRGBColorSpace") }
+}
+
+unsafe extern "C" fn white_cg_color(receiver: Id, _sel: Sel) -> *const c_void {
+    let color = unsafe { &*receiver.cast::<WhiteColor>() };
+    cached_cg_color(&color.cached, || unsafe {
+        let device = objc::object::class_of(receiver).is_some_and(|class| {
+            objc::class::lookup(c"NSDeviceWhiteColor")
+                .is_some_and(|candidate| class.chain().any(|class| std::ptr::eq(class, candidate)))
+        });
+        let space = named_space(if device {
+            "deviceGrayColorSpace"
+        } else {
+            "genericGrayColorSpace"
+        });
+        let get: unsafe extern "C" fn(Id, Sel) -> *const c_void =
+            std::mem::transmute(objc::msg::entry());
+        let cg_space = darwin::call_as_darwin!(get(space, objc::sel::get("CGColorSpace")));
+        crate::cgcontext::CGColorCreate(cg_space.cast(), [color.white, color.alpha].as_ptr())
+    })
+}
+
+unsafe extern "C" fn white_with_alpha(receiver: Id, _sel: Sel, alpha: f64) -> Id {
+    let color = unsafe { &*receiver.cast::<WhiteColor>() };
+    let alpha = native_unit(alpha);
+    if alpha == color.alpha {
+        return receiver;
+    }
+    let device = unsafe { objc::object::class_of(receiver) }.is_some_and(|class| {
+        objc::class::lookup(c"NSDeviceWhiteColor")
+            .is_some_and(|candidate| class.chain().any(|class| std::ptr::eq(class, candidate)))
+    });
+    let class = objc::class::ptr(objc::class::lookup(c"NSColor").expect("registered color")) as Id;
+    unsafe {
+        color_with_white(
+            class,
+            objc::sel::get(if device {
+                "colorWithDeviceWhite:alpha:"
+            } else {
+                "colorWithCalibratedWhite:alpha:"
+            }),
+            color.white,
+            alpha,
+        )
+    }
+}
+
+unsafe extern "C" fn white_dealloc(receiver: Id, _sel: Sel) {
+    let color = unsafe { &*receiver.cast::<WhiteColor>() };
+    unsafe { crate::cgcontext::CGColorRelease(color.cached.load(Ordering::Acquire)) };
+    objc::arc::finalize(receiver);
+}
+
+pub(crate) unsafe extern "C" fn shared_rgb_space(receiver: Id, sel: Sel) -> Id {
+    unsafe { space::default_rgb_space(receiver, sel) }
 }
 
 unsafe extern "C" fn component(receiver: Id, sel: Sel) -> CGFloat {
-    // SAFETY: a colour of this crate's.
-    let c = unsafe { &*(receiver as *const Color) };
-    // SAFETY: a registered selector is a NUL-terminated interned name.
+    let (red, green, blue, alpha) = unsafe { components(receiver) };
     match unsafe { std::ffi::CStr::from_ptr(sel) }.to_bytes() {
-        b"redComponent" => c.red,
-        b"greenComponent" => c.green,
-        b"blueComponent" => c.blue,
-        _ => c.alpha,
+        b"redComponent" => red,
+        b"greenComponent" => green,
+        b"blueComponent" => blue,
+        _ => alpha,
     }
 }
 
 /// `NSColorTypeComponentBased`.
 const NS_COLOR_TYPE_COMPONENT_BASED: isize = 0;
 
-/// `-type`: component-based, which every colour here is - see
-/// [`color_space_name`] and [`name_component`].
+/// Component colors are type0; catalog subclasses override this.
 unsafe extern "C" fn color_type(_receiver: Id, _sel: Sel) -> isize {
     NS_COLOR_TYPE_COMPONENT_BASED
 }
 
-/// `-colorSpaceName`, the deprecated name of the space a colour is in.
-///
-/// Calibrated RGB, which is what every colour here is: four components in the
-/// space the module note describes. A caller compares the result against
-/// `NSDeviceCMYKColorSpace` before reaching for the CMYK accessors, and this sends
-/// it down the RGB branch - which is the one that can be answered.
+/// The calibrated RGB concrete class uses this deprecated space name.
 unsafe extern "C" fn color_space_name(_receiver: Id, _sel: Sel) -> Id {
     // The same interned object the `_NSCalibratedRGBColorSpace` global holds, so a
     // caller comparing the two with `==` - which is what a space-name check is
@@ -404,20 +802,8 @@ unsafe extern "C" fn color_space_name(_receiver: Id, _sel: Sel) -> Id {
     foundation::notification::name_object("NSCalibratedRGBColorSpace") as Id
 }
 
-/// `-colorUsingColorSpaceName:`
-///
-/// The receiver when the space asked for is an RGB one, and nil otherwise.
-///
-/// This is not the `self`-returning conversion the module note refuses. The note's
-/// objection is to a conversion that silently did not happen; a colour here *is*
-/// calibrated RGB, so answering it to a caller that asked for RGB is the
-/// conversion, complete. A caller that asked for CMYK or grey gets nil, which is
-/// the documented answer for a colour that cannot be converted and the branch it
-/// already has - rather than four RGB components relabelled as something else.
-///
-/// # Safety
-///
-/// `name` is an `NSString` or nil.
+/// Accept the RGB profile aliases currently provided by the color-space owner.
+// FIXME (ACCURACY): real RGB profile conversion and non-RGB conversions remain unsupported.
 unsafe extern "C" fn color_using_color_space_name(receiver: Id, _sel: Sel, name: Id) -> Id {
     let name = unsafe { foundation::string::bytes(name) };
     // A null or empty name means "the most appropriate space", which is this one.
@@ -436,26 +822,52 @@ unsafe extern "C" fn color_using_color_space_name(receiver: Id, _sel: Sel, name:
     }
 }
 
-/// `-colorUsingColorSpace:`
-///
-/// The receiver. There is one colour space in this runtime and every colour is
-/// already in it - see the module note - and the `NSColorSpace` a caller would pass
-/// to ask for another is a class this tree does not have, so the argument is
-/// always the space the receiver is in or nil.
-unsafe extern "C" fn color_using_color_space(receiver: Id, _sel: Sel, _space: Id) -> Id {
-    receiver
+/// Preserve native same-space identity and reject conversions this runtime
+/// cannot perform without silently relabeling components.
+unsafe extern "C" fn color_using_color_space(receiver: Id, _sel: Sel, space: Id) -> Id {
+    if space.is_null() {
+        return std::ptr::null_mut();
+    }
+    let get: unsafe extern "C" fn(Id, Sel) -> Id =
+        unsafe { std::mem::transmute(objc::msg::entry()) };
+    let current = unsafe { darwin::call_as_darwin!(get(receiver, objc::sel::get("colorSpace"))) };
+    if current == space {
+        return receiver;
+    }
+    let actual = unsafe { objc::object::class_of(receiver) };
+    let white = if actual.is_some_and(|class| {
+        objc::class::lookup(c"NSCalibratedWhiteColor")
+            .is_some_and(|base| class.chain().any(|candidate| std::ptr::eq(candidate, base)))
+    }) {
+        let color = unsafe { &*receiver.cast::<WhiteColor>() };
+        Some((color.white, color.alpha))
+    } else if actual.is_some_and(|class| {
+        objc::class::lookup(c"NSColorSpaceColor")
+            .is_some_and(|base| class.chain().any(|candidate| std::ptr::eq(candidate, base)))
+    }) {
+        unsafe { space::gray_components(receiver) }
+    } else if actual.is_some_and(|class| {
+        objc::class::lookup(c"NSCalibratedRGBColor")
+            .is_some_and(|base| class.chain().any(|candidate| std::ptr::eq(candidate, base)))
+    }) {
+        let color = unsafe { &*receiver.cast::<Color>() };
+        (color.red == color.green && color.green == color.blue).then_some((color.red, color.alpha))
+    } else {
+        None
+    };
+    let Some((white, alpha)) =
+        white.filter(|(white, alpha)| (0.0..=1.0).contains(white) && (0.0..=1.0).contains(alpha))
+    else {
+        return std::ptr::null_mut();
+    };
+    match space::model(space) {
+        Some(0) => space::with_components(space, &[white, alpha]),
+        Some(1) => space::with_components(space, &[white, white, white, alpha]),
+        _ => std::ptr::null_mut(),
+    }
 }
 
-/// `-catalogNameComponent` and `-colorNameComponent`.
-///
-/// Nil, because a colour here is not a catalog colour: it is four components, and
-/// `+controlTextColor` resolved them when it was sent rather than handing back a
-/// named reference into a catalog that is resolved later.
-///
-/// The distinction is one a caller acts on. Qt asks whether the catalog is
-/// `System`, and renders a colour that says yes into a pattern image instead of
-/// reading its components - so claiming a catalog would send it down a drawing
-/// path to represent a colour that is already a plain one.
+/// Component colors have no catalog name; catalog subclasses own these properties.
 unsafe extern "C" fn name_component(_receiver: Id, _sel: Sel) -> Id {
     std::ptr::null_mut()
 }
@@ -475,10 +887,8 @@ unsafe extern "C" fn get_component_array(receiver: Id, _sel: Sel, out: *mut CGFl
     if out.is_null() {
         return;
     }
-    // SAFETY: a colour of this crate's.
-    let c = unsafe { &*(receiver as *const Color) };
-    // SAFETY: the caller states there is room for every component.
-    unsafe { std::ptr::copy_nonoverlapping([c.red, c.green, c.blue, c.alpha].as_ptr(), out, 4) };
+    let (r, g, b, a) = unsafe { components(receiver) };
+    unsafe { std::ptr::copy_nonoverlapping([r, g, b, a].as_ptr(), out, 4) };
 }
 
 /// `-whiteComponent`, the brightness of a grey colour.
@@ -487,9 +897,8 @@ unsafe extern "C" fn get_component_array(receiver: Id, _sel: Sel, out: *mut CGFl
 /// colour that is not already grey - and for one that is, the three are equal and
 /// any weighting gives the same number back.
 unsafe extern "C" fn white_component(receiver: Id, _sel: Sel) -> CGFloat {
-    // SAFETY: a colour of this crate's.
-    let c = unsafe { &*(receiver as *const Color) };
-    0.299 * c.red + 0.587 * c.green + 0.114 * c.blue
+    let (r, g, b, _) = unsafe { components(receiver) };
+    0.299 * r + 0.587 * g + 0.114 * b
 }
 
 /// `-getWhite:alpha:`
@@ -498,15 +907,13 @@ unsafe extern "C" fn white_component(receiver: Id, _sel: Sel) -> CGFloat {
 ///
 /// Each out-parameter is null or writable for one `CGFloat`.
 unsafe extern "C" fn get_white(receiver: Id, sel: Sel, white: *mut CGFloat, alpha: *mut CGFloat) {
-    // SAFETY: a colour of this crate's.
-    let c = unsafe { &*(receiver as *const Color) };
-    // SAFETY: the caller states each is null or writable.
+    let (_, _, _, a) = unsafe { components(receiver) };
     unsafe {
         if !white.is_null() {
             *white = white_component(receiver, sel);
         }
         if !alpha.is_null() {
-            *alpha = c.alpha;
+            *alpha = a;
         }
     }
 }
@@ -540,16 +947,54 @@ unsafe extern "C" fn get_components(
 /// `-CGColor`: the same components as a `CGColorRef`, autoreleased, which is
 /// as long as a caller that does not retain it may keep it.
 unsafe extern "C" fn cg_color(receiver: Id, _sel: Sel) -> *const c_void {
-    // SAFETY: a colour of this crate's.
-    let (red, green, blue, alpha) = unsafe { components(receiver) };
-    // SAFETY: a fresh colour this call owns.
-    unsafe {
-        let color = crate::cgcontext::CGColorCreateGenericRGB(red, green, blue, alpha);
-        corefoundation::api::CFAutorelease(color)
+    let color = unsafe { &*(receiver as *const Color) };
+    cached_cg_color(&color.cached, || unsafe {
+        crate::cgcontext::CGColorCreateGenericRGB(color.red, color.green, color.blue, color.alpha)
+    })
+}
+
+pub(super) fn cached_cg_color(
+    cache: &AtomicPtr<c_void>,
+    create: impl FnOnce() -> *const c_void,
+) -> *const c_void {
+    let existing = cache.load(Ordering::Acquire);
+    if !existing.is_null() {
+        return existing;
+    }
+    let color = create();
+    if color.is_null() {
+        return color;
+    }
+    match cache.compare_exchange(
+        std::ptr::null_mut(),
+        color.cast_mut(),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => color,
+        Err(winner) => {
+            unsafe { crate::cgcontext::CGColorRelease(color) };
+            winner
+        }
     }
 }
 
-// FIXME (ACCURACY): WRONG?
+unsafe extern "C" fn rgb_dealloc(receiver: Id, _sel: Sel) {
+    let color = unsafe { &*(receiver as *const Color) };
+    unsafe {
+        crate::cgcontext::CGColorRelease(color.cached.load(Ordering::Acquire));
+    }
+    objc::arc::finalize(receiver);
+}
+
+unsafe extern "C" fn copy_color(receiver: Id, _sel: Sel, _zone: *mut c_void) -> Id {
+    objc::arc::retain(receiver)
+}
+
+unsafe extern "C" fn device_space_name(_receiver: Id, _sel: Sel) -> Id {
+    foundation::notification::name_object("NSDeviceRGBColorSpace") as Id
+}
+
 thread_local! {
     static FILL: Cell<[f64; 4]> = const { Cell::new([0.0, 0.0, 0.0, 1.0]) };
     static STROKE: Cell<[f64; 4]> = const { Cell::new([0.0, 0.0, 0.0, 1.0]) };
@@ -569,11 +1014,21 @@ pub(crate) fn restore(fill: [f64; 4], stroke: [f64; 4]) {
 unsafe extern "C" fn set_fill(receiver: Id, _sel: Sel) {
     let (red, green, blue, alpha) = unsafe { components(receiver) };
     FILL.with(|fill| fill.set([red, green, blue, alpha]));
+    if let Some((context, _)) = crate::backing::current_port() {
+        unsafe {
+            crate::cgcontext::CGContextSetRGBFillColor(context, red, green, blue, alpha);
+        }
+    }
 }
 
 unsafe extern "C" fn set_stroke(receiver: Id, _sel: Sel) {
     let (red, green, blue, alpha) = unsafe { components(receiver) };
     STROKE.with(|stroke| stroke.set([red, green, blue, alpha]));
+    if let Some((context, _)) = crate::backing::current_port() {
+        unsafe {
+            crate::cgcontext::CGContextSetRGBStrokeColor(context, red, green, blue, alpha);
+        }
+    }
 }
 
 unsafe extern "C" fn set_both(receiver: Id, sel: Sel) {
@@ -626,6 +1081,8 @@ pub(crate) fn install() {
     }
     class_methods!(class, {
         "currentControlTint" => current_control_tint, c"Q16@0:8";
+        "lightGrayDeviceColor" => cached_device_white, c"@16@0:8";
+        "_gray221Color" => cached_device_white, c"@16@0:8";
         "colorNamed:" => color_named, c"@24@0:8@16";
         "colorNamed:bundle:" => color_named_bundle, c"@32@0:8@16@24";
         "controlAlternatingRowBackgroundColors" => alternating_row_colors, c"@16@0:8";
@@ -641,16 +1098,16 @@ pub(crate) fn install() {
     });
     methods!(class, {
         "highlightWithLevel:" => highlight_with_level, c"@24@0:8d16";
+        "shadowWithLevel:" => shadow_with_level, c"@24@0:8d16";
+        "blendedColorWithFraction:ofColor:" => blended, c"@32@0:8d16@24";
         "colorWithAlphaComponent:" => color_with_alpha_component, c"@24@0:8d16";
         "setFill" => set_fill, c"v16@0:8";
         "setStroke" => set_stroke, c"v16@0:8";
         "set" => set_both, c"v16@0:8";
-        "CGColor" => cg_color, c"^{CGColor=}16@0:8";
         "redComponent" => component, c"d16@0:8";
         "greenComponent" => component, c"d16@0:8";
         "blueComponent" => component, c"d16@0:8";
         "alphaComponent" => component, c"d16@0:8";
-        "getRed:green:blue:alpha:" => get_components, c"v48@0:8^d16^d24^d32^d40";
         "whiteComponent" => white_component, c"d16@0:8";
         "getWhite:alpha:" => get_white, c"v32@0:8^d16^d24";
         "numberOfComponents" => number_of_components, c"q16@0:8";
@@ -664,12 +1121,320 @@ pub(crate) fn install() {
         "colorNameComponent" => name_component, c"@16@0:8";
         "localizedCatalogNameComponent" => name_component, c"@16@0:8";
         "localizedColorNameComponent" => name_component, c"@16@0:8";
+        "copyWithZone:" => copy_color, c"@24@0:8^v16";
     });
+    let rgb = objc::class::lookup(c"NSCalibratedRGBColor").expect("registered RGB class");
+    methods!(rgb, {
+        "initWithRed:green:blue:alpha:" => init_rgb, c"@48@0:8d16d24d32d40";
+        "getRed:green:blue:alpha:" => get_components, c"v48@0:8^d16^d24^d32^d40";
+        "CGColor" => cg_color, c"^{CGColor=}16@0:8";
+        "dealloc" => rgb_dealloc, c"v16@0:8";
+        "colorSpace" => calibrated_rgb_space, c"@16@0:8";
+    });
+    let device = objc::class::lookup(c"NSDeviceRGBColor").expect("registered device class");
+    methods!(device, {
+        "colorSpaceName" => device_space_name, c"@16@0:8";
+        "colorSpace" => device_rgb_space, c"@16@0:8";
+    });
+    let white = objc::class::lookup(c"NSCalibratedWhiteColor").expect("registered white class");
+    methods!(white, {
+        "initWithWhite:alpha:" => init_white, c"@32@0:8d16d24";
+        "whiteComponent" => white_component_value, c"d16@0:8";
+        "alphaComponent" => white_alpha, c"d16@0:8";
+        "getWhite:alpha:" => white_get, c"v32@0:8^d16^d24";
+        "numberOfComponents" => white_component_count, c"q16@0:8";
+        "getComponents:" => white_get_components, c"v24@0:8^d16";
+        "colorSpaceName" => calibrated_white_space_name, c"@16@0:8";
+        "colorSpace" => calibrated_white_space, c"@16@0:8";
+        "CGColor" => white_cg_color, c"^{CGColor=}16@0:8";
+        "colorWithAlphaComponent:" => white_with_alpha, c"@24@0:8d16";
+        "dealloc" => white_dealloc, c"v16@0:8";
+    });
+    let device_white =
+        objc::class::lookup(c"NSDeviceWhiteColor").expect("registered device white class");
+    methods!(device_white, {
+        "colorSpaceName" => device_white_space_name, c"@16@0:8";
+        "colorSpace" => device_white_space, c"@16@0:8";
+        "colorWithAlphaComponent:" => white_with_alpha, c"@24@0:8d16";
+    });
+    space::install();
+    catalog::install();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blending_preserves_identity_and_uses_the_unordered_arithmetic_path() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let left = make(0.2, 0.4, 0.6, 0.5);
+        let right = make(1.0, 1.0, 1.0, 1.0);
+        let selector = objc::sel::get("blendedColorWithFraction:ofColor:");
+        assert_eq!(unsafe { blended(left, selector, f64::NAN, left) }, left);
+        assert_eq!(unsafe { blended(left, selector, 0.0, right) }, left);
+        assert_eq!(unsafe { blended(left, selector, 1.0, right) }, right);
+        let result = unsafe { blended(left, selector, f64::NAN, right) };
+        let (r, g, b, a) = unsafe { components(result) };
+        assert!([r, g, b, a].into_iter().all(f64::is_nan));
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn calibrated_initializer_preserves_native_nan_payloads_and_signed_zero() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let class = objc::class::ptr(objc::class::lookup(c"NSColor").unwrap()) as Id;
+        let selector = objc::sel::get("colorWithCalibratedRed:green:blue:alpha:");
+        let cases = [
+            (0x8000_0000_0000_0000u64, 0x8000_0000_0000_0000u64),
+            (0x7ff8_0000_0000_1234, 0x7ff8_0000_0000_1234),
+            (0xfff8_0000_0000_4321, 0xfff8_0000_0000_4321),
+            (0x7ff0_0000_0000_0001, 0x7ff0_0000_0000_0001),
+            (0x7ff0_0000_0000_0000, 0x3ff0_0000_0000_0000),
+            (0xfff0_0000_0000_0000, 0),
+            (0xbff0_0000_0000_0000, 0),
+            (1, 1),
+        ];
+        for (input, expected) in cases {
+            let value = f64::from_bits(input);
+            let object = unsafe { color_with_rgba(class, selector, value, value, value, value) };
+            let (r, g, b, a) = unsafe { components(object) };
+            for component in [r, g, b, a] {
+                assert_eq!(component.to_bits(), expected);
+            }
+        }
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn white_factories_keep_native_classes_spaces_components_and_clamping() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let class = objc::class::ptr(objc::class::lookup(c"NSColor").unwrap()) as Id;
+        let send0: unsafe extern "C" fn(Id, Sel) -> Id =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let integer: unsafe extern "C" fn(Id, Sel) -> isize =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let string: unsafe extern "C" fn(Id, Sel) -> Id =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+
+        for (selector, expected_class, expected_space, model) in [
+            (
+                "colorWithCalibratedWhite:alpha:",
+                "NSCalibratedWhiteColor",
+                "NSCalibratedWhiteColorSpace",
+                0,
+            ),
+            (
+                "colorWithDeviceWhite:alpha:",
+                "NSDeviceWhiteColor",
+                "NSDeviceWhiteColorSpace",
+                0,
+            ),
+            (
+                "colorWithWhite:alpha:",
+                "NSColorSpaceColor",
+                "NSCustomColorSpace",
+                0,
+            ),
+        ] {
+            let color = unsafe { color_with_white(class, objc::sel::get(selector), 0.25, 0.75) };
+            assert_eq!(
+                unsafe { objc::object::class_of(color) }.unwrap().name_str(),
+                expected_class
+            );
+            assert_eq!(unsafe { components(color) }, (0.25, 0.25, 0.25, 0.75));
+            assert_eq!(
+                unsafe { integer(color, objc::sel::get("numberOfComponents")) },
+                2
+            );
+            let name = unsafe { string(color, objc::sel::get("colorSpaceName")) };
+            assert_eq!(
+                unsafe { foundation::string::bytes(name) },
+                expected_space.as_bytes()
+            );
+            let space = unsafe { send0(color, objc::sel::get("colorSpace")) };
+            assert_eq!(
+                unsafe { integer(space, objc::sel::get("numberOfColorComponents")) },
+                1
+            );
+            assert_eq!(
+                unsafe { integer(space, objc::sel::get("colorSpaceModel")) },
+                model
+            );
+        }
+
+        for (input, expected) in [
+            (-1.0f64, 0.0f64.to_bits()),
+            (2.0, 1.0f64.to_bits()),
+            (f64::NAN, 1.0f64.to_bits()),
+            (-0.0, (-0.0f64).to_bits()),
+        ] {
+            let color = unsafe {
+                color_with_white(
+                    class,
+                    objc::sel::get("colorWithCalibratedWhite:alpha:"),
+                    input,
+                    input,
+                )
+            };
+            let white = unsafe { &*color.cast::<WhiteColor>() };
+            assert_eq!(white.white.to_bits(), expected);
+            assert_eq!(white.alpha.to_bits(), expected);
+        }
+
+        let extended =
+            unsafe { color_with_white(class, objc::sel::get("colorWithWhite:alpha:"), 1.25, -0.5) };
+        assert_eq!(unsafe { components(extended) }, (1.25, 1.25, 1.25, -0.5));
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn white_alpha_replacement_and_cgcolor_preserve_gray_storage() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let class = objc::class::ptr(objc::class::lookup(c"NSColor").unwrap()) as Id;
+        for selector in [
+            "colorWithCalibratedWhite:alpha:",
+            "colorWithDeviceWhite:alpha:",
+        ] {
+            let color = unsafe { color_with_white(class, objc::sel::get(selector), 0.4, 0.6) };
+            assert_eq!(
+                unsafe { white_with_alpha(color, std::ptr::null(), 0.6) },
+                color
+            );
+            let replaced = unsafe { white_with_alpha(color, std::ptr::null(), 0.2) };
+            assert_eq!(
+                unsafe { objc::object::class_of(replaced) }
+                    .unwrap()
+                    .name_str(),
+                unsafe { objc::object::class_of(color) }.unwrap().name_str()
+            );
+            assert_eq!(unsafe { components(replaced) }, (0.4, 0.4, 0.4, 0.2));
+            let first = unsafe { white_cg_color(color, std::ptr::null()) };
+            let second = unsafe { white_cg_color(color, std::ptr::null()) };
+            assert_eq!(first, second);
+            let values = unsafe { crate::cgcontext::CGColorGetComponents(first as _) };
+            assert_eq!(
+                unsafe { *(values as *const [f64; 4]) },
+                [0.4, 0.4, 0.4, 0.6]
+            );
+        }
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn basic_achromatic_singletons_are_cached_gray_space_colors() {
+        crate::bootstrap();
+        crate::appearance::use_aqua_on_this_thread();
+        for (name, expected) in [
+            ("clearColor", (0.0, 0.0, 0.0, 0.0)),
+            ("blackColor", (0.0, 0.0, 0.0, 1.0)),
+            ("whiteColor", (1.0, 1.0, 1.0, 1.0)),
+            ("grayColor", (0.5, 0.5, 0.5, 1.0)),
+        ] {
+            let first = unsafe { named(std::ptr::null_mut(), objc::sel::get(name)) };
+            let second = unsafe { named(std::ptr::null_mut(), objc::sel::get(name)) };
+            assert_eq!(first, second);
+            assert_eq!(
+                unsafe { objc::object::class_of(first) }.unwrap().name_str(),
+                "NSCachedColorSpaceColor"
+            );
+            assert_eq!(unsafe { components(first) }, expected);
+        }
+    }
+
+    #[test]
+    fn color_space_conversion_preserves_exact_identity_and_rejects_other_spaces() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let class = objc::class::ptr(objc::class::lookup(c"NSColor").unwrap()) as Id;
+        let calibrated = unsafe {
+            color_with_rgba(
+                class,
+                objc::sel::get("colorWithCalibratedRed:green:blue:alpha:"),
+                0.2,
+                0.3,
+                0.4,
+                0.5,
+            )
+        };
+        let device = unsafe {
+            color_with_rgba(
+                class,
+                objc::sel::get("colorWithDeviceRed:green:blue:alpha:"),
+                0.2,
+                0.3,
+                0.4,
+                0.5,
+            )
+        };
+        let device_white = unsafe {
+            color_with_white(
+                class,
+                objc::sel::get("colorWithDeviceWhite:alpha:"),
+                0.4,
+                0.5,
+            )
+        };
+        let gray = space::gray(0.4, 0.5, false);
+        let get: unsafe extern "C" fn(Id, Sel) -> Id =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let convert: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let spaces = [calibrated, device, gray].map(|color| unsafe {
+            darwin::call_as_darwin!(get(color, objc::sel::get("colorSpace")))
+        });
+        assert!(spaces[0] != spaces[1] && spaces[1] != spaces[2] && spaces[0] != spaces[2]);
+        for (color, own) in [calibrated, device, gray].into_iter().zip(spaces) {
+            assert_eq!(
+                unsafe {
+                    darwin::call_as_darwin!(convert(
+                        color,
+                        objc::sel::get("colorUsingColorSpace:"),
+                        own
+                    ))
+                },
+                color
+            );
+            assert!(
+                unsafe {
+                    darwin::call_as_darwin!(convert(
+                        color,
+                        objc::sel::get("colorUsingColorSpace:"),
+                        std::ptr::null_mut()
+                    ))
+                }
+                .is_null()
+            );
+        }
+        assert!(
+            unsafe {
+                darwin::call_as_darwin!(convert(
+                    calibrated,
+                    objc::sel::get("colorUsingColorSpace:"),
+                    spaces[1]
+                ))
+            }
+            .is_null()
+        );
+        for gray_color in [device_white, gray] {
+            let converted = unsafe {
+                darwin::call_as_darwin!(convert(
+                    gray_color,
+                    objc::sel::get("colorUsingColorSpace:"),
+                    spaces[0]
+                ))
+            };
+            assert!(!converted.is_null());
+            assert_eq!(unsafe { components(converted) }, unsafe {
+                components(gray_color)
+            });
+        }
+        objc::arc::pool_pop(pool);
+    }
 
     /// Every named colour answers, and answers with its own components - which
     /// is the claim one shared implementation has to earn.
@@ -708,7 +1473,7 @@ mod tests {
         objc::arc::pool_pop(pool);
         // SAFETY: still live, because nothing autoreleased it.
         assert_eq!(unsafe { components(first) }, before);
-        assert_eq!(before, (0.0, 0.0, 0.0, 1.0));
+        assert_eq!(before, (0.0, 0.0, 0.0, 216.0 / 255.0));
     }
 
     #[test]
@@ -754,10 +1519,11 @@ mod tests {
         assert_eq!(old, new);
     }
 
-    /// A highlight moves each component toward white by the level and keeps alpha.
+    /// A highlight blends all four components toward the system highlight color.
     #[test]
     fn highlight_with_level_blends_toward_white() {
         crate::bootstrap();
+        crate::appearance::use_aqua_on_this_thread();
         let color = make(0.2, 0.4, 0.0, 0.5);
         // SAFETY: `-highlightWithLevel:` is `id (id, SEL, double)`.
         let f: unsafe extern "C" fn(Id, Sel, f64) -> Id =
@@ -766,17 +1532,67 @@ mod tests {
         // SAFETY: colours this crate just made.
         let (r, g, b, a) = unsafe { components(f(color, sel, 0.5)) };
         assert!((r - 0.6).abs() < 1e-9 && (g - 0.7).abs() < 1e-9 && (b - 0.5).abs() < 1e-9);
-        assert_eq!(a, 0.5);
+        assert_eq!(a, 0.75);
         // SAFETY: as above.
         assert_eq!(
             unsafe { components(f(color, sel, 7.0)) },
-            (1.0, 1.0, 1.0, 0.5)
+            (1.0, 1.0, 1.0, 1.0)
         );
         // SAFETY: as above.
         assert_eq!(
             unsafe { components(f(color, sel, 0.0)) },
             (0.2, 0.4, 0.0, 0.5)
         );
+    }
+
+    #[test]
+    fn recovered_physical_palette_bytes_are_exact_in_both_appearances() {
+        crate::bootstrap();
+        crate::appearance::use_aqua_on_this_thread();
+        for (name, expected) in [
+            ("controlColor", (1.0, 1.0, 1.0, 1.0)),
+            ("disabledControlTextColor", (0.0, 0.0, 0.0, 63.0 / 255.0)),
+            (
+                "keyboardFocusIndicatorColor",
+                (59.0 / 255.0, 153.0 / 255.0, 252.0 / 255.0, 1.0),
+            ),
+            (
+                "underPageBackgroundColor",
+                (150.0 / 255.0, 150.0 / 255.0, 150.0 / 255.0, 229.0 / 255.0),
+            ),
+            (
+                "systemGrayColor",
+                (142.0 / 255.0, 142.0 / 255.0, 147.0 / 255.0, 1.0),
+            ),
+        ] {
+            assert_eq!(named_components(name), Some(expected), "{name}");
+        }
+
+        let class = objc::class::lookup(c"NSAppearance").expect("appearance");
+        let named: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let dark_name = foundation::notification::name_object(crate::appearance::DARK_AQUA) as Id;
+        let dark = unsafe {
+            named(
+                objc::class::ptr(class) as Id,
+                objc::sel::get("appearanceNamed:"),
+                dark_name,
+            )
+        };
+        crate::appearance::with_current(dark, || {
+            for (name, expected) in [
+                ("controlColor", (1.0, 1.0, 1.0, 63.0 / 255.0)),
+                ("headerColor", (1.0, 1.0, 1.0, 1.0)),
+                ("gridColor", (26.0 / 255.0, 26.0 / 255.0, 26.0 / 255.0, 1.0)),
+                (
+                    "keyboardFocusIndicatorColor",
+                    (37.0 / 255.0, 173.0 / 255.0, 1.0, 127.0 / 255.0),
+                ),
+                ("systemBlueColor", (10.0 / 255.0, 132.0 / 255.0, 1.0, 1.0)),
+            ] {
+                assert_eq!(named_components(name), Some(expected), "{name}");
+            }
+        });
     }
 
     /// And something that is not a colour reads as opaque black rather than as
@@ -792,6 +1608,142 @@ mod tests {
             unsafe { components(std::ptr::null_mut()) },
             (0.0, 0.0, 0.0, 1.0)
         );
+    }
+
+    fn pixel_after_rect_operation(
+        destination: [u8; 4],
+        source: [f64; 4],
+        operation: usize,
+    ) -> [u8; 4] {
+        crate::bootstrap();
+        let mut pixel = destination;
+        // SAFETY: one writable premultiplied RGBA pixel for a 1x1 context.
+        unsafe {
+            let context = crate::cgcontext::CGBitmapContextCreate(
+                pixel.as_mut_ptr().cast(),
+                1,
+                1,
+                8,
+                4,
+                std::ptr::null(),
+                1,
+            );
+            FILL.with(|fill| fill.set(source));
+            fill_rect_in_context(
+                context,
+                NSRect {
+                    origin: NSPoint::default(),
+                    size: NSSize {
+                        width: 1.0,
+                        height: 1.0,
+                    },
+                },
+                operation,
+            );
+            crate::cgcontext::CGContextRelease(context);
+        }
+        pixel
+    }
+
+    #[test]
+    fn rect_fill_operation_uses_porter_duff_and_modern_blends() {
+        assert_eq!(
+            pixel_after_rect_operation([0, 0, 255, 255], [1.0, 0.0, 0.0, 0.5], 1),
+            [128, 0, 0, 128]
+        );
+        assert_eq!(
+            pixel_after_rect_operation([0, 0, 255, 255], [1.0, 0.0, 0.0, 0.5], 2),
+            [128, 0, 127, 255]
+        );
+        assert_eq!(
+            pixel_after_rect_operation([0, 255, 255, 255], [1.0, 1.0, 0.0, 1.0], 14),
+            [0, 255, 0, 255]
+        );
+    }
+
+    #[test]
+    fn rect_fill_operation_restores_the_previous_composite_state() {
+        crate::bootstrap();
+        let mut pixel = [255u8; 4];
+        let rect = NSRect {
+            origin: NSPoint::default(),
+            size: NSSize {
+                width: 1.0,
+                height: 1.0,
+            },
+        };
+        // SAFETY: one writable premultiplied RGBA pixel for a 1x1 context.
+        unsafe {
+            let context = crate::cgcontext::CGBitmapContextCreate(
+                pixel.as_mut_ptr().cast(),
+                1,
+                1,
+                8,
+                4,
+                std::ptr::null(),
+                1,
+            );
+            crate::cgcontext::CGContextSetBlendMode(context, 16);
+            FILL.with(|fill| fill.set([1.0, 0.0, 0.0, 1.0]));
+            fill_rect_in_context(context, rect, 1);
+            crate::cgcontext::CGContextFillRect(context, rect);
+            crate::cgcontext::CGContextRelease(context);
+        }
+        assert_eq!(pixel, [0; 4]);
+    }
+
+    #[test]
+    fn set_fill_updates_the_current_graphics_port() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let mut pixel = [0u8; 4];
+        // SAFETY: one writable premultiplied RGBA pixel and registered
+        // NSGraphicsContext class methods with the signatures below.
+        unsafe {
+            let context = crate::cgcontext::CGBitmapContextCreate(
+                pixel.as_mut_ptr().cast(),
+                1,
+                1,
+                8,
+                4,
+                std::ptr::null(),
+                1,
+            );
+            let class = objc::class::lookup(c"NSGraphicsContext").expect("NSGraphicsContext");
+            let class = objc::class::ptr(class).cast();
+            let wrap: unsafe extern "C" fn(Id, Sel, *const c_void, u8) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let graphics = wrap(
+                class,
+                objc::sel::get("graphicsContextWithGraphicsPort:flipped:"),
+                context,
+                0,
+            );
+            let set_current: unsafe extern "C" fn(Id, Sel, Id) =
+                std::mem::transmute(objc::msg::entry());
+            set_current(class, objc::sel::get("setCurrentContext:"), graphics);
+
+            let red = make(1.0, 0.0, 0.0, 1.0);
+            set_fill(red, objc::sel::get("setFill"));
+            crate::cgcontext::CGContextFillRect(
+                context,
+                NSRect {
+                    origin: NSPoint::default(),
+                    size: NSSize {
+                        width: 1.0,
+                        height: 1.0,
+                    },
+                },
+            );
+            set_current(
+                class,
+                objc::sel::get("setCurrentContext:"),
+                std::ptr::null_mut(),
+            );
+            crate::cgcontext::CGContextRelease(context);
+        }
+        objc::arc::pool_pop(pool);
+        assert_eq!(pixel, [255, 0, 0, 255]);
     }
 }
 
@@ -836,11 +1788,30 @@ pub extern "C" fn NSRectClip(rect: NSRect) {
     crate::bezier::clip_rect(rect);
 }
 
+fn fill_rect_in_context(context: corefoundation::base::CFTypeRef, rect: NSRect, operation: usize) {
+    let [red, green, blue, alpha] = FILL.with(Cell::get);
+    // AppKit's colour is kept beside the Quartz state here, so carry both the
+    // colour and operation across while leaving the caller's state unchanged.
+    unsafe {
+        crate::cgcontext::CGContextSaveGState(context);
+        crate::cgcontext::CGContextSetCompositeOperation(context, operation as i32);
+        crate::cgcontext::CGContextSetRGBFillColor(context, red, green, blue, alpha);
+        crate::cgcontext::CGContextFillRect(context, rect);
+        crate::cgcontext::CGContextRestoreGState(context);
+    }
+}
+
 /// `void NSRectFillUsingOperation(NSRect, NSCompositingOperation)`.
-///
-/// FIXME (ACCURACY): every operation draws source-over, which is right for
-/// `NSCompositingOperationSourceOver`, and for `Copy` with an opaque colour.
 #[allow(non_snake_case)]
-pub extern "C" fn NSRectFillUsingOperation(rect: NSRect, _operation: usize) {
-    NSRectFill(rect);
+pub extern "C" fn NSRectFillUsingOperation(rect: NSRect, operation: usize) {
+    if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+        return;
+    }
+    if operation >= 29 {
+        objc::fail!("{operation} is not a valid NSCompositingOperation");
+    }
+    let Some((context, _)) = crate::backing::current_port() else {
+        return NSRectFill(rect);
+    };
+    fill_rect_in_context(context, rect, operation);
 }

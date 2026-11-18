@@ -968,11 +968,63 @@ pub(crate) fn draw_tinted(receiver: Id, destination: NSRect, tint: [f64; 4]) {
     );
 }
 
-/// `NSDrawNinePartImage`: corners at their own size, edges and center
-/// stretched over what is left.
-///
-/// FIXME (ACCURACY): Apple tiles the edge and center fills rather than
-/// stretching them; the two agree for the uniform fills this is used with.
+fn tiled_rects(destination: NSRect, tile: NSSize, flipped: bool) -> Vec<(NSRect, NSRect)> {
+    if destination.size.width <= 0.0
+        || destination.size.height <= 0.0
+        || tile.width <= 0.0
+        || tile.height <= 0.0
+    {
+        return Vec::new();
+    }
+    let columns = (destination.size.width / tile.width).ceil() as usize;
+    let rows = (destination.size.height / tile.height).ceil() as usize;
+    let mut out = Vec::with_capacity(columns.saturating_mul(rows));
+    for row in 0..rows {
+        let y = destination.origin.y + row as f64 * tile.height;
+        let height = tile
+            .height
+            .min(destination.origin.y + destination.size.height - y);
+        for column in 0..columns {
+            let x = destination.origin.x + column as f64 * tile.width;
+            let width = tile
+                .width
+                .min(destination.origin.x + destination.size.width - x);
+            out.push((
+                NSRect {
+                    origin: NSPoint { x, y },
+                    size: NSSize { width, height },
+                },
+                NSRect {
+                    origin: NSPoint {
+                        x: 0.0,
+                        y: if flipped { tile.height - height } else { 0.0 },
+                    },
+                    size: NSSize { width, height },
+                },
+            ));
+        }
+    }
+    out
+}
+
+fn draw_tiled(image: Id, destination: NSRect, operation: usize, fraction: f64, flipped: bool) {
+    let size = image_of(image).size;
+    let selector = objc::sel::get("drawInRect:fromRect:operation:fraction:respectFlipped:hints:");
+    for (destination, source) in tiled_rects(destination, size, flipped) {
+        draw(
+            image,
+            selector,
+            destination,
+            source,
+            operation,
+            fraction,
+            flipped,
+        );
+    }
+}
+
+/// `NSDrawNinePartImage`: corners at their own size, with edges and center
+/// tiled over what remains.
 #[allow(non_snake_case, clippy::too_many_arguments)]
 pub unsafe extern "C" fn NSDrawNinePartImage(
     frame: NSRect,
@@ -1019,7 +1071,6 @@ pub unsafe extern "C" fn NSDrawNinePartImage(
         [left, center, right],
         [top_left, top, top_right],
     ];
-    let sel = objc::sel::get("drawInRect:fromRect:operation:fraction:respectFlipped:hints:");
     for (row, images) in grid.iter().enumerate() {
         // Grid rows run bottom to top; a flipped context lays them out the other way.
         let at = match flipped != 0 {
@@ -1040,16 +1091,7 @@ pub unsafe extern "C" fn NSDrawNinePartImage(
                     height: heights[at],
                 },
             };
-            let whole = NSRect::default();
-            draw(
-                image,
-                sel,
-                destination,
-                whole,
-                operation,
-                fraction,
-                flipped != 0,
-            );
+            draw_tiled(image, destination, operation, fraction, flipped != 0);
         }
     }
 }
@@ -1316,6 +1358,101 @@ mod tests {
         // A truncated header is not a size to be guessed at either.
         assert_eq!(recognise(b"\x89PNG\r\n\x1a\n"), None);
     }
+
+    #[test]
+    fn nine_part_tiles_keep_natural_size_and_crop_only_the_last_repeat() {
+        let destination = NSRect {
+            origin: NSPoint::default(),
+            size: NSSize {
+                width: 5.0,
+                height: 3.0,
+            },
+        };
+        let tile = NSSize {
+            width: 2.0,
+            height: 2.0,
+        };
+        let regular = tiled_rects(destination, tile, false);
+        assert_eq!(regular.len(), 6);
+        assert_eq!(
+            regular[0],
+            (
+                destination_with(0.0, 0.0, 2.0, 2.0),
+                destination_with(0.0, 0.0, 2.0, 2.0)
+            )
+        );
+        assert_eq!(
+            regular[2],
+            (
+                destination_with(4.0, 0.0, 1.0, 2.0),
+                destination_with(0.0, 0.0, 1.0, 2.0)
+            )
+        );
+        assert_eq!(
+            regular[5],
+            (
+                destination_with(4.0, 2.0, 1.0, 1.0),
+                destination_with(0.0, 0.0, 1.0, 1.0)
+            )
+        );
+        let flipped = tiled_rects(destination, tile, true);
+        assert_eq!(flipped[5].1, destination_with(0.0, 1.0, 1.0, 1.0));
+    }
+
+    #[test]
+    fn nine_part_center_repeats_pixels_instead_of_stretching_them() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let tile = empty(NSSize {
+            width: 2.0,
+            height: 1.0,
+        });
+        unsafe { lock_focus_flipped(tile, objc::sel::get("lockFocusFlipped:"), 1) };
+        crate::color::restore([1.0, 0.0, 0.0, 1.0], [0.0; 4]);
+        crate::color::NSRectFill(destination_with(0.0, 0.0, 1.0, 1.0));
+        crate::color::restore([0.0, 0.0, 1.0, 1.0], [0.0; 4]);
+        crate::color::NSRectFill(destination_with(1.0, 0.0, 1.0, 1.0));
+        unsafe { unlock_focus(tile, objc::sel::get("unlockFocus")) };
+
+        let target = empty(NSSize {
+            width: 5.0,
+            height: 1.0,
+        });
+        unsafe {
+            lock_focus_flipped(target, objc::sel::get("lockFocusFlipped:"), 1);
+            NSDrawNinePartImage(
+                destination_with(0.0, 0.0, 5.0, 1.0),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                tile,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                1,
+                1.0,
+                1,
+            );
+            unlock_focus(target, objc::sel::get("unlockFocus"));
+        }
+        let pixels = &bitmap(target).expect("target pixels").pixels;
+        let pixels = pixels.as_chunks::<4>().0;
+        assert_ne!(pixels[0], pixels[1]);
+        assert_eq!(
+            pixels,
+            &[pixels[0], pixels[1], pixels[0], pixels[1], pixels[0]]
+        );
+        objc::arc::pool_pop(pool);
+    }
+
+    fn destination_with(x: f64, y: f64, width: f64, height: f64) -> NSRect {
+        NSRect {
+            origin: NSPoint { x, y },
+            size: NSSize { width, height },
+        }
+    }
 }
 
 /// `NSBitmapImageRep`: a decoded raster a program can read or write directly.
@@ -1331,15 +1468,11 @@ pub mod bitmap {
     #[repr(C)]
     pub struct BitmapRep {
         isa: *const c_void,
-        /// The pixels, owned here. Leaked with the object rather than freed at
-        /// `-dealloc`, because the guest may still be holding the pointer
-        /// `-bitmapData` gave it - Apple's rep owns its buffer for exactly as
-        /// long as the rep, and this runtime has no `-dealloc` to hang the free
-        /// on that would be reached at the right time.
+        // FIXME (ACCURACY): this storage still differs from Apple's private rep layout.
+        /// Owned pixel storage; a bitmap graphics context keeps this rep alive.
         pixels: *mut Vec<u8>,
-        /// A buffer the *guest* supplied, which this object must not free and
-        /// must not copy: the guest writes through it.
-        supplied: *mut u8,
+        /// Up to five caller-supplied or owned plane starts.
+        planes: [*mut u8; MAX_PLANES],
         width: usize,
         height: usize,
         samples: usize,
@@ -1347,17 +1480,14 @@ pub mod bitmap {
         bits_per_pixel: usize,
         bytes_per_row: usize,
         has_alpha: usize,
-        /// `-setSize:`, the rep's size in *points*, or zero for one that has
-        /// not been told a size.
-        ///
-        /// Zero rather than a copy of the pixel dimensions at init, so that
-        /// `-size` answers the pixels for as long as nobody has said otherwise:
-        /// the two differ only for a rep that stands for a scaled image - a 2x
-        /// rep is half as many points as pixels - and that is exactly what the
-        /// setter is for.
+        is_planar: usize,
+        format: usize,
+        space: Id,
+        /// Size in points, initialized from pixel dimensions.
         declared: NSSize,
     }
 
+    const MAX_PLANES: usize = 5;
     pub const INSTANCE_SIZE: usize = size_of::<BitmapRep>();
 
     fn rep_of<'a>(receiver: Id) -> &'a mut BitmapRep {
@@ -1365,18 +1495,61 @@ pub mod bitmap {
         unsafe { &mut *(receiver as *mut BitmapRep) }
     }
 
-    /// Fill in the fields a decoded bitmap determines.
-    fn adopt(receiver: Id, bitmap: crate::raster::Bitmap) -> Id {
+    fn adopt_owned(rep: &mut BitmapRep, pixels: Vec<u8>, plane_count: usize) {
+        let mut pixels = Box::new(pixels);
+        let plane_size = rep.bytes_per_row * rep.height;
+        let base = pixels.as_mut_ptr();
+        for (plane, slot) in rep.planes.iter_mut().take(plane_count).enumerate() {
+            // SAFETY: the allocation contains plane_count consecutive planes.
+            *slot = unsafe { base.add(plane * plane_size) };
+        }
+        rep.pixels = Box::into_raw(pixels);
+    }
+
+    fn adopt_with_space(receiver: Id, bitmap: crate::raster::Bitmap, space: Id) -> Id {
         let rep = rep_of(receiver);
         rep.width = bitmap.width as usize;
         rep.height = bitmap.height as usize;
+        rep.declared = NSSize {
+            width: bitmap.width as f64,
+            height: bitmap.height as f64,
+        };
         rep.samples = 4;
         rep.bits_per_sample = 8;
         rep.bits_per_pixel = 32;
         rep.bytes_per_row = bitmap.bytes_per_row();
         rep.has_alpha = 1;
-        rep.pixels = Box::into_raw(Box::new(bitmap.pixels));
+        rep.is_planar = 0;
+        rep.space = space;
+        adopt_owned(rep, bitmap.pixels, 1);
         receiver
+    }
+
+    /// Fill in the fields an unprofiled bitmap determines.
+    fn adopt(receiver: Id, bitmap: crate::raster::Bitmap) -> Id {
+        let space = objc::arc::retain(unsafe {
+            crate::color::shared_rgb_space(
+                std::ptr::null_mut(),
+                objc::sel::get("genericRGBColorSpace"),
+            )
+        });
+        adopt_with_space(receiver, bitmap, space)
+    }
+
+    fn adopt_profiled(receiver: Id, decoded: crate::raster::Decoded) -> Id {
+        let space = decoded
+            .icc_profile
+            .as_deref()
+            .and_then(crate::color::profile_space)
+            .unwrap_or_else(|| {
+                objc::arc::retain(unsafe {
+                    crate::color::shared_rgb_space(
+                        std::ptr::null_mut(),
+                        objc::sel::get("genericRGBColorSpace"),
+                    )
+                })
+            });
+        adopt_with_space(receiver, decoded.bitmap, space)
     }
 
     unsafe extern "C" fn init_with_data(receiver: Id, _sel: Sel, data: Id) -> Id {
@@ -1388,8 +1561,8 @@ pub mod bitmap {
         else {
             return std::ptr::null_mut();
         };
-        match crate::raster::decode(bytes) {
-            Some(bitmap) => adopt(receiver, bitmap),
+        match crate::raster::decode_profiled(bytes) {
+            Some(decoded) => adopt_profiled(receiver, decoded),
             None => std::ptr::null_mut(),
         }
     }
@@ -1417,12 +1590,15 @@ pub mod bitmap {
         for pixel in pixels.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
-        adopt(
+        adopt_profiled(
             receiver,
-            crate::raster::Bitmap {
-                width: width as u32,
-                height: height as u32,
-                pixels,
+            crate::raster::Decoded {
+                bitmap: crate::raster::Bitmap {
+                    width: width as u32,
+                    height: height as u32,
+                    pixels,
+                },
+                icc_profile: crate::graphics::image_icc_profile(cg_image),
             },
         )
     }
@@ -1453,47 +1629,126 @@ pub mod bitmap {
         has_alpha: u8,
         is_planar: u8,
         _colour_space: Id,
-        _format: usize,
+        format: usize,
         bytes_per_row: isize,
         bits_per_pixel: isize,
     ) -> Id {
-        if is_planar != 0 {
-            objc::fail!(
-                "-[NSBitmapImageRep initWithBitmapDataPlanes:...]: a planar rep keeps each \
-                 channel in its own buffer, and this runtime only has the interleaved layout"
-            );
+        let reject = || {
+            eprintln!("Inconsistent set of values to create NSBitmapImageRep");
+            objc::arc::release(receiver);
+            std::ptr::null_mut()
+        };
+        let (Ok(width), Ok(height), Ok(bits_per_sample), Ok(samples)) = (
+            usize::try_from(width),
+            usize::try_from(height),
+            usize::try_from(bits_per_sample),
+            usize::try_from(samples),
+        ) else {
+            return reject();
+        };
+        if width == 0 || height == 0 || !(1..=MAX_PLANES).contains(&samples) {
+            return reject();
         }
-        if width <= 0 || height <= 0 || bits_per_sample != 8 || !matches!(samples, 3 | 4) {
-            objc::fail!(
-                "-[NSBitmapImageRep initWithBitmapDataPlanes:...]: this runtime makes \
-                 eight-bit-per-sample reps of three or four samples, not {samples} samples of \
-                 {bits_per_sample} bits"
-            );
+        let Some((space_number, space, color_components)) =
+            crate::color::bitmap_color_space(_colour_space)
+        else {
+            return reject();
+        };
+        let space_number = if space_number == 6 { 2 } else { space_number };
+        if color_components
+            .is_some_and(|components| components + usize::from(has_alpha != 0) != samples)
+        {
+            return reject();
         }
+        let floating = format & FLOATING_POINT_SAMPLES as usize != 0;
+        if (floating && !matches!(bits_per_sample, 16 | 32))
+            || (!floating && !matches!(bits_per_sample, 1 | 2 | 4 | 8 | 12 | 16))
+            || !matches!((format >> 8) & 0xf, 0 | 1 | 2 | 4 | 8)
+        {
+            return reject();
+        }
+        if space_number >= 2 && bits_per_sample == 12 {
+            return reject();
+        }
+        let planar = is_planar != 0;
+        let minimum_bits = match bits_per_sample.checked_mul(if planar { 1 } else { samples }) {
+            Some(bits) => bits,
+            None => return reject(),
+        };
+        let bits_per_pixel = match bits_per_pixel {
+            value if value > 0 => value as usize,
+            _ => minimum_bits,
+        };
+        if bits_per_pixel != minimum_bits
+            && (planar
+                || space_number != 2
+                || samples != 3
+                || !matches!(
+                    (bits_per_sample, bits_per_pixel),
+                    (4, 16) | (8, 32) | (16, 64) | (32, 128)
+                ))
+        {
+            return reject();
+        }
+        let row_bits = match width.checked_mul(bits_per_pixel) {
+            Some(bits) => bits,
+            None => return reject(),
+        };
+        let bytes_per_row = match bytes_per_row {
+            value if value > 0 => value as usize,
+            _ => row_bits.div_ceil(8),
+        };
+        if bytes_per_row
+            .checked_mul(8)
+            .is_none_or(|bits| bits < row_bits)
+        {
+            return reject();
+        }
+        let plane_size = match bytes_per_row.checked_mul(height) {
+            Some(size) => size,
+            None => return reject(),
+        };
+        let plane_count = if planar { samples } else { 1 };
+        let total = match plane_size.checked_mul(plane_count) {
+            Some(size) => size,
+            None => return reject(),
+        };
+        // SAFETY: a non-null planes array has one pointer per planar sample,
+        // or one for interleaved storage, by the initializer contract.
+        let supplied = !planes.is_null() && !(unsafe { *planes }).is_null();
+        let owned = if supplied {
+            None
+        } else {
+            let mut pixels = Vec::new();
+            if pixels.try_reserve_exact(total).is_err() {
+                return reject();
+            }
+            pixels.resize(total, 0);
+            Some(pixels)
+        };
         let rep = rep_of(receiver);
-        rep.width = width as usize;
-        rep.height = height as usize;
-        rep.samples = samples as usize;
-        rep.bits_per_sample = 8;
+        rep.width = width;
+        rep.height = height;
+        rep.declared = NSSize {
+            width: width as f64,
+            height: height as f64,
+        };
+        rep.samples = samples;
+        rep.bits_per_sample = bits_per_sample;
         rep.has_alpha = (has_alpha != 0) as usize;
-        rep.bits_per_pixel = match bits_per_pixel > 0 {
-            true => bits_per_pixel as usize,
-            false => samples as usize * 8,
-        };
-        rep.bytes_per_row = match bytes_per_row > 0 {
-            true => bytes_per_row as usize,
-            false => rep.width * rep.bits_per_pixel / 8,
-        };
+        rep.is_planar = usize::from(planar);
+        rep.format = format;
+        rep.bits_per_pixel = bits_per_pixel;
+        rep.bytes_per_row = bytes_per_row;
+        rep.space = objc::arc::retain(space);
 
-        // SAFETY: `planes` is null or an array of at least one pointer, which is
-        // what the method's contract says.
-        let supplied = match planes.is_null() {
-            true => std::ptr::null_mut(),
-            false => unsafe { *planes },
-        };
-        match supplied.is_null() {
-            true => rep.pixels = Box::into_raw(Box::new(vec![0u8; rep.bytes_per_row * rep.height])),
-            false => rep.supplied = supplied,
+        if supplied {
+            for (index, slot) in rep.planes.iter_mut().take(plane_count).enumerate() {
+                // SAFETY: as above.
+                *slot = unsafe { *planes.add(index) };
+            }
+        } else {
+            adopt_owned(rep, owned.expect("allocated bitmap storage"), plane_count);
         }
         receiver
     }
@@ -1554,17 +1809,20 @@ pub mod bitmap {
         }
         let rep = rep_of(object);
         let stride = rep.width.checked_mul(4)?;
-        if rep.bits_per_sample != 8 || rep.bits_per_pixel != 32 || rep.bytes_per_row != stride {
+        if rep.is_planar != 0
+            || rep.bits_per_sample != 8
+            || rep.bits_per_pixel != 32
+            || rep.bytes_per_row != stride
+        {
             return None;
         }
         let wanted = stride.checked_mul(rep.height)?;
-        let pixels = match rep.supplied.is_null() {
-            // SAFETY: the buffer the guest supplied, which it declared covers
-            // `bytes_per_row * height`.
-            false => unsafe { std::slice::from_raw_parts(rep.supplied, wanted) }.to_vec(),
-            // SAFETY: a buffer this object leaked.
-            true => unsafe { rep.pixels.as_ref() }?.clone(),
-        };
+        let plane = rep.planes[0];
+        if plane.is_null() {
+            return None;
+        }
+        // SAFETY: the first interleaved plane covers bytes_per_row * height.
+        let pixels = unsafe { std::slice::from_raw_parts(plane, wanted) }.to_vec();
         if pixels.len() < wanted {
             return None;
         }
@@ -1576,14 +1834,17 @@ pub mod bitmap {
     }
 
     unsafe extern "C" fn bitmap_data(receiver: Id, _sel: Sel) -> *mut u8 {
-        let rep = rep_of(receiver);
-        if !rep.supplied.is_null() {
-            return rep.supplied;
+        rep_of(receiver).planes[0]
+    }
+
+    unsafe extern "C" fn get_bitmap_data_planes(receiver: Id, _sel: Sel, out: *mut *mut u8) {
+        if out.is_null() {
+            return;
         }
-        match rep.pixels.is_null() {
-            true => std::ptr::null_mut(),
-            // SAFETY: a buffer this object leaked, which outlives every caller.
-            false => unsafe { (*rep.pixels).as_mut_ptr() },
+        let rep = rep_of(receiver);
+        for (index, plane) in rep.planes.iter().enumerate() {
+            // SAFETY: AppKit's output array has five pointer slots.
+            unsafe { out.add(index).write_unaligned(*plane) };
         }
     }
 
@@ -1615,32 +1876,239 @@ pub mod bitmap {
         (rep_of(receiver).has_alpha != 0) as u8
     }
 
-    unsafe extern "C" fn is_planar(_receiver: Id, _sel: Sel) -> u8 {
-        0
+    unsafe extern "C" fn is_planar(receiver: Id, _sel: Sel) -> u8 {
+        (rep_of(receiver).is_planar != 0) as u8
     }
 
-    /// `-size`: what the rep was told it measures, in points, and the pixel
-    /// count until it is told. A rep whose size differs from its pixels is a
-    /// scaled one, and only `-setSize:` can say so - nothing here reads a DPI
-    /// out of an image.
-    unsafe extern "C" fn rep_size(receiver: Id, _sel: Sel) -> NSSize {
-        let rep = rep_of(receiver);
-        match rep.declared.width > 0.0 && rep.declared.height > 0.0 {
-            true => rep.declared,
-            false => NSSize {
-                width: rep.width as f64,
-                height: rep.height as f64,
-            },
+    unsafe extern "C" fn bitmap_format(receiver: Id, _sel: Sel) -> usize {
+        rep_of(receiver).format
+    }
+
+    unsafe extern "C" fn color_space(receiver: Id, _sel: Sel) -> Id {
+        let space = rep_of(receiver).space;
+        if !space.is_null() {
+            return space;
+        }
+        // A custom/absent property falls back to generic RGB on native AppKit.
+        unsafe {
+            crate::color::shared_rgb_space(
+                std::ptr::null_mut(),
+                objc::sel::get("genericRGBColorSpace"),
+            )
         }
     }
 
-    /// `-setSize:`. A zero or negative size puts the rep back on its pixel
-    /// dimensions rather than recording a size no drawing could use: AppKit
-    /// treats a rep's size as the extent it draws into, and zero is not one.
+    unsafe extern "C" fn color_space_name(receiver: Id, sel: Sel) -> Id {
+        let space = unsafe { color_space(receiver, sel) };
+        let get: unsafe extern "C" fn(Id, Sel) -> Id =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let name = unsafe { darwin::call_as_darwin!(get(space, objc::sel::get("colorSpaceName"))) };
+        if !name.is_null() {
+            return name;
+        }
+        let model: unsafe extern "C" fn(Id, Sel) -> isize =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let model =
+            unsafe { darwin::call_as_darwin!(model(space, objc::sel::get("colorSpaceModel"))) };
+        let name = match model {
+            0 => "NSCalibratedWhiteColorSpace",
+            1 => "NSCalibratedRGBColorSpace",
+            2 => "NSDeviceCMYKColorSpace",
+            6 => "NSPatternColorSpace",
+            _ => "NSCustomColorSpace",
+        };
+        foundation::notification::name_object(name) as Id
+    }
+
+    unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
+        let rep = rep_of(receiver);
+        if !rep.pixels.is_null() {
+            // SAFETY: owned storage created by this module, never a supplied plane.
+            unsafe { drop(Box::from_raw(rep.pixels)) };
+            rep.pixels = std::ptr::null_mut();
+        }
+        objc::arc::release(rep.space);
+        rep.space = std::ptr::null_mut();
+        objc::arc::finalize(receiver);
+    }
+
+    fn half_to_f32(bits: u16) -> f32 {
+        let sign = u32::from(bits & 0x8000) << 16;
+        let exponent = (bits >> 10) & 0x1f;
+        let fraction = u32::from(bits & 0x03ff);
+        let value = match exponent {
+            0 if fraction == 0 => sign,
+            0 => {
+                let shift = fraction.leading_zeros() - 21;
+                let normalized = (fraction << (shift + 1)) & 0x03ff;
+                let exponent = 127u32 - 14 - shift;
+                sign | (exponent << 23) | (normalized << 13)
+            }
+            0x1f => sign | 0x7f80_0000 | (fraction << 13),
+            exponent => sign | ((u32::from(exponent) + 112) << 23) | (fraction << 13),
+        };
+        f32::from_bits(value)
+    }
+
+    unsafe fn packed_sample(data: *const u8, bit: usize, width: usize) -> usize {
+        let shift = 8 - width - bit % 8;
+        let mask = (1usize << width) - 1;
+        // SAFETY: the initializer verified that each row covers every sample.
+        (usize::from(unsafe { *data.add(bit / 8) }) >> shift) & mask
+    }
+
+    unsafe extern "C" fn get_pixel(receiver: Id, _sel: Sel, out: *mut usize, x: isize, y: isize) {
+        let rep = rep_of(receiver);
+        if out.is_null() || x < 0 || y < 0 || x as usize >= rep.width || y as usize >= rep.height {
+            return;
+        }
+        let x = x as usize;
+        let y = y as usize;
+        let skipped_sample = usize::from(
+            rep.bits_per_pixel > rep.samples * rep.bits_per_sample && rep.format & ALPHA_FIRST != 0,
+        );
+        if matches!(rep.bits_per_sample, 1 | 2 | 4) {
+            for sample in 0..rep.samples {
+                let plane = if rep.is_planar != 0 {
+                    rep.planes[sample]
+                } else {
+                    rep.planes[0]
+                };
+                if plane.is_null() {
+                    continue;
+                }
+                let bit = if rep.is_planar != 0 {
+                    x * rep.bits_per_pixel
+                } else {
+                    x * rep.bits_per_pixel + (skipped_sample + sample) * rep.bits_per_sample
+                };
+                // SAFETY: plane and row bounds were established by the initializer.
+                let row = unsafe { plane.add(y * rep.bytes_per_row) };
+                unsafe {
+                    out.add(sample)
+                        .write_unaligned(packed_sample(row, bit, rep.bits_per_sample))
+                };
+            }
+            return;
+        }
+        if !matches!(rep.bits_per_sample, 8 | 16 | 32) {
+            // Native accepts 12-bit reps but getPixel has no 12-bit output branch.
+            return;
+        }
+
+        let sample_bytes = rep.bits_per_sample / 8;
+        for sample in 0..rep.samples {
+            let plane = if rep.is_planar != 0 {
+                rep.planes[sample]
+            } else {
+                rep.planes[0]
+            };
+            if plane.is_null() {
+                continue;
+            }
+            let pixel = if rep.is_planar != 0 {
+                x * (rep.bits_per_pixel / 8)
+            } else {
+                x * (rep.bits_per_pixel / 8) + (skipped_sample + sample) * sample_bytes
+            };
+            // SAFETY: the initializer checked row and plane sizes.
+            let sample_at = unsafe { plane.add(y * rep.bytes_per_row + pixel) };
+            match (
+                rep.bits_per_sample,
+                rep.format & FLOATING_POINT_SAMPLES as usize != 0,
+            ) {
+                (8, _) => unsafe {
+                    out.add(sample)
+                        .write_unaligned(usize::from(sample_at.read()))
+                },
+                (16, false) => unsafe {
+                    out.add(sample)
+                        .write_unaligned(usize::from(sample_at.cast::<u16>().read_unaligned()))
+                },
+                (32, false) => unsafe {
+                    out.add(sample)
+                        .write_unaligned(sample_at.cast::<u32>().read_unaligned() as usize)
+                },
+                (16, true) => {
+                    let half = unsafe { sample_at.cast::<u16>().read_unaligned() };
+                    unsafe {
+                        out.cast::<u32>()
+                            .add(sample)
+                            .write_unaligned(half_to_f32(half).to_bits())
+                    };
+                }
+                (32, true) => unsafe {
+                    out.cast::<u32>()
+                        .add(sample)
+                        .write_unaligned(sample_at.cast::<u32>().read_unaligned())
+                },
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    const ALPHA_FIRST: usize = 1;
+    const ALPHA_NONPREMULTIPLIED: u32 = 2;
+    const FLOATING_POINT_SAMPLES: u32 = 4;
+    const ENDIAN_MASK: u32 = 15 << 8;
+    const LITTLE_16: u32 = 1 << 8;
+    const LITTLE_32: u32 = 2 << 8;
+    const BIG_16: u32 = 4 << 8;
+    const BIG_32: u32 = 8 << 8;
+
+    /// AppKit's _NSCGBitmapInfoFromBitmapInfo; None is an invalid endian combination.
+    pub(crate) fn cg_bitmap_info(
+        format: usize,
+        planar: bool,
+        bits_per_sample: isize,
+        samples: isize,
+        bits_per_pixel: isize,
+        alpha: bool,
+    ) -> Option<u32> {
+        let format = format as u32;
+        let first = format & ALPHA_FIRST as u32;
+        let alpha_info = if alpha {
+            first
+                + if format & ALPHA_NONPREMULTIPLIED != 0 {
+                    3
+                } else {
+                    1
+                }
+        } else if !planar && bits_per_sample.wrapping_mul(samples) < bits_per_pixel {
+            first + 5
+        } else {
+            0
+        };
+        let endian = match format & ENDIAN_MASK {
+            0 if bits_per_sample == 16 => 0x1000,
+            0 if bits_per_sample == 32 => 0x2000,
+            0 => 0,
+            LITTLE_16 => 0x1000,
+            LITTLE_32 => 0x2000,
+            BIG_16 => 0x3000,
+            BIG_32 => 0x4000,
+            _ => return None,
+        };
+        Some(alpha_info | ((format & FLOATING_POINT_SAMPLES) << 6) | endian)
+    }
+
+    unsafe extern "C" fn rep_size(receiver: Id, _sel: Sel) -> NSSize {
+        rep_of(receiver).declared
+    }
+
+    fn point_dimension(value: f64) -> f64 {
+        let integral = value.round();
+        if integral > 0.0 && integral < i64::MAX as f64 && (value - integral).abs() < 0.05 {
+            integral
+        } else {
+            value
+        }
+    }
+
     unsafe extern "C" fn set_rep_size(receiver: Id, _sel: Sel, size: NSSize) {
-        rep_of(receiver).declared = match size.width > 0.0 && size.height > 0.0 {
-            true => size,
-            false => NSSize::default(),
+        rep_of(receiver).declared = NSSize {
+            width: point_dimension(size.width),
+            height: point_dimension(size.height),
         };
     }
 
@@ -1648,7 +2116,13 @@ pub mod bitmap {
         let rep = rep_of(receiver);
         // SAFETY: `-bitmapData` is `void * (id, SEL)` and this module's own.
         let data = unsafe { bitmap_data(receiver, objc::sel::get("bitmapData")) };
-        if data.is_null() || rep.samples != 4 {
+        if data.is_null()
+            || rep.samples != 4
+            || rep.is_planar != 0
+            || rep.bits_per_sample != 8
+            || rep.bits_per_pixel != 32
+            || rep.bytes_per_row != rep.width * 4
+        {
             return std::ptr::null_mut();
         }
         // SAFETY: the buffer is `bytes_per_row * height` bytes, which is what
@@ -1680,6 +2154,7 @@ pub mod bitmap {
             "initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:"
                 => init_with_planes_default_format, c"@96@0:8^*16q24q32q40q48c56c64@72q80q88";
             "bitmapData" => bitmap_data, c"^v16@0:8";
+            "getBitmapDataPlanes:" => get_bitmap_data_planes, c"v24@0:8^*16";
             "pixelsWide" => pixels_wide, c"q16@0:8";
             "pixelsHigh" => pixels_high, c"q16@0:8";
             "samplesPerPixel" => samples_per_pixel, c"q16@0:8";
@@ -1688,6 +2163,11 @@ pub mod bitmap {
             "bytesPerRow" => bytes_per_row, c"q16@0:8";
             "hasAlpha" => has_alpha, c"c16@0:8";
             "isPlanar" => is_planar, c"c16@0:8";
+            "bitmapFormat" => bitmap_format, c"Q16@0:8";
+            "colorSpace" => color_space, c"@16@0:8";
+            "colorSpaceName" => color_space_name, c"@16@0:8";
+            "getPixel:atX:y:" => get_pixel, c"v40@0:8^Q16q24q32";
+            "dealloc" => dealloc, c"v16@0:8";
             "size" => rep_size, c"{CGSize=dd}16@0:8";
             "setSize:" => set_rep_size, c"v32@0:8{CGSize=dd}16";
             "TIFFRepresentation" => tiff_representation, c"@16@0:8";
@@ -1853,15 +2333,9 @@ pub mod bitmap {
                 // The pixels are unchanged: a size is points, not samples.
                 assert_eq!(pixels_wide(rep, objc::sel::get("pixelsWide")), 64);
                 assert_eq!(bytes_per_row(rep, objc::sel::get("bytesPerRow")), 256);
-                // And a size no drawing could use puts it back on its pixels.
+                // An explicit zero remains zero; it cannot make a graphics context.
                 set_rep_size(rep, set, NSSize::default());
-                assert_eq!(
-                    rep_size(rep, get),
-                    NSSize {
-                        width: 64.0,
-                        height: 32.0
-                    }
-                );
+                assert_eq!(rep_size(rep, get), NSSize::default());
             }
         }
 
@@ -1907,7 +2381,7 @@ pub mod bitmap {
                     4,
                     1,
                     0,
-                    std::ptr::null_mut(),
+                    foundation::notification::name_object("NSDeviceRGBColorSpace") as Id,
                     0,
                     8,
                     32,
@@ -1918,8 +2392,280 @@ pub mod bitmap {
             assert_eq!(got, buffer.as_mut_ptr());
         }
 
+        unsafe fn supplied_rep(
+            planes: &mut [*mut u8],
+            width: isize,
+            bits: isize,
+            samples: isize,
+            planar: bool,
+            format: usize,
+            row: isize,
+            pixel_bits: isize,
+        ) -> Id {
+            let rep = objc::object::create_instance(
+                objc::class::lookup(c"NSBitmapImageRep").expect("NSBitmapImageRep"),
+                0,
+            );
+            unsafe {
+                init_with_planes(
+                    rep,
+                    objc::sel::get("initWithBitmapDataPlanes:"),
+                    planes.as_mut_ptr(),
+                    width,
+                    1,
+                    bits,
+                    samples,
+                    0,
+                    u8::from(planar),
+                    foundation::notification::name_object("NSDeviceRGBColorSpace") as Id,
+                    format,
+                    row,
+                    pixel_bits,
+                )
+            }
+        }
+
+        #[test]
+        fn packed_and_planar_samples_follow_native_msb_first_addressing() {
+            crate::bootstrap();
+            let mut one_bit = [0b1010_1100u8];
+            let mut planes = [one_bit.as_mut_ptr()];
+            let rep = unsafe { supplied_rep(&mut planes, 2, 1, 3, false, 0, 1, 3) };
+            assert!(!rep.is_null());
+            let mut out = [usize::MAX; 3];
+            unsafe {
+                get_pixel(rep, std::ptr::null(), out.as_mut_ptr(), 0, 0);
+                assert_eq!(out, [1, 0, 1]);
+                get_pixel(rep, std::ptr::null(), out.as_mut_ptr(), 1, 0);
+                assert_eq!(out, [0, 1, 1]);
+            }
+
+            let mut red = [0b1101_0000u8];
+            let mut green = [0b0010_0000u8];
+            let mut blue = [0b0111_0000u8];
+            let mut planes = [red.as_mut_ptr(), green.as_mut_ptr(), blue.as_mut_ptr()];
+            let planar = unsafe { supplied_rep(&mut planes, 2, 2, 3, true, 0, 1, 2) };
+            assert!(!planar.is_null());
+            unsafe {
+                assert_eq!(is_planar(planar, std::ptr::null()), 1);
+                let mut returned = [std::ptr::null_mut(); MAX_PLANES];
+                get_bitmap_data_planes(planar, std::ptr::null(), returned.as_mut_ptr());
+                assert_eq!(&returned[..3], &planes);
+                get_pixel(planar, std::ptr::null(), out.as_mut_ptr(), 0, 0);
+                assert_eq!(out, [3, 0, 1]);
+                get_pixel(planar, std::ptr::null(), out.as_mut_ptr(), 1, 0);
+                assert_eq!(out, [1, 2, 3]);
+            }
+
+            let mut padded = [0xf1, 0x23];
+            let mut planes = [padded.as_mut_ptr()];
+            let alpha_first =
+                unsafe { supplied_rep(&mut planes, 1, 4, 3, false, ALPHA_FIRST, 2, 16) };
+            assert!(!alpha_first.is_null());
+            unsafe { get_pixel(alpha_first, std::ptr::null(), out.as_mut_ptr(), 0, 0) };
+            assert_eq!(out, [1, 2, 3]);
+        }
+
+        #[test]
+        fn integer_half_and_float_samples_use_the_native_output_widths() {
+            crate::bootstrap();
+            let mut integer = [
+                0x1234u16.to_ne_bytes(),
+                0xabcdu16.to_ne_bytes(),
+                0x55aau16.to_ne_bytes(),
+            ]
+            .concat();
+            let mut planes = [integer.as_mut_ptr()];
+            let rep = unsafe { supplied_rep(&mut planes, 1, 16, 3, false, 0, 6, 48) };
+            let mut integers = [usize::MAX; 3];
+            unsafe { get_pixel(rep, std::ptr::null(), integers.as_mut_ptr(), 0, 0) };
+            assert_eq!(integers, [0x1234, 0xabcd, 0x55aa]);
+
+            let mut first = 0x3c00u16.to_ne_bytes();
+            let mut second = 0xc000u16.to_ne_bytes();
+            let mut third = 0x0001u16.to_ne_bytes();
+            let mut planes = [first.as_mut_ptr(), second.as_mut_ptr(), third.as_mut_ptr()];
+            let half = unsafe {
+                supplied_rep(
+                    &mut planes,
+                    1,
+                    16,
+                    3,
+                    true,
+                    FLOATING_POINT_SAMPLES as usize,
+                    2,
+                    16,
+                )
+            };
+            let mut floats = [0u32; 3];
+            unsafe { get_pixel(half, std::ptr::null(), floats.as_mut_ptr().cast(), 0, 0) };
+            assert_eq!(
+                floats.map(f32::from_bits),
+                [1.0, -2.0, f32::from_bits(0x3380_0000)],
+                "half samples expand to contiguous float32 output"
+            );
+
+            let mut float_data = [1.5f32.to_bits(), (-0.25f32).to_bits(), 0x7fc1_2345]
+                .into_iter()
+                .flat_map(u32::to_ne_bytes)
+                .collect::<Vec<_>>();
+            let mut planes = [float_data.as_mut_ptr()];
+            let float = unsafe {
+                supplied_rep(
+                    &mut planes,
+                    1,
+                    32,
+                    3,
+                    false,
+                    FLOATING_POINT_SAMPLES as usize,
+                    12,
+                    96,
+                )
+            };
+            floats.fill(0);
+            unsafe { get_pixel(float, std::ptr::null(), floats.as_mut_ptr().cast(), 0, 0) };
+            assert_eq!(
+                floats,
+                [1.5f32.to_bits(), (-0.25f32).to_bits(), 0x7fc1_2345]
+            );
+
+            let before = integers;
+            unsafe { get_pixel(rep, std::ptr::null(), integers.as_mut_ptr(), -1, 0) };
+            assert_eq!(
+                integers, before,
+                "invalid coordinates leave output untouched"
+            );
+        }
+
         /// The legacy AppKit text path snapshots a blank `NSImage` through the
         /// current focus and expects a stable four-channel bitmap buffer.
+        #[test]
+        fn bitmap_color_spaces_retain_native_models_and_validate_sample_counts() {
+            crate::bootstrap();
+            let mut data = [0u8; 8];
+            let mut planes = [data.as_mut_ptr()];
+            let mut make = |name: Id, samples: isize, alpha: u8| {
+                let rep = objc::object::create_instance(
+                    objc::class::lookup(c"NSBitmapImageRep").expect("NSBitmapImageRep"),
+                    0,
+                );
+                unsafe {
+                    init_with_planes(
+                        rep,
+                        objc::sel::get("initWithBitmapDataPlanes:"),
+                        planes.as_mut_ptr(),
+                        1,
+                        1,
+                        8,
+                        samples,
+                        alpha,
+                        0,
+                        name,
+                        0,
+                        samples,
+                        samples * 8,
+                    )
+                }
+            };
+            let named = |name| foundation::notification::name_object(name) as Id;
+            let model = |space| {
+                let get: unsafe extern "C" fn(Id, Sel) -> isize =
+                    unsafe { std::mem::transmute(objc::msg::entry()) };
+                unsafe { darwin::call_as_darwin!(get(space, objc::sel::get("colorSpaceModel"))) }
+            };
+
+            let gray = make(named("NSCalibratedWhiteColorSpace"), 1, 0);
+            assert!(!gray.is_null());
+            let gray_space = unsafe { color_space(gray, ptr::null()) };
+            assert_eq!(model(gray_space), 0);
+            assert_eq!(
+                unsafe { foundation::string::bytes(color_space_name(gray, ptr::null())) },
+                b"NSCalibratedWhiteColorSpace"
+            );
+
+            let cmyk = make(named("NSDeviceCMYKColorSpace"), 4, 0);
+            assert!(!cmyk.is_null());
+            let cmyk_space = unsafe { color_space(cmyk, ptr::null()) };
+            assert_eq!(model(cmyk_space), 2);
+            assert_eq!(
+                unsafe { foundation::string::bytes(color_space_name(cmyk, ptr::null())) },
+                b"NSDeviceCMYKColorSpace"
+            );
+
+            assert!(
+                make(named("NSDeviceRGBColorSpace"), 2, 0).is_null(),
+                "RGB requires three samples without alpha"
+            );
+            assert!(
+                make(foundation::string::from_str("UnknownColorSpace"), 3, 0).is_null(),
+                "an unknown native color-space name is inconsistent"
+            );
+            let custom = make(named("NSCustomColorSpace"), 2, 0);
+            assert!(
+                !custom.is_null(),
+                "custom space skips model-count validation"
+            );
+            assert_eq!(
+                unsafe { foundation::string::bytes(color_space_name(custom, ptr::null())) },
+                b"NSCalibratedRGBColorSpace",
+                "native colorSpace falls back to generic RGB without a property object"
+            );
+        }
+
+        #[test]
+        fn decoded_icc_profiles_become_owned_cached_bitmap_color_spaces() {
+            crate::bootstrap();
+            let profile = crate::icc::srgb_profile();
+            let make = || {
+                let rep = objc::object::create_instance(
+                    objc::class::lookup(c"NSBitmapImageRep").expect("NSBitmapImageRep"),
+                    0,
+                );
+                adopt_profiled(
+                    rep,
+                    crate::raster::Decoded {
+                        bitmap: crate::raster::Bitmap {
+                            width: 1,
+                            height: 1,
+                            pixels: vec![1, 2, 3, 255],
+                        },
+                        icc_profile: Some(profile.clone()),
+                    },
+                )
+            };
+            let first = make();
+            let second = make();
+            let first_space = unsafe { color_space(first, ptr::null()) };
+            let second_space = unsafe { color_space(second, ptr::null()) };
+            assert_eq!(first_space, second_space);
+            assert_eq!(
+                unsafe { foundation::string::bytes(color_space_name(first, ptr::null())) },
+                b"NSCalibratedRGBColorSpace"
+            );
+
+            let get: unsafe extern "C" fn(Id, Sel) -> Id =
+                unsafe { std::mem::transmute(objc::msg::entry()) };
+            let data = unsafe {
+                darwin::call_as_darwin!(get(first_space, objc::sel::get("ICCProfileData")))
+            };
+            assert_eq!(
+                unsafe { corefoundation::collections::data_bytes(data.cast()) },
+                Some(profile.as_slice())
+            );
+            let cg: unsafe extern "C" fn(Id, Sel) -> *const c_void =
+                unsafe { std::mem::transmute(objc::msg::entry()) };
+            let cg =
+                unsafe { darwin::call_as_darwin!(cg(first_space, objc::sel::get("CGColorSpace"))) };
+            let copied = unsafe { crate::graphics::CGColorSpaceCopyICCData(cg) };
+            assert_eq!(
+                unsafe { corefoundation::collections::data_bytes(copied) },
+                Some(profile.as_slice())
+            );
+            unsafe { corefoundation::api::CFRelease(copied) };
+            objc::arc::release(first);
+            objc::arc::release(second);
+        }
+
         #[test]
         fn a_focused_image_becomes_a_bitmap_rep() {
             crate::bootstrap();

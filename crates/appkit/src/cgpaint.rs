@@ -437,6 +437,10 @@ fn make_shading(
     if object_of::<Function>(function, c"__CGFunction").is_none() {
         return std::ptr::null();
     }
+    let radii = match radial {
+        true => radial_radii(radii.0, radii.1),
+        false => radii,
+    };
     let shading = allocate::<Shading>(c"__CGShading");
     // SAFETY: a fresh allocation; the function is retained for its life.
     unsafe {
@@ -449,6 +453,17 @@ fn make_shading(
         (*shading).extend = extend;
     }
     shading as CFTypeRef
+}
+
+/// CoreGraphics stores positive radii and separates coincident radii by one
+/// millionth so its radial equation has a defined direction.
+fn radial_radii(start: f64, end: f64) -> (f64, f64) {
+    const SEPARATION: f64 = 0.000_001;
+    let end = match (start - end).abs() < SEPARATION {
+        true => end + SEPARATION,
+        false => end,
+    };
+    (start.abs(), end.abs())
 }
 
 pub unsafe extern "C" fn CGShadingRelease(shading: CFTypeRef) {
@@ -625,5 +640,18 @@ exports::exports! {
         "CGLayerRetain" => CGLayerRetain,
         "CGContextDrawLayerInRect" => CGContextDrawLayerInRect,
         "CGContextDrawLayerAtPoint" => CGContextDrawLayerAtPoint,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn radial_radii_follow_core_graphics_normalization() {
+        assert_eq!(radial_radii(2.0, 5.0), (2.0, 5.0));
+        assert_eq!(radial_radii(-2.0, -5.0), (2.0, 5.0));
+        assert_eq!(radial_radii(3.0, 3.0), (3.0, 3.000_001));
+        assert_eq!(radial_radii(3.0, 3.000_000_5), (3.0, 3.000_001_5));
     }
 }

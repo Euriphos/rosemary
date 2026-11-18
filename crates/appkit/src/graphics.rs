@@ -1,18 +1,20 @@
 #![allow(non_snake_case)]
 
 use std::ffi::c_void;
+use std::sync::Mutex;
 
 use corefoundation::base::CFTypeRef;
 
-#[repr(C)]
-struct ColorSpace {
-    isa: *const c_void,
-    /// The `kCGColorSpace...` name it was made with, retained, or null for one
-    /// made without a name.
-    name: CFTypeRef,
-    /// Colour components: 3 for RGB, 1 for gray, 0 for a pattern space.
-    components: usize,
-}
+mod color_space;
+pub use color_space::{
+    CGColorSpaceCopyICCData, CGColorSpaceCopyICCProfile, CGColorSpaceCopyName,
+    CGColorSpaceCopyPropertyList, CGColorSpaceCreateDeviceGray, CGColorSpaceCreateDeviceRGB,
+    CGColorSpaceCreatePattern, CGColorSpaceCreateSRGB, CGColorSpaceCreateWithICCData,
+    CGColorSpaceCreateWithICCProfile, CGColorSpaceCreateWithName,
+    CGColorSpaceCreateWithPlatformColorSpace, CGColorSpaceGetName,
+    CGColorSpaceGetNumberOfComponents, CGColorSpaceRelease,
+};
+pub(crate) use color_space::{create_with_icc_bytes, profile_bytes, space_components, space_model};
 
 /// `CGDataProviderReleaseDataCallback`.
 type ReleaseData = Option<unsafe extern "C" fn(*mut c_void, *const c_void, usize)>;
@@ -51,17 +53,20 @@ struct Image {
 #[repr(C)]
 struct ImageSource {
     isa: *const c_void,
+    state: Mutex<ImageSourceState>,
+}
+
+struct ImageSourceState {
     data: CFTypeRef,
+    reader: Option<crate::raster::Format>,
+    hint: Option<crate::raster::Format>,
+    fail_on_hint_mismatch: bool,
+    incremental: bool,
+    final_data: bool,
 }
 
 pub fn install() {
-    let space =
-        corefoundation::base::register(c"__CGColorSpace", None, size_of::<ColorSpace>(), true);
-    space.replace_method(
-        objc::sel::get("dealloc"),
-        color_space_dealloc as *const c_void,
-        c"v16@0:8",
-    );
+    color_space::install();
     let provider =
         corefoundation::base::register(c"__CGDataProvider", None, size_of::<DataProvider>(), true);
     provider.replace_method(
@@ -97,18 +102,6 @@ unsafe extern "C" fn provider_dealloc(receiver: objc::object::Id, _sel: objc::se
     }
 }
 
-unsafe extern "C" fn color_space_dealloc(receiver: objc::object::Id, _sel: objc::sel::Sel) {
-    // SAFETY: `-dealloc` of a `__CGColorSpace`, whose body is `ColorSpace`.
-    unsafe {
-        let space = &mut *(receiver as *mut ColorSpace);
-        let name = std::mem::replace(&mut space.name, std::ptr::null());
-        if !name.is_null() {
-            corefoundation::api::CFRelease(name);
-        }
-        objc::arc::finalize(receiver);
-    }
-}
-
 unsafe extern "C" fn image_dealloc(receiver: objc::object::Id, _sel: objc::sel::Sel) {
     // SAFETY: `-dealloc` of a `__CGImage`, whose body is `Image`.
     unsafe {
@@ -128,16 +121,46 @@ unsafe extern "C" fn image_source_dealloc(receiver: objc::object::Id, _sel: objc
     // SAFETY: `-dealloc` of a `__CGImageSource`, whose body is `ImageSource`.
     unsafe {
         let source = &mut *(receiver as *mut ImageSource);
-        corefoundation::api::CFRelease(source.data);
-        source.data = std::ptr::null();
+        let state = source
+            .state
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner());
+        let data = std::mem::replace(&mut state.data, std::ptr::null());
+        if !data.is_null() {
+            corefoundation::api::CFRelease(data);
+        }
+        std::ptr::drop_in_place(&mut source.state);
         objc::arc::finalize(receiver);
     }
+}
+
+unsafe fn source_options(options: CFTypeRef) -> (Option<crate::raster::Format>, bool) {
+    if options.is_null() {
+        return (None, false);
+    }
+    let hint_key = foundation::notification::name_object("kCGImageSourceTypeIdentifierHint");
+    let hint = unsafe { corefoundation::api::CFDictionaryGetValue(options, hint_key as CFTypeRef) };
+    let hint = crate::raster::Format::from_type_identifier(&unsafe {
+        foundation::string::bytes(hint as objc::object::Id)
+    });
+    let fail_key =
+        foundation::notification::name_object("kCGImageSourceFailForDataNotMatchingHint");
+    let fail = unsafe { corefoundation::api::CFDictionaryGetValue(options, fail_key as CFTypeRef) }
+        == corefoundation::collections::boolean(true);
+    (hint, hint.is_some() && fail)
+}
+
+fn new_image_source(state: ImageSourceState) -> CFTypeRef {
+    let class = objc::class::lookup(c"__CGImageSource").expect("installed during bootstrap");
+    let source = unsafe { corefoundation::base::allocate::<ImageSource>(class) };
+    unsafe { std::ptr::addr_of_mut!((*source).state).write(Mutex::new(state)) };
+    source as CFTypeRef
 }
 
 /// Makes an ImageIO source over encoded image data.
 pub unsafe extern "C" fn CGImageSourceCreateWithData(
     data: CFTypeRef,
-    _options: CFTypeRef,
+    options: CFTypeRef,
 ) -> CFTypeRef {
     // `CFDataGetBytePtr` rejects objects that are not this runtime's CFData.
     // An empty CFData has a non-null sentinel pointer, and is a valid source
@@ -145,14 +168,124 @@ pub unsafe extern "C" fn CGImageSourceCreateWithData(
     if unsafe { corefoundation::api::CFDataGetBytePtr(data) }.is_null() {
         return std::ptr::null();
     }
-    let class = objc::class::lookup(c"__CGImageSource").expect("installed during bootstrap");
-    // SAFETY: `ImageSource` is the registered class layout and `data` was
-    // checked above to be a live CFData.
-    let source = unsafe { corefoundation::base::allocate::<ImageSource>(class) };
-    unsafe {
-        (*source).data = corefoundation::api::CFRetain(data);
+    let (hint, fail_on_hint_mismatch) = unsafe { source_options(options) };
+    new_image_source(ImageSourceState {
+        data: unsafe { corefoundation::api::CFRetain(data) },
+        reader: None,
+        hint,
+        fail_on_hint_mismatch,
+        incremental: false,
+        final_data: true,
+    })
+}
+
+pub unsafe extern "C" fn CGImageSourceCreateIncremental(options: CFTypeRef) -> CFTypeRef {
+    let (hint, fail_on_hint_mismatch) = unsafe { source_options(options) };
+    new_image_source(ImageSourceState {
+        data: std::ptr::null(),
+        reader: None,
+        hint,
+        fail_on_hint_mismatch,
+        incremental: true,
+        final_data: false,
+    })
+}
+
+unsafe fn source_bytes(data: CFTypeRef) -> Option<&'static [u8]> {
+    if data.is_null() {
+        return None;
     }
-    source as CFTypeRef
+    let length = unsafe { corefoundation::api::CFDataGetLength(data) };
+    let length = usize::try_from(length).ok()?;
+    let bytes = unsafe { corefoundation::api::CFDataGetBytePtr(data) };
+    if bytes.is_null() {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts(bytes, length) })
+}
+
+unsafe fn bind_reader(state: &mut ImageSourceState) -> Option<crate::raster::Format> {
+    if let Some(reader) = state.reader {
+        return Some(reader);
+    }
+    let bytes = unsafe { source_bytes(state.data) }?;
+    let reader = crate::raster::identify_with_hint(bytes, state.hint, state.fail_on_hint_mismatch)?;
+    state.reader = Some(reader);
+    Some(reader)
+}
+
+/// A data source is final once its format has a reader; pixels may still be invalid.
+pub unsafe extern "C" fn CGImageSourceGetStatus(source: CFTypeRef) -> i32 {
+    const COMPLETE: i32 = 0;
+    const INVALID_DATA: i32 = -4;
+    let class = objc::class::lookup(c"__CGImageSource").expect("installed during bootstrap");
+    // SAFETY: null or a live CF object supplied by the caller.
+    if source.is_null() || !unsafe { corefoundation::base::is_kind_of(source, class) } {
+        return INVALID_DATA;
+    }
+    let source = unsafe { &*(source as *const ImageSource) };
+    let mut state = source
+        .state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    match unsafe { bind_reader(&mut state) } {
+        Some(_) if state.final_data => COMPLETE,
+        Some(_) => -1,
+        None => INVALID_DATA,
+    }
+}
+
+unsafe fn update_image_source(source: CFTypeRef, data: CFTypeRef, final_data: bool) {
+    let class = objc::class::lookup(c"__CGImageSource").expect("installed during bootstrap");
+    if source.is_null()
+        || !unsafe { corefoundation::base::is_kind_of(source, class) }
+        || unsafe { corefoundation::api::CFDataGetBytePtr(data) }.is_null()
+    {
+        return;
+    }
+    let source = unsafe { &*(source as *const ImageSource) };
+    let mut state = source
+        .state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if !state.incremental || state.final_data {
+        return;
+    }
+    let new_length = unsafe { corefoundation::api::CFDataGetLength(data) };
+    let old_length = match state.data.is_null() {
+        true => 0,
+        false => unsafe { corefoundation::api::CFDataGetLength(state.data) },
+    };
+    if new_length < old_length {
+        return;
+    }
+    let retained = unsafe { corefoundation::api::CFRetain(data) };
+    let previous = std::mem::replace(&mut state.data, retained);
+    if !previous.is_null() {
+        unsafe { corefoundation::api::CFRelease(previous) };
+    }
+    state.final_data = final_data;
+}
+
+pub unsafe extern "C" fn CGImageSourceUpdateData(
+    source: CFTypeRef,
+    data: CFTypeRef,
+    final_data: u8,
+) {
+    unsafe { update_image_source(source, data, final_data != 0) }
+}
+
+pub unsafe extern "C" fn CGImageSourceUpdateDataProvider(
+    source: CFTypeRef,
+    provider: CFTypeRef,
+    final_data: u8,
+) {
+    let Some(bytes) = provider_bytes(provider) else {
+        return;
+    };
+    let data = corefoundation::collections::new_data(bytes.to_vec());
+    unsafe { update_image_source(source, data, final_data != 0) };
+    unsafe { corefoundation::api::CFRelease(data) };
 }
 
 /// `CFArrayRef CGImageSourceCopyTypeIdentifiers(void)`: the formats
@@ -210,19 +343,18 @@ pub unsafe extern "C" fn CGImageSourceCreateImageAtIndex(
     {
         return std::ptr::null();
     }
-    // SAFETY: checked above to be an `ImageSource` with a retained CFData.
-    let data = unsafe { (*(source as *const ImageSource)).data };
-    let length = unsafe { corefoundation::api::CFDataGetLength(data) };
-    let Ok(length) = usize::try_from(length) else {
+    let source = unsafe { &*(source as *const ImageSource) };
+    let mut state = source
+        .state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(reader) = (unsafe { bind_reader(&mut state) }) else {
         return std::ptr::null();
     };
-    let bytes = unsafe { corefoundation::api::CFDataGetBytePtr(data) };
-    if bytes.is_null() {
+    let Some(encoded) = (unsafe { source_bytes(state.data) }) else {
         return std::ptr::null();
-    }
-    // SAFETY: the CFData owns at least `length` readable bytes.
-    let encoded = unsafe { std::slice::from_raw_parts(bytes, length) };
-    crate::raster::decode(encoded).map_or(std::ptr::null(), image_from_bitmap)
+    };
+    crate::raster::decode_as_profiled(encoded, reader).map_or(std::ptr::null(), image_from_decoded)
 }
 
 /// The bytes a data provider of this runtime's serves, or `None` for anything
@@ -401,16 +533,29 @@ pub(crate) fn image_from_pixels(
 
 /// A `CGImage` over a decoded bitmap, which it takes ownership of.
 ///
-/// Unpremultiplied RGBA with alpha last, big-endian component order - the
-/// layout [`crate::raster::Bitmap`] already is, so nothing is converted.
-pub(crate) fn image_from_bitmap(bitmap: crate::raster::Bitmap) -> CFTypeRef {
+/// Straight alpha last in the color space's component order.
+fn image_from_bitmap_with_space(bitmap: crate::raster::Bitmap, space: CFTypeRef) -> CFTypeRef {
     unsafe extern "C" fn release(info: *mut c_void, _data: *const c_void, _size: usize) {
         // SAFETY: the box `image_from_bitmap` leaked into `info`.
         drop(unsafe { Box::from_raw(info as *mut Vec<u8>) });
     }
     const ALPHA_LAST: u32 = 3;
     let (width, height) = (bitmap.width as usize, bitmap.height as usize);
-    let pixels = Box::new(bitmap.pixels);
+    let (pixels, channels, alpha) = if space_model(space) == Some(0) {
+        let rgba = bitmap.pixels.as_chunks::<4>().0;
+        if rgba.iter().all(|pixel| pixel[3] == 255) {
+            (rgba.iter().map(|pixel| pixel[0]).collect(), 1, 0)
+        } else {
+            (
+                rgba.iter().flat_map(|pixel| [pixel[0], pixel[3]]).collect(),
+                2,
+                ALPHA_LAST,
+            )
+        }
+    } else {
+        (bitmap.pixels, 4, ALPHA_LAST)
+    };
+    let pixels = Box::new(pixels);
     let (data, size) = (pixels.as_ptr(), pixels.len());
     // SAFETY: the provider owns the box until its release callback frees it,
     // and the vector's buffer does not move while boxed.
@@ -421,24 +566,61 @@ pub(crate) fn image_from_bitmap(bitmap: crate::raster::Bitmap) -> CFTypeRef {
             size,
             Some(release),
         );
-        let space = CGColorSpaceCreateDeviceRGB();
         let image = CGImageCreate(
             width,
             height,
             8,
-            32,
-            width * 4,
+            channels * 8,
+            width * channels,
             space,
-            ALPHA_LAST,
+            alpha,
             provider,
             std::ptr::null(),
             0,
             0,
         );
-        CGColorSpaceRelease(space);
         CGDataProviderRelease(provider);
         image
     }
+}
+
+pub(crate) fn image_from_bitmap(bitmap: crate::raster::Bitmap) -> CFTypeRef {
+    unsafe {
+        let space = CGColorSpaceCreateDeviceRGB();
+        let image = image_from_bitmap_with_space(bitmap, space);
+        CGColorSpaceRelease(space);
+        image
+    }
+}
+
+pub(crate) fn image_from_decoded(decoded: crate::raster::Decoded) -> CFTypeRef {
+    unsafe {
+        let space = decoded
+            .icc_profile
+            .as_deref()
+            .filter(|profile| match crate::icc::model(profile) {
+                Some(crate::icc::Model::Rgb) => true,
+                Some(crate::icc::Model::Gray) => decoded
+                    .bitmap
+                    .pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| pixel[0] == pixel[1] && pixel[1] == pixel[2]),
+                // The decoder outputs RGB samples. Other ICC models need color conversion.
+                _ => false,
+            })
+            .map(create_with_icc_bytes)
+            .filter(|space| !space.is_null())
+            .unwrap_or_else(|| CGColorSpaceCreateDeviceRGB());
+        let image = image_from_bitmap_with_space(decoded.bitmap, space);
+        CGColorSpaceRelease(space);
+        image
+    }
+}
+
+pub(crate) fn image_icc_profile(image: CFTypeRef) -> Option<Vec<u8>> {
+    profile_bytes(image_of(image)?.space).map(<[u8]>::to_vec)
 }
 
 /// The pixels stay shared with the original: only the color space differs,
@@ -641,15 +823,14 @@ pub unsafe extern "C" fn CGImageCreateWithPNGDataProvider(
     _intent: i32,
 ) -> CFTypeRef {
     provider_bytes(provider)
-        .and_then(crate::raster::decode)
-        .map_or(std::ptr::null(), image_from_bitmap)
+        .and_then(crate::raster::decode_profiled)
+        .map_or(std::ptr::null(), image_from_decoded)
 }
 
 /// A `CGImage`'s pixels as premultiplied B, G, R, A rows, top row first -
 /// the layout [`crate::backing`] composites in.
 ///
-/// `None` for a pixel layout this does not decode, which is anything but
-/// eight bits per component in three or four components.
+/// `None` for pixel layouts outside the supported eight-bit RGB and gray forms.
 pub(crate) fn image_bgra(image: CFTypeRef) -> Option<(usize, usize, Vec<u8>)> {
     let image = image_of(image)?;
     // SAFETY: a `__CGImage` holds a retained `__CGDataProvider`.
@@ -660,6 +841,7 @@ pub(crate) fn image_bgra(image: CFTypeRef) -> Option<(usize, usize, Vec<u8>)> {
     let channels = match image.bits_per_pixel {
         32 => 4,
         24 => 3,
+        16 if space_model(image.space) == Some(0) => 2,
         8 => 1,
         _ => return None,
     };
@@ -696,6 +878,8 @@ pub(crate) fn image_bgra(image: CFTypeRef) -> Option<(usize, usize, Vec<u8>)> {
             let (a, r, g, b) = match (channels, alpha_first) {
                 (4, true) => (ordered[0], ordered[1], ordered[2], ordered[3]),
                 (4, false) => (ordered[3], ordered[0], ordered[1], ordered[2]),
+                (2, true) => (ordered[0], ordered[1], ordered[1], ordered[1]),
+                (2, false) => (ordered[1], ordered[0], ordered[0], ordered[0]),
                 // `kCGImageAlphaOnly`: coverage and no colour.
                 (1, _) if alpha == ALPHA_ONLY => (ordered[0], 0, 0, 0),
                 // Gray, or an image mask read as one.
@@ -717,103 +901,256 @@ pub(crate) fn image_bgra(image: CFTypeRef) -> Option<(usize, usize, Vec<u8>)> {
     Some((image.width, image.height, out))
 }
 
-pub unsafe extern "C" fn CGColorSpaceCreateWithName(name: CFTypeRef) -> CFTypeRef {
-    let gray = !name.is_null() && {
-        // SAFETY: a string, as the parameter is declared.
-        let text = unsafe { foundation::string::bytes(name as _) };
-        text.windows(4).any(|w| w == b"Gray")
-    };
-    make_space(name, if gray { 1 } else { 3 })
-}
-
-fn make_space(name: CFTypeRef, components: usize) -> CFTypeRef {
-    let class = objc::class::lookup(c"__CGColorSpace").expect("installed during bootstrap");
-    // SAFETY: `ColorSpace` is the registered class layout.
-    let space = unsafe { corefoundation::base::allocate::<ColorSpace>(class) };
-    // SAFETY: a fresh allocation, and null or the caller's string.
-    unsafe {
-        (*space).name = match name.is_null() {
-            true => name,
-            false => corefoundation::api::CFRetain(name),
-        };
-        (*space).components = components;
-    }
-    space as CFTypeRef
-}
-
-pub unsafe extern "C" fn CGColorSpaceCreateDeviceGray() -> CFTypeRef {
-    make_space(std::ptr::null(), 1)
-}
-
-/// `CGColorSpaceCreateWithPlatformColorSpace(const void *profile)`: a
-/// ColorSync profile, which is RGB for every display.
-pub unsafe extern "C" fn CGColorSpaceCreateWithPlatformColorSpace(
-    _profile: *const c_void,
-) -> CFTypeRef {
-    make_space(std::ptr::null(), 3)
-}
-
-/// `CGColorSpaceCreatePattern(CGColorSpaceRef base)`: a space whose colours
-/// are patterns. The base, for an uncoloured pattern, is not kept: every
-/// colour here is RGB.
-pub unsafe extern "C" fn CGColorSpaceCreatePattern(_base: CFTypeRef) -> CFTypeRef {
-    make_space(std::ptr::null(), 0)
-}
-
-pub unsafe extern "C" fn CGColorSpaceGetNumberOfComponents(space: CFTypeRef) -> usize {
-    color_space_of(space).map_or(0, |space| space.components)
-}
-
-/// The components of a space, or `None` for something that is not one.
-pub(crate) fn space_components(space: CFTypeRef) -> Option<usize> {
-    color_space_of(space).map(|space| space.components)
-}
-
-fn color_space_of<'a>(space: CFTypeRef) -> Option<&'a ColorSpace> {
-    let class = objc::class::lookup(c"__CGColorSpace").expect("installed during bootstrap");
-    // SAFETY: null or an object a guest received from this runtime.
-    let is_space = !space.is_null() && unsafe { corefoundation::base::is_kind_of(space, class) };
-    // SAFETY: checked to be a `__CGColorSpace`, whose body is `ColorSpace`.
-    is_space.then(|| unsafe { &*(space as *const ColorSpace) })
-}
-
-/// `CFStringRef CGColorSpaceGetName(CGColorSpaceRef)`, not retained.
-pub unsafe extern "C" fn CGColorSpaceGetName(space: CFTypeRef) -> CFTypeRef {
-    color_space_of(space).map_or(std::ptr::null(), |space| space.name)
-}
-
-/// `CFStringRef CGColorSpaceCopyName(CGColorSpaceRef)`, retained.
-pub unsafe extern "C" fn CGColorSpaceCopyName(space: CFTypeRef) -> CFTypeRef {
-    // SAFETY: as `CGColorSpaceGetName`.
-    let name = unsafe { CGColorSpaceGetName(space) };
-    match name.is_null() {
-        true => name,
-        // SAFETY: a live string the space holds.
-        false => unsafe { corefoundation::api::CFRetain(name) },
-    }
-}
-
-/// `CFPropertyListRef CGColorSpaceCopyPropertyList(CGColorSpaceRef)`: a named
-/// space is represented by its name. One made without a name - the device
-/// space - has no representation to give, and gets NULL.
-pub unsafe extern "C" fn CGColorSpaceCopyPropertyList(space: CFTypeRef) -> CFTypeRef {
-    // SAFETY: as `CGColorSpaceCopyName`.
-    unsafe { CGColorSpaceCopyName(space) }
-}
-
-pub unsafe extern "C" fn CGColorSpaceCreateDeviceRGB() -> CFTypeRef {
-    make_space(std::ptr::null(), 3)
-}
-
-pub unsafe extern "C" fn CGColorSpaceRelease(space: CFTypeRef) {
-    if !space.is_null() {
-        unsafe { corefoundation::api::CFRelease(space) };
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_source_status_binds_a_reader_without_decoding_pixels() {
+        crate::bootstrap();
+        unsafe {
+            assert_eq!(CGImageSourceGetStatus(std::ptr::null()), -4);
+            for (bytes, expected) in [
+                (&b""[..], -4),
+                (&b"not an image"[..], -4),
+                (&b"icns"[..], -4),
+                (&b"icns\0"[..], 0),
+                (&b"\x89PNG\r\n\x1a\n"[..], -4),
+                (&b"\x89PNG\r\n\x1a\n\0\0"[..], 0),
+            ] {
+                let data = corefoundation::api::CFDataCreate(
+                    std::ptr::null(),
+                    bytes.as_ptr(),
+                    bytes.len() as isize,
+                );
+                assert_eq!(CGImageSourceGetStatus(data), -4);
+                let before = corefoundation::api::CFGetRetainCount(data);
+                let source = CGImageSourceCreateWithData(data, std::ptr::null());
+                assert!(!source.is_null());
+                assert_eq!(corefoundation::api::CFGetRetainCount(data), before + 1);
+                assert_eq!(CGImageSourceGetStatus(source), expected);
+                assert_eq!(CGImageSourceGetStatus(source), expected);
+                assert!(CGImageSourceCreateImageAtIndex(source, 0, std::ptr::null()).is_null());
+                corefoundation::api::CFRelease(source);
+                assert_eq!(corefoundation::api::CFGetRetainCount(data), before);
+                corefoundation::api::CFRelease(data);
+            }
+        }
+    }
+
+    #[test]
+    fn image_source_status_keeps_input_alive_and_can_bind_concurrently() {
+        crate::bootstrap();
+        let bytes = b"\x89PNG\r\n\x1a\n\0\0";
+        let source = unsafe {
+            let data = corefoundation::api::CFDataCreate(
+                std::ptr::null(),
+                bytes.as_ptr(),
+                bytes.len() as isize,
+            );
+            let source = CGImageSourceCreateWithData(data, std::ptr::null());
+            corefoundation::api::CFRelease(data);
+            source as usize
+        };
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    for _ in 0..100 {
+                        assert_eq!(unsafe { CGImageSourceGetStatus(source as CFTypeRef) }, 0);
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        unsafe { corefoundation::api::CFRelease(source as CFTypeRef) };
+    }
+
+    fn image_source_options(hint: &str, fail_on_mismatch: bool) -> CFTypeRef {
+        let hint_key =
+            foundation::notification::name_object("kCGImageSourceTypeIdentifierHint") as CFTypeRef;
+        let fail_key =
+            foundation::notification::name_object("kCGImageSourceFailForDataNotMatchingHint")
+                as CFTypeRef;
+        let hint = foundation::string::from_str(hint) as CFTypeRef;
+        let policy = corefoundation::callbacks::Policy::from_type_callbacks();
+        let dictionary = corefoundation::collections::new_dictionary(
+            &[
+                (hint_key, hint),
+                (
+                    fail_key,
+                    corefoundation::collections::boolean(fail_on_mismatch),
+                ),
+            ],
+            policy,
+            policy,
+            false,
+        );
+        objc::arc::release(hint as objc::object::Id);
+        dictionary
+    }
+
+    #[test]
+    fn incremental_source_tracks_reader_finality_monotonic_data_and_lifetime() {
+        crate::bootstrap();
+        unsafe {
+            let source = CGImageSourceCreateIncremental(std::ptr::null());
+            assert!(!source.is_null());
+            assert_eq!(CGImageSourceGetStatus(source), -4);
+
+            let signature = b"\x89PNG\r\n\x1a\n";
+            let short = corefoundation::api::CFDataCreate(
+                std::ptr::null(),
+                signature.as_ptr(),
+                signature.len() as isize,
+            );
+            CGImageSourceUpdateData(source, short, 0);
+            corefoundation::api::CFRelease(short);
+            assert_eq!(CGImageSourceGetStatus(source), -4);
+
+            let header = b"\x89PNG\r\n\x1a\n\0\0";
+            let data = corefoundation::api::CFDataCreate(
+                std::ptr::null(),
+                header.as_ptr(),
+                header.len() as isize,
+            );
+            CGImageSourceUpdateData(source, data, 0);
+            corefoundation::api::CFRelease(data);
+            assert_eq!(CGImageSourceGetStatus(source), -1);
+
+            let shorter = corefoundation::api::CFDataCreate(
+                std::ptr::null(),
+                signature.as_ptr(),
+                signature.len() as isize,
+            );
+            CGImageSourceUpdateData(source, shorter, 1);
+            corefoundation::api::CFRelease(shorter);
+            assert_eq!(CGImageSourceGetStatus(source), -1);
+
+            let extended_header = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+            let data = corefoundation::collections::new_data(extended_header.to_vec());
+            CGImageSourceUpdateData(source, data, 1);
+            corefoundation::api::CFRelease(data);
+            assert_eq!(CGImageSourceGetStatus(source), 0);
+
+            let invalid = b"not an image after final";
+            let data = corefoundation::api::CFDataCreate(
+                std::ptr::null(),
+                invalid.as_ptr(),
+                invalid.len() as isize,
+            );
+            CGImageSourceUpdateData(source, data, 1);
+            corefoundation::api::CFRelease(data);
+            assert_eq!(CGImageSourceGetStatus(source), 0);
+            corefoundation::api::CFRelease(source);
+        }
+    }
+
+    #[test]
+    fn decoded_gray_images_pack_gray_components_and_keep_the_profile() {
+        crate::bootstrap();
+        let mut profile = vec![0; 132];
+        profile[..4].copy_from_slice(&132u32.to_be_bytes());
+        profile[16..24].copy_from_slice(b"GRAYXYZ ");
+        profile[36..40].copy_from_slice(b"acsp");
+        for (alpha, bytes_per_pixel, expected, drawn_value) in
+            [(255, 1, vec![128], 128), (64, 2, vec![128, 64], 32)]
+        {
+            let image = image_from_decoded(crate::raster::Decoded {
+                bitmap: crate::raster::Bitmap {
+                    width: 1,
+                    height: 1,
+                    pixels: vec![128, 128, 128, alpha],
+                },
+                icc_profile: Some(profile.clone()),
+            });
+            let object = image_of(image).unwrap();
+            assert_eq!(space_components(object.space), Some(1));
+            assert_eq!(object.bits_per_pixel, bytes_per_pixel * 8);
+            assert_eq!(object.bytes_per_row, bytes_per_pixel);
+            assert_eq!(provider_bytes(object.provider).unwrap(), expected);
+            assert_eq!(image_icc_profile(image), Some(profile.clone()));
+            assert_eq!(
+                image_bgra(image).unwrap().2,
+                [drawn_value, drawn_value, drawn_value, alpha]
+            );
+            unsafe { CGImageRelease(image) };
+        }
+    }
+
+    #[test]
+    fn type_identifier_hints_prioritize_or_restrict_reader_binding() {
+        crate::bootstrap();
+        let png = b"\x89PNG\r\n\x1a\n\0\0";
+        unsafe {
+            let data = corefoundation::api::CFDataCreate(
+                std::ptr::null(),
+                png.as_ptr(),
+                png.len() as isize,
+            );
+            for (hint, fail, expected) in [
+                ("public.png", true, 0),
+                ("com.microsoft.bmp", false, 0),
+                ("com.microsoft.bmp", true, -4),
+                ("public.unknown-image", true, 0),
+            ] {
+                let options = image_source_options(hint, fail);
+                let source = CGImageSourceCreateWithData(data, options);
+                assert_eq!(CGImageSourceGetStatus(source), expected, "{hint}/{fail}");
+                corefoundation::api::CFRelease(source);
+                corefoundation::api::CFRelease(options);
+            }
+            corefoundation::api::CFRelease(data);
+        }
+    }
+
+    #[test]
+    fn incremental_provider_update_copies_data_and_decodes_after_provider_release() {
+        crate::bootstrap();
+        let mut bmp = [0u8; 58];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&58u32.to_le_bytes());
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&1u32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&1u32.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        bmp[54..58].copy_from_slice(&[0, 0, 255, 0]);
+        unsafe {
+            let source = CGImageSourceCreateIncremental(std::ptr::null());
+            let provider = CGDataProviderCreateWithData(
+                std::ptr::null_mut(),
+                bmp.as_ptr().cast(),
+                bmp.len(),
+                None,
+            );
+            CGImageSourceUpdateDataProvider(source, provider, 1);
+            CGDataProviderRelease(provider);
+            assert_eq!(CGImageSourceGetStatus(source), 0);
+            let image = CGImageSourceCreateImageAtIndex(source, 0, std::ptr::null());
+            assert_eq!((CGImageGetWidth(image), CGImageGetHeight(image)), (1, 1));
+            CGImageRelease(image);
+            corefoundation::api::CFRelease(source);
+        }
+    }
+
+    #[test]
+    fn unprofiled_device_spaces_have_no_embedded_icc_data() {
+        crate::bootstrap();
+        unsafe {
+            let space = CGColorSpaceCreateDeviceRGB();
+            let before = corefoundation::api::CFGetRetainCount(space);
+            assert!(CGColorSpaceCopyICCData(space).is_null());
+            assert!(CGColorSpaceCopyICCProfile(space).is_null());
+            assert_eq!(corefoundation::api::CFGetRetainCount(space), before);
+            assert_eq!(CGColorSpaceGetNumberOfComponents(space), 3);
+            CGColorSpaceRelease(space);
+            assert!(CGColorSpaceCopyICCData(std::ptr::null()).is_null());
+            assert!(CGColorSpaceCopyICCProfile(std::ptr::null()).is_null());
+        }
+    }
 
     #[test]
     fn image_source_decodes_its_first_image() {

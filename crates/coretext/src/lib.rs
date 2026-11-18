@@ -14,39 +14,88 @@ use foundation::geometry::{NSPoint, NSRect, NSSize};
 
 use chrome::fonts::{self, FaceInfo, LoadedFace};
 
-mod collection;
 mod face;
+pub use face::CTFontCopyCharacterSet;
+mod font_object;
+mod localized_name;
+use font_object::Kind;
 
-pub use collection::*;
-pub use face::*;
+const FONT_NAME_ATTRIBUTE: &str = "NSFontNameAttribute";
+const FONT_DISPLAY_NAME_ATTRIBUTE: &str = "NSFontVisibleNameAttribute";
+const FONT_FAMILY_NAME_ATTRIBUTE: &str = "NSFontFamilyAttribute";
+const FONT_STYLE_NAME_ATTRIBUTE: &str = "NSFontFaceAttribute";
+const FONT_SIZE_ATTRIBUTE: &str = "NSFontSizeAttribute";
+const FONT_TRAITS_ATTRIBUTE: &str = "NSCTFontTraitsAttribute";
+const FONT_URL_ATTRIBUTE: &str = "NSCTFontFileURLAttribute";
+const FONT_CASCADE_LIST_ATTRIBUTE: &str = "NSCTFontCascadeListAttribute";
+const FONT_LANGUAGES_ATTRIBUTE: &str = "NSCTFontLanguagesAttribute";
+const FONT_FORMAT_ATTRIBUTE: &str = "NSCTFontFormatAttribute";
+const FONT_FEATURE_SETTINGS_ATTRIBUTE: &str = "NSCTFontFeatureSettingsAttribute";
+const FONT_VARIATION_ATTRIBUTE: &str = "NSCTFontVariationAttribute";
+const FONT_VARIATION_AXES_ATTRIBUTE: &str = "NSCTFontVariationAxesAttribute";
+const FONT_COLLECTION_REMOVE_DUPLICATES_OPTION: &str = "NSCTFontCollectionRemoveDuplicatesOption";
+
+const SYMBOLIC_TRAIT_KEY: &str = "NSCTFontSymbolicTrait";
+const WEIGHT_TRAIT_KEY: &str = "NSCTFontWeightTrait";
+const WIDTH_TRAIT_KEY: &str = "NSCTFontProportionTrait";
+const SLANT_TRAIT_KEY: &str = "NSCTFontSlantTrait";
+
+const COPYRIGHT_NAME_KEY: &str = "CTFontCopyrightName";
+const FAMILY_NAME_KEY: &str = "CTFontFamilyName";
+const SUBFAMILY_NAME_KEY: &str = "CTFontSubFamilyName";
+const UNIQUE_NAME_KEY: &str = "CTFontUniqueName";
+const FULL_NAME_KEY: &str = "CTFontFullName";
+const VERSION_NAME_KEY: &str = "CTFontVersionName";
+const POSTSCRIPT_NAME_KEY: &str = "CTFontPostScriptName";
 
 const ATTRIBUTE_GLOBALS: &[(&str, &str)] = &[
-    // The attributed-string keys are shared with AppKit's where both
-    // exist, which is how one attributed string serves both frameworks.
+    (
+        "_kCTFontManagerRegisteredFontsChangedNotification",
+        "CTFontManagerFontChangedNotification",
+    ),
+    ("_kCTFontCopyrightNameKey", COPYRIGHT_NAME_KEY),
+    ("_kCTFontFamilyNameKey", FAMILY_NAME_KEY),
+    ("_kCTFontSubFamilyNameKey", SUBFAMILY_NAME_KEY),
+    ("_kCTFontStyleNameKey", SUBFAMILY_NAME_KEY),
+    ("_kCTFontFullNameKey", FULL_NAME_KEY),
+    ("_kCTFontVersionNameKey", VERSION_NAME_KEY),
+    // The attributed-string and descriptor keys are shared with AppKit's where
+    // both exist, which is how one dictionary serves both frameworks.
     ("_kCTFontAttributeName", "NSFont"),
-    ("_kCTFontCascadeListAttribute", "CTFontCascadeListAttribute"),
-    ("_kCTFontFamilyNameAttribute", "CTFontFamilyNameAttribute"),
+    ("_kCTFontCascadeListAttribute", FONT_CASCADE_LIST_ATTRIBUTE),
+    (
+        "_kCTFontCollectionRemoveDuplicatesOption",
+        FONT_COLLECTION_REMOVE_DUPLICATES_OPTION,
+    ),
+    ("_kCTFontDisplayNameAttribute", FONT_DISPLAY_NAME_ATTRIBUTE),
+    ("_kCTFontFamilyNameAttribute", FONT_FAMILY_NAME_ATTRIBUTE),
     (
         "_kCTFontFeatureSelectorIdentifierKey",
         "CTFeatureSelectorIdentifier",
     ),
     (
         "_kCTFontFeatureSettingsAttribute",
-        "CTFontFeatureSettingsAttribute",
+        FONT_FEATURE_SETTINGS_ATTRIBUTE,
     ),
     (
         "_kCTFontFeatureTypeIdentifierKey",
         "CTFeatureTypeIdentifier",
     ),
-    ("_kCTFontLanguagesAttribute", "CTFontLanguagesAttribute"),
-    ("_kCTFontNameAttribute", "CTFontNameAttribute"),
-    ("_kCTFontSizeAttribute", "CTFontSizeAttribute"),
-    ("_kCTFontSlantTrait", "CTFontSlantTrait"),
-    ("_kCTFontStyleNameAttribute", "CTFontStyleNameAttribute"),
-    ("_kCTFontSymbolicTrait", "CTFontSymbolicTrait"),
-    ("_kCTFontTraitsAttribute", "CTFontTraitsAttribute"),
-    ("_kCTFontURLAttribute", "CTFontURLAttribute"),
-    ("_kCTFontVariationAttribute", "NSCTFontVariationAttribute"),
+    ("_kCTFontFormatAttribute", FONT_FORMAT_ATTRIBUTE),
+    ("_kCTFontLanguagesAttribute", FONT_LANGUAGES_ATTRIBUTE),
+    ("_kCTFontNameAttribute", FONT_NAME_ATTRIBUTE),
+    ("_kCTFontPostScriptNameKey", POSTSCRIPT_NAME_KEY),
+    ("_kCTFontSizeAttribute", FONT_SIZE_ATTRIBUTE),
+    ("_kCTFontSlantTrait", SLANT_TRAIT_KEY),
+    ("_kCTFontStyleNameAttribute", FONT_STYLE_NAME_ATTRIBUTE),
+    ("_kCTFontSymbolicTrait", SYMBOLIC_TRAIT_KEY),
+    ("_kCTFontTraitsAttribute", FONT_TRAITS_ATTRIBUTE),
+    ("_kCTFontURLAttribute", FONT_URL_ATTRIBUTE),
+    ("_kCTFontVariationAttribute", FONT_VARIATION_ATTRIBUTE),
+    (
+        "_kCTFontVariationAxesAttribute",
+        FONT_VARIATION_AXES_ATTRIBUTE,
+    ),
     (
         "_kCTFontVariationAxisIdentifierKey",
         VARIATION_AXIS_IDENTIFIER,
@@ -65,7 +114,9 @@ const ATTRIBUTE_GLOBALS: &[(&str, &str)] = &[
     ),
     ("_kCTFontVariationAxisNameKey", VARIATION_AXIS_NAME),
     ("_kCTFontVariationAxisHiddenKey", VARIATION_AXIS_HIDDEN),
-    ("_kCTFontWeightTrait", "CTFontWeightTrait"),
+    ("_kCTFontUniqueNameKey", UNIQUE_NAME_KEY),
+    ("_kCTFontWeightTrait", WEIGHT_TRAIT_KEY),
+    ("_kCTFontWidthTrait", WIDTH_TRAIT_KEY),
     ("_kCTForegroundColorAttributeName", "CTForegroundColor"),
     (
         "_kCTForegroundColorFromContextAttributeName",
@@ -92,11 +143,12 @@ const ATTRIBUTE_GLOBALS: &[(&str, &str)] = &[
 /// copying attributes between descriptors carries them along unexamined.
 const PATH_KEY: &str = "RosemaryFontFilePath";
 const INDEX_KEY: &str = "RosemaryFontFileIndex";
+const UI_FONT_KEY: &str = "RosemarySystemUIFont";
+const COLLECTION_REMOVE_DUPLICATES_KEY: &str = "RosemaryFontCollectionRemoveDuplicates";
 
 /// A size CoreText uses for a font created with none.
 const DEFAULT_SIZE: f64 = 12.0;
 
-/// `kCTFontItalicTrait`, `kCTFontBoldTrait` and `kCTFontMonoSpaceTrait`.
 const VARIATION_AXIS_IDENTIFIER: &str = "NSCTVariationAxisIdentifier";
 const VARIATION_AXIS_MINIMUM: &str = "NSCTVariationAxisMinimumValue";
 const VARIATION_AXIS_MAXIMUM: &str = "NSCTVariationAxisMaximumValue";
@@ -104,9 +156,13 @@ const VARIATION_AXIS_DEFAULT: &str = "NSCTVariationAxisDefaultValue";
 const VARIATION_AXIS_NAME: &str = "NSCTVariationAxisName";
 const VARIATION_AXIS_HIDDEN: &str = "NSCTVariationAxisHidden";
 
+/// `CTFontSymbolicTraits` flags.
 const ITALIC_TRAIT: u32 = 1 << 0;
 const BOLD_TRAIT: u32 = 1 << 1;
+const EXPANDED_TRAIT: u32 = 1 << 5;
+const CONDENSED_TRAIT: u32 = 1 << 6;
 const MONOSPACE_TRAIT: u32 = 1 << 10;
+const COLOR_GLYPHS_TRAIT: u32 = 1 << 13;
 
 fn key(text: &'static str) -> CFTypeRef {
     foundation::notification::name_object(text) as CFTypeRef
@@ -128,11 +184,14 @@ fn release(object: CFTypeRef) {
 }
 
 pub fn get(dictionary: CFTypeRef, name: &'static str) -> CFTypeRef {
-    // SAFETY: null, or a dictionary a guest received from this runtime.
-    match unsafe { collections::dictionary(dictionary) } {
-        Some(_) => unsafe { corefoundation::api::CFDictionaryGetValue(dictionary, key(name)) },
-        None => std::ptr::null(),
-    }
+    // SAFETY: the input and interned key are live framework objects.
+    unsafe { attribute(dictionary, key(name)) }
+}
+
+unsafe fn attribute(object: CFTypeRef, key: CFTypeRef) -> CFTypeRef {
+    unsafe { collections::dictionary(font_object::attributes(object)) }
+        .and_then(|dictionary| dictionary.get(key))
+        .unwrap_or(std::ptr::null())
 }
 
 fn get_string(dictionary: CFTypeRef, name: &'static str) -> Option<String> {
@@ -189,7 +248,22 @@ fn weight_trait(class: u16) -> f64 {
     }
 }
 
-fn symbolic_traits(info: &FaceInfo) -> u32 {
+/// CoreText's `kWidthScale` table (`0..=10`, normal = `5`) widened to `f64`.
+fn width_trait(class: u16) -> f64 {
+    const SCALE: [f32; 11] = [-0.5, -0.4, -0.3, -0.2, -0.1, 0.0, 0.1, 0.2, 0.3, 0.4, 0.5];
+    SCALE
+        .get(usize::from(class))
+        .map_or(0.0, |&value| f64::from(value))
+}
+
+fn has_color_glyph_tables(face: &LoadedFace) -> bool {
+    let raw = face.face().raw_face();
+    [b"sbix", b"CBDT", b"SVG "]
+        .iter()
+        .any(|tag| raw.table(owned_ttf_parser::Tag::from_bytes(tag)).is_some())
+}
+
+fn symbolic_traits(info: &FaceInfo, color_glyphs: bool) -> u32 {
     let mut traits = 0;
     if info.italic {
         traits |= ITALIC_TRAIT;
@@ -197,8 +271,17 @@ fn symbolic_traits(info: &FaceInfo) -> u32 {
     if info.weight >= 600 {
         traits |= BOLD_TRAIT;
     }
+    let width = width_trait(info.width);
+    if width > 0.15 {
+        traits |= EXPANDED_TRAIT;
+    } else if width < -0.15 {
+        traits |= CONDENSED_TRAIT;
+    }
     if info.monospace {
         traits |= MONOSPACE_TRAIT;
+    }
+    if color_glyphs {
+        traits |= COLOR_GLYPHS_TRAIT;
     }
     traits
 }
@@ -227,27 +310,37 @@ fn languages(face: &LoadedFace) -> Vec<&'static str> {
         .collect()
 }
 
-/// The attributes of `info` at `size`, as a font or descriptor.
+/// A font representing the resolved face at `size`.
 pub fn face_attributes(info: &FaceInfo, size: f64) -> CFTypeRef {
+    font_object::create(Kind::Font, face_dictionary(info, size))
+}
+
+fn face_dictionary(info: &FaceInfo, size: f64) -> CFTypeRef {
     let mut owned = Vec::new();
     let mut own = |object: CFTypeRef| {
         owned.push(object);
         object
     };
+    let loaded_face = fonts::load(&info.path, info.index);
+    let color_glyphs = loaded_face.as_deref().is_some_and(has_color_glyph_tables);
     let weight = own(collections::new_number(Number::Float(weight_trait(
         info.weight,
+    ))));
+    let width = own(collections::new_number(Number::Float(width_trait(
+        info.width,
     ))));
     let slant = own(collections::new_number(Number::Float(match info.italic {
         true => 0.07,
         false => 0.0,
     })));
     let symbolic = own(collections::new_number(Number::Integer(i64::from(
-        symbolic_traits(info),
+        symbolic_traits(info, color_glyphs),
     ))));
     let traits = own(new_dictionary(&[
-        (key("CTFontWeightTrait"), weight),
-        (key("CTFontSlantTrait"), slant),
-        (key("CTFontSymbolicTrait"), symbolic),
+        (key(WEIGHT_TRAIT_KEY), weight),
+        (key(WIDTH_TRAIT_KEY), width),
+        (key(SLANT_TRAIT_KEY), slant),
+        (key(SYMBOLIC_TRAIT_KEY), symbolic),
     ]));
     let postscript = match info.postscript.is_empty() {
         true => format!(
@@ -257,7 +350,11 @@ pub fn face_attributes(info: &FaceInfo, size: f64) -> CFTypeRef {
         ),
         false => info.postscript.clone(),
     };
-    let language_list: Vec<CFTypeRef> = fonts::load(&info.path, info.index)
+    let display_name = match info.style.eq_ignore_ascii_case("regular") || info.style.is_empty() {
+        true => info.family.clone(),
+        false => format!("{} {}", info.family, info.style),
+    };
+    let language_list: Vec<CFTypeRef> = loaded_face
         .map(|face| languages(&face).into_iter().map(string).collect())
         .unwrap_or_default();
     let languages = own(collections::new_array(&language_list, type_policy(), false));
@@ -265,17 +362,18 @@ pub fn face_attributes(info: &FaceInfo, size: f64) -> CFTypeRef {
         release(language);
     }
     let pairs = [
-        (key("CTFontFamilyNameAttribute"), own(string(&info.family))),
-        (key("CTFontStyleNameAttribute"), own(string(&info.style))),
-        (key("CTFontNameAttribute"), own(string(&postscript))),
+        (key(FONT_FAMILY_NAME_ATTRIBUTE), own(string(&info.family))),
+        (key(FONT_STYLE_NAME_ATTRIBUTE), own(string(&info.style))),
+        (key(FONT_NAME_ATTRIBUTE), own(string(&postscript))),
+        (key(FONT_DISPLAY_NAME_ATTRIBUTE), own(string(&display_name))),
         (
-            key("CTFontSizeAttribute"),
+            key(FONT_SIZE_ATTRIBUTE),
             own(collections::new_number(Number::Float(size))),
         ),
-        (key("CTFontTraitsAttribute"), traits),
-        (key("CTFontLanguagesAttribute"), languages),
+        (key(FONT_TRAITS_ATTRIBUTE), traits),
+        (key(FONT_LANGUAGES_ATTRIBUTE), languages),
         (
-            key("CTFontURLAttribute"),
+            key(FONT_URL_ATTRIBUTE),
             own(corefoundation::url::new_file_url(&info.path, false)),
         ),
         (key(PATH_KEY), own(string(&info.path))),
@@ -298,8 +396,8 @@ pub fn face_attributes(info: &FaceInfo, size: f64) -> CFTypeRef {
 fn resolve(descriptor: CFTypeRef) -> Option<FaceInfo> {
     if let Some(path) = get_string(descriptor, PATH_KEY) {
         let index = get_number(descriptor, INDEX_KEY).unwrap_or(0.0) as u32;
-        let family = get_string(descriptor, "CTFontFamilyNameAttribute").unwrap_or_default();
-        let style = get_string(descriptor, "CTFontStyleNameAttribute").unwrap_or_default();
+        let family = get_string(descriptor, FONT_FAMILY_NAME_ATTRIBUTE).unwrap_or_default();
+        let style = get_string(descriptor, FONT_STYLE_NAME_ATTRIBUTE).unwrap_or_default();
         if let Some(found) = fonts::all_faces()
             .into_iter()
             .find(|face| face.path == path && face.index == index)
@@ -313,23 +411,24 @@ fn resolve(descriptor: CFTypeRef) -> Option<FaceInfo> {
             path,
             index,
             weight: 400,
+            width: 5,
             italic: false,
             monospace: false,
         });
     }
-    let traits = get(descriptor, "CTFontTraitsAttribute");
-    let weight = get_number(traits, "CTFontWeightTrait").map_or(400, weight_class);
-    let symbolic = get_number(traits, "CTFontSymbolicTrait").unwrap_or(0.0) as u32;
-    let slant = get_number(traits, "CTFontSlantTrait").unwrap_or(0.0);
+    let traits = get(descriptor, FONT_TRAITS_ATTRIBUTE);
+    let weight = get_number(traits, WEIGHT_TRAIT_KEY).map_or(400, weight_class);
+    let symbolic = get_number(traits, SYMBOLIC_TRAIT_KEY).unwrap_or(0.0) as u32;
+    let slant = get_number(traits, SLANT_TRAIT_KEY).unwrap_or(0.0);
     let weight = match symbolic & BOLD_TRAIT != 0 {
         true => weight.max(700),
         false => weight,
     };
     let italic = symbolic & ITALIC_TRAIT != 0 || slant > 0.0;
-    let family = get_string(descriptor, "CTFontFamilyNameAttribute")
-        .or_else(|| get_string(descriptor, "CTFontNameAttribute"))
+    let family = get_string(descriptor, FONT_FAMILY_NAME_ATTRIBUTE)
+        .or_else(|| get_string(descriptor, FONT_NAME_ATTRIBUTE))
         .unwrap_or_default();
-    let style = get_string(descriptor, "CTFontStyleNameAttribute");
+    let style = get_string(descriptor, FONT_STYLE_NAME_ATTRIBUTE);
     if let Some(style) = style
         && let Some(face) = fonts::all_faces().into_iter().find(|face| {
             face.family.eq_ignore_ascii_case(&family) && face.style.eq_ignore_ascii_case(&style)
@@ -345,7 +444,7 @@ fn resolve(descriptor: CFTypeRef) -> Option<FaceInfo> {
 fn make_font(descriptor: CFTypeRef, size: f64) -> CFTypeRef {
     let size = match size > 0.0 {
         true => size,
-        false => get_number(descriptor, "CTFontSizeAttribute")
+        false => get_number(descriptor, FONT_SIZE_ATTRIBUTE)
             .filter(|size| *size > 0.0)
             .unwrap_or(DEFAULT_SIZE),
     };
@@ -353,24 +452,25 @@ fn make_font(descriptor: CFTypeRef, size: f64) -> CFTypeRef {
         // No face at all: the descriptor with its size, so that the font
         // still answers its names.
         let size = collections::new_number(Number::Float(size));
-        let overrides = new_dictionary(&[(key("CTFontSizeAttribute"), size)]);
+        let overrides = new_dictionary(&[(key(FONT_SIZE_ATTRIBUTE), size)]);
         let font = merged_attributes(descriptor, overrides);
         release(overrides);
         release(size);
-        return font;
+        return font_object::create(Kind::Font, font);
     };
-    let resolved = face_attributes(&info, size);
+    let resolved = face_dictionary(&info, size);
     let font = merged_attributes(descriptor, resolved);
     release(resolved);
-    font
+    font_object::create(Kind::Font, font)
 }
 
 /// Copy `base`'s attributes with `overrides` layered on top.
 fn merged_attributes(base: CFTypeRef, overrides: CFTypeRef) -> CFTypeRef {
     let mut pairs = Vec::new();
     for object in [base, overrides] {
-        // SAFETY: null, or a dictionary a guest received from this runtime.
-        if let Some(contents) = unsafe { collections::dictionary(object) } {
+        // SAFETY: null or a live framework object.
+        if let Some(contents) = unsafe { collections::dictionary(font_object::attributes(object)) }
+        {
             pairs.extend(contents.entries().iter().copied());
         }
     }
@@ -384,7 +484,13 @@ pub fn loaded(font: CFTypeRef) -> Option<Arc<LoadedFace>> {
 }
 
 pub fn font_size(font: CFTypeRef) -> f64 {
-    get_number(font, "CTFontSizeAttribute").unwrap_or(0.0)
+    get_number(font, FONT_SIZE_ATTRIBUTE).unwrap_or(0.0)
+}
+
+/// The resolved OpenType weight class of a font, regular when unresolved.
+pub fn font_weight_class(font: CFTypeRef) -> u16 {
+    let traits = get(font, FONT_TRAITS_ATTRIBUTE);
+    get_number(traits, WEIGHT_TRAIT_KEY).map_or(400, weight_class)
 }
 
 /// The face a font draws with and its size in points, for text AppKit draws
@@ -406,12 +512,28 @@ pub unsafe extern "C" fn CTFontCreateUIFontForLanguage(
     size: f64,
     _language: CFTypeRef,
 ) -> CFTypeRef {
+    ui_font(kind, size, 0.0)
+}
+
+/// The system UI font closest to CoreText's normalized weight trait.
+///
+/// This is the path AppKit's `+[NSFont systemFontOfSize:weight:]` uses in this
+/// runtime. A zero weight is regular, matching the unweighted CoreText call.
+pub fn ui_font(kind: u32, size: f64, weight: f64) -> CFTypeRef {
     // `kCTFontUIFontUserFixedPitch` is 1; every other kind is proportional.
     let family = fonts::default_family(kind == 1).unwrap_or_else(|| "Sans".to_string());
     let name = string(&family);
-    let descriptor = new_dictionary(&[(key("CTFontFamilyNameAttribute"), name)]);
+    let weight = collections::new_number(Number::Float(weight));
+    let traits = new_dictionary(&[(key(WEIGHT_TRAIT_KEY), weight)]);
+    let descriptor = new_dictionary(&[
+        (key(FONT_FAMILY_NAME_ATTRIBUTE), name),
+        (key(FONT_TRAITS_ATTRIBUTE), traits),
+        (key(UI_FONT_KEY), collections::boolean(true)),
+    ]);
     let font = make_font(descriptor, if size > 0.0 { size } else { 13.0 });
     release(descriptor);
+    release(traits);
+    release(weight);
     release(name);
     font
 }
@@ -425,8 +547,8 @@ pub unsafe extern "C" fn CTFontCreateWithName(
         return std::ptr::null();
     }
     let descriptor = new_dictionary(&[
-        (key("CTFontNameAttribute"), name),
-        (key("CTFontFamilyNameAttribute"), name),
+        (key(FONT_NAME_ATTRIBUTE), name),
+        (key(FONT_FAMILY_NAME_ATTRIBUTE), name),
     ]);
     let font = make_font(descriptor, size);
     release(descriptor);
@@ -434,13 +556,16 @@ pub unsafe extern "C" fn CTFontCreateWithName(
 }
 
 pub unsafe extern "C" fn CTFontCopyFontDescriptor(font: CFTypeRef) -> CFTypeRef {
-    if font.is_null() {
+    let attributes = font_object::attributes(font);
+    if unsafe { collections::dictionary(attributes) }.is_none() {
         return std::ptr::null();
     }
-    unsafe { corefoundation::api::CFRetain(font) }
+    font_object::create(Kind::Descriptor, unsafe {
+        corefoundation::api::CFRetain(attributes)
+    })
 }
 
-/// A font serves as its own graphics font.
+/// A graphics font uses the same face as its CoreText font.
 pub unsafe extern "C" fn CTFontCopyGraphicsFont(
     font: CFTypeRef,
     attributes: *mut CFTypeRef,
@@ -450,7 +575,7 @@ pub unsafe extern "C" fn CTFontCopyGraphicsFont(
     }
     if !attributes.is_null() {
         // SAFETY: the caller supplied the documented optional output pointer.
-        unsafe { *attributes = corefoundation::api::CFRetain(font) };
+        unsafe { attributes.write(CTFontCopyFontDescriptor(font)) };
     }
     unsafe { corefoundation::api::CFRetain(font) }
 }
@@ -470,13 +595,14 @@ pub unsafe extern "C" fn CTFontCopyName(font: CFTypeRef, name_key: CFTypeRef) ->
     }
     // A face without the record, or a font with no face: the names the font
     // was described with.
+    // On macOS 15 both `_kCTFontSubFamilyNameKey` and `_kCTFontStyleNameKey`
+    // hold `"CTFontSubFamilyName"`.
     let wanted = [
-        ("CTFontFamilyNameKey", "CTFontFamilyNameAttribute"),
-        ("CTFontSubFamilyNameKey", "CTFontStyleNameAttribute"),
-        ("CTFontStyleNameKey", "CTFontStyleNameAttribute"),
-        ("CTFontPostScriptNameKey", "CTFontNameAttribute"),
-        ("CTFontUniqueNameKey", "CTFontNameAttribute"),
-        ("CTFontFullNameKey", "CTFontNameAttribute"),
+        (FAMILY_NAME_KEY, FONT_FAMILY_NAME_ATTRIBUTE),
+        (SUBFAMILY_NAME_KEY, FONT_STYLE_NAME_ATTRIBUTE),
+        (POSTSCRIPT_NAME_KEY, FONT_NAME_ATTRIBUTE),
+        (UNIQUE_NAME_KEY, FONT_NAME_ATTRIBUTE),
+        (FULL_NAME_KEY, FONT_DISPLAY_NAME_ATTRIBUTE),
     ];
     for (name, attribute) in wanted {
         // SAFETY: both are strings, or `name_key` is null.
@@ -489,16 +615,139 @@ pub unsafe extern "C" fn CTFontCopyName(font: CFTypeRef, name_key: CFTypeRef) ->
 }
 
 pub unsafe extern "C" fn CTFontCopyFamilyName(font: CFTypeRef) -> CFTypeRef {
-    copy_string_attribute(font, "CTFontFamilyNameAttribute")
+    copy_string_attribute(font, FONT_FAMILY_NAME_ATTRIBUTE)
+}
+
+pub unsafe extern "C" fn CTFontCopyFullName(font: CFTypeRef) -> CFTypeRef {
+    unsafe { CTFontCopyName(font, key(FULL_NAME_KEY)) }
+}
+
+pub unsafe extern "C" fn CTFontCopyLocalizedName(
+    font: CFTypeRef,
+    name_key: CFTypeRef,
+    actual_language: *mut CFTypeRef,
+) -> CFTypeRef {
+    use owned_ttf_parser::name_id;
+    if font.is_null() || name_key.is_null() {
+        return std::ptr::null();
+    }
+    let ids: &[u16] = match unsafe { foundation::string::bytes(name_key.cast_mut()) }.as_slice() {
+        name if name == FAMILY_NAME_KEY.as_bytes() => {
+            &[name_id::TYPOGRAPHIC_FAMILY, name_id::FAMILY]
+        }
+        name if name == SUBFAMILY_NAME_KEY.as_bytes() => {
+            &[name_id::TYPOGRAPHIC_SUBFAMILY, name_id::SUBFAMILY]
+        }
+        name if name == POSTSCRIPT_NAME_KEY.as_bytes() => &[name_id::POST_SCRIPT_NAME],
+        name if name == UNIQUE_NAME_KEY.as_bytes() => &[name_id::UNIQUE_ID],
+        name if name == FULL_NAME_KEY.as_bytes() => &[name_id::FULL_NAME],
+        name if name == COPYRIGHT_NAME_KEY.as_bytes() => &[name_id::COPYRIGHT_NOTICE],
+        name if name == VERSION_NAME_KEY.as_bytes() => &[name_id::VERSION],
+        _ => &[],
+    };
+    let localized = loaded(font).and_then(|face| {
+        localized_name::select(
+            face.face(),
+            ids,
+            &foundation::locale::preferred_language_tag(),
+        )
+    });
+    unsafe {
+        copy_localized_value(localized, actual_language, || {
+            CTFontCopyName(font, name_key)
+        })
+    }
+}
+
+pub unsafe extern "C" fn CTFontDescriptorCopyLocalizedAttribute(
+    descriptor: CFTypeRef,
+    attribute: CFTypeRef,
+    language: *mut CFTypeRef,
+) -> CFTypeRef {
+    use owned_ttf_parser::name_id;
+    if descriptor.is_null() || attribute.is_null() {
+        return std::ptr::null();
+    }
+    let ids: &[u16] = match unsafe { foundation::string::bytes(attribute.cast_mut()) }.as_slice() {
+        name if name == FONT_NAME_ATTRIBUTE.as_bytes() => &[name_id::POST_SCRIPT_NAME],
+        name if name == FONT_DISPLAY_NAME_ATTRIBUTE.as_bytes() => &[name_id::FULL_NAME],
+        name if name == FONT_FAMILY_NAME_ATTRIBUTE.as_bytes() => {
+            &[name_id::TYPOGRAPHIC_FAMILY, name_id::FAMILY]
+        }
+        name if name == FONT_STYLE_NAME_ATTRIBUTE.as_bytes() => {
+            &[name_id::TYPOGRAPHIC_SUBFAMILY, name_id::SUBFAMILY]
+        }
+        _ => &[],
+    };
+    let localized = if ids.is_empty() {
+        None
+    } else {
+        loaded(descriptor)
+            .or_else(|| {
+                let info = resolve(descriptor)?;
+                fonts::load(&info.path, info.index)
+            })
+            .and_then(|face| {
+                localized_name::select(
+                    face.face(),
+                    ids,
+                    &foundation::locale::preferred_language_tag(),
+                )
+            })
+    };
+    unsafe {
+        copy_localized_value(localized, language, || {
+            CTFontDescriptorCopyAttribute(descriptor, attribute)
+        })
+    }
+}
+
+unsafe fn copy_localized_value(
+    localized: Option<(String, Option<String>)>,
+    language: *mut CFTypeRef,
+    fallback: impl FnOnce() -> CFTypeRef,
+) -> CFTypeRef {
+    let actual = localized
+        .as_ref()
+        .and_then(|(_, language)| language.as_deref());
+    if !language.is_null() {
+        // SAFETY: optional caller-provided output, following the copy rule.
+        unsafe { language.write(actual.map_or(std::ptr::null(), string)) };
+    }
+    localized.map_or_else(fallback, |(value, _)| string(&value))
 }
 
 pub unsafe extern "C" fn CTFontCopyPostScriptName(font: CFTypeRef) -> CFTypeRef {
-    copy_string_attribute(font, "CTFontNameAttribute")
+    copy_string_attribute(font, FONT_NAME_ATTRIBUTE)
+}
+
+pub unsafe extern "C" fn CTFontGetTypeID() -> usize {
+    corefoundation::base::type_id(Kind::Font.class())
+}
+
+pub unsafe extern "C" fn CTFontDescriptorGetTypeID() -> usize {
+    corefoundation::base::type_id(Kind::Descriptor.class())
+}
+
+/// Install the toll-free bridged classes before AppKit registers their methods.
+pub fn install_font_classes() {
+    Kind::Font.class();
+    Kind::Descriptor.class();
+}
+
+/// The immutable attributes backing a font descriptor, borrowed.
+pub fn descriptor_attributes(descriptor: CFTypeRef) -> CFTypeRef {
+    font_object::attributes(descriptor)
+}
+
+pub unsafe extern "C" fn CTFontDescriptorIsSystemUIFont(descriptor: CFTypeRef) -> bool {
+    let flag = get(descriptor, UI_FONT_KEY);
+    !flag.is_null() && flag == collections::boolean(true)
 }
 
 pub unsafe extern "C" fn CTFontGetSymbolicTraits(font: CFTypeRef) -> u32 {
-    let traits = get(font, "CTFontTraitsAttribute");
-    get_number(traits, "CTFontSymbolicTrait").unwrap_or(0.0) as u32
+    let traits = get(font, FONT_TRAITS_ATTRIBUTE);
+    get_number(traits, SYMBOLIC_TRAIT_KEY).unwrap_or(0.0) as u32
 }
 
 pub unsafe extern "C" fn CTFontGetUnitsPerEm(font: CFTypeRef) -> u32 {
@@ -737,11 +986,7 @@ pub unsafe extern "C" fn CTFontDescriptorCopyAttribute(
     if descriptor.is_null() || attribute.is_null() {
         return std::ptr::null();
     }
-    // SAFETY: null, or a dictionary a guest received from this runtime.
-    if unsafe { collections::dictionary(descriptor) }.is_none() {
-        return std::ptr::null();
-    }
-    let value = unsafe { corefoundation::api::CFDictionaryGetValue(descriptor, attribute) };
+    let value = unsafe { self::attribute(descriptor, attribute) };
     if value.is_null() {
         value
     } else {
@@ -754,7 +999,7 @@ pub unsafe extern "C" fn CTFontCopyAttribute(font: CFTypeRef, attribute: CFTypeR
 }
 
 pub unsafe extern "C" fn CTFontCopyTraits(font: CFTypeRef) -> CFTypeRef {
-    let traits = get(font, "CTFontTraitsAttribute");
+    let traits = get(font, FONT_TRAITS_ATTRIBUTE);
     match traits.is_null() {
         true => new_dictionary(&[]),
         // SAFETY: a live attribute value.
@@ -762,12 +1007,15 @@ pub unsafe extern "C" fn CTFontCopyTraits(font: CFTypeRef) -> CFTypeRef {
     }
 }
 
-/// An unresolved descriptor is its attributes.
+/// Store a snapshot of the given attributes.
 pub unsafe extern "C" fn CTFontDescriptorCreateWithAttributes(attributes: CFTypeRef) -> CFTypeRef {
-    if attributes.is_null() {
+    if unsafe { collections::dictionary(attributes) }.is_none() {
         return std::ptr::null();
     }
-    unsafe { corefoundation::api::CFRetain(attributes) }
+    font_object::create(
+        Kind::Descriptor,
+        merged_attributes(attributes, std::ptr::null()),
+    )
 }
 
 pub unsafe extern "C" fn CTFontDescriptorCreateMatchingFontDescriptor(
@@ -780,13 +1028,13 @@ pub unsafe extern "C" fn CTFontDescriptorCreateMatchingFontDescriptor(
     let info = resolve(descriptor);
     match info {
         Some(info) => {
-            let size = get_number(descriptor, "CTFontSizeAttribute").unwrap_or(0.0);
-            let resolved = face_attributes(&info, size);
+            let size = get_number(descriptor, FONT_SIZE_ATTRIBUTE).unwrap_or(0.0);
+            let resolved = face_dictionary(&info, size);
             let merged = merged_attributes(descriptor, resolved);
             release(resolved);
-            merged
+            font_object::create(Kind::Descriptor, merged)
         }
-        None => unsafe { corefoundation::api::CFRetain(descriptor) },
+        None => unsafe { CTFontCopyFontDescriptor(descriptor) },
     }
 }
 
@@ -800,9 +1048,9 @@ pub unsafe extern "C" fn CTFontDescriptorCreateMatchingFontDescriptors(
         return std::ptr::null();
     }
     if get(descriptor, PATH_KEY).is_null()
-        && let Some(family) = get_string(descriptor, "CTFontFamilyNameAttribute")
+        && let Some(family) = get_string(descriptor, FONT_FAMILY_NAME_ATTRIBUTE)
     {
-        let style = get_string(descriptor, "CTFontStyleNameAttribute");
+        let style = get_string(descriptor, FONT_STYLE_NAME_ATTRIBUTE);
         let faces: Vec<CFTypeRef> = fonts::all_faces()
             .iter()
             .filter(|face| face.family.eq_ignore_ascii_case(&family))
@@ -811,7 +1059,7 @@ pub unsafe extern "C" fn CTFontDescriptorCreateMatchingFontDescriptors(
                     .as_ref()
                     .is_none_or(|style| face.style.eq_ignore_ascii_case(style))
             })
-            .map(|face| face_attributes(face, 0.0))
+            .map(|face| font_object::create(Kind::Descriptor, face_dictionary(face, 0.0)))
             .collect();
         if faces.is_empty() {
             return std::ptr::null();
@@ -834,7 +1082,7 @@ pub unsafe extern "C" fn CTFontDescriptorCreateCopyWithAttributes(
     if original.is_null() {
         return std::ptr::null();
     }
-    merged_attributes(original, attributes)
+    font_object::create(Kind::Descriptor, merged_attributes(original, attributes))
 }
 
 pub unsafe extern "C" fn CTFontDescriptorCreateWithNameAndSize(
@@ -846,11 +1094,11 @@ pub unsafe extern "C" fn CTFontDescriptorCreateWithNameAndSize(
     }
     let size = collections::new_number(Number::Float(size));
     let descriptor = new_dictionary(&[
-        (key("CTFontNameAttribute"), name),
-        (key("CTFontSizeAttribute"), size),
+        (key(FONT_NAME_ATTRIBUTE), name),
+        (key(FONT_SIZE_ATTRIBUTE), size),
     ]);
     release(size);
-    descriptor
+    font_object::create(Kind::Descriptor, descriptor)
 }
 
 pub unsafe extern "C" fn CTFontCreateWithFontDescriptor(
@@ -878,16 +1126,16 @@ pub unsafe extern "C" fn CTFontCreateCopyWithSymbolicTraits(
     if font.is_null() {
         return std::ptr::null();
     }
-    let traits = get(font, "CTFontTraitsAttribute");
-    let old = get_number(traits, "CTFontSymbolicTrait").unwrap_or(0.0) as u32;
+    let traits = get(font, FONT_TRAITS_ATTRIBUTE);
+    let old = get_number(traits, SYMBOLIC_TRAIT_KEY).unwrap_or(0.0) as u32;
     let wanted = (old & !mask) | (value & mask);
-    let family = get_string(font, "CTFontFamilyNameAttribute").unwrap_or_default();
+    let family = get_string(font, FONT_FAMILY_NAME_ATTRIBUTE).unwrap_or_default();
     let family = string(&family);
     let symbolic = collections::new_number(Number::Integer(i64::from(wanted)));
-    let traits = new_dictionary(&[(key("CTFontSymbolicTrait"), symbolic)]);
+    let traits = new_dictionary(&[(key(SYMBOLIC_TRAIT_KEY), symbolic)]);
     let descriptor = new_dictionary(&[
-        (key("CTFontFamilyNameAttribute"), family),
-        (key("CTFontTraitsAttribute"), traits),
+        (key(FONT_FAMILY_NAME_ATTRIBUTE), family),
+        (key(FONT_TRAITS_ATTRIBUTE), traits),
     ]);
     let size = match size > 0.0 {
         true => size,
@@ -926,7 +1174,7 @@ pub unsafe extern "C" fn CTFontCreateCopyWithAttributes(
     result
 }
 
-/// A graphics font is the same attributes dictionary as its CTFont.
+/// A graphics font uses the same face as its CTFont.
 pub unsafe extern "C" fn CTFontCreateWithGraphicsFont(
     graphics_font: CFTypeRef,
     size: f64,
@@ -951,6 +1199,176 @@ pub unsafe extern "C" fn CTFontCopyTable(font: CFTypeRef, table: u32, _options: 
         Some(bytes) => collections::new_data(bytes.to_vec()),
         None => std::ptr::null(),
     }
+}
+
+/// Every sfnt table tag in `font` as raw `uintptr_t` `CTFontTableTag` elements
+/// in a `CFArray` with null callbacks, matching `TBaseFont::CopyAvailableTables`
+/// (`CGFontCopyTableTags`).
+pub unsafe extern "C" fn CTFontCopyAvailableTables(font: CFTypeRef, _options: u32) -> CFTypeRef {
+    let Some(face) = loaded(font) else {
+        return std::ptr::null();
+    };
+    let tags: Vec<CFTypeRef> = face
+        .face()
+        .raw_face()
+        .table_records
+        .into_iter()
+        .map(|record| record.tag.0 as usize as CFTypeRef)
+        .collect();
+    if tags.is_empty() {
+        return std::ptr::null();
+    }
+    collections::new_array(&tags, Policy::NONE, false)
+}
+
+/// Non-default variation coordinates of `font`, or null for a non-variable face,
+/// matching `TBaseFont::CopyVariation` and `CreateVariationDictFromGraphicsFont`.
+pub unsafe extern "C" fn CTFontCopyVariation(font: CFTypeRef) -> CFTypeRef {
+    let explicit = unsafe { CTFontCopyAttribute(font, key(FONT_VARIATION_ATTRIBUTE)) };
+    if !explicit.is_null() {
+        return explicit;
+    }
+    let Some(face) = loaded(font) else {
+        return std::ptr::null();
+    };
+    let axes: Vec<_> = face.face().variation_axes().into_iter().collect();
+    if axes.is_empty() {
+        return std::ptr::null();
+    }
+    let index = get_number(font, INDEX_KEY).unwrap_or(0.0) as u32;
+    let instance_coords = fonts::instance_variations(face.face(), index);
+    let mut owned = Vec::new();
+    let mut pairs = Vec::new();
+    for axis in axes {
+        let raw = instance_coords
+            .iter()
+            .find(|&&(tag, _)| tag == axis.tag.0)
+            .map_or(axis.def_value, |&(_, value)| value);
+        let rounded = ((f64::from(raw) * 10000.0).round() / 10000.0)
+            .clamp(f64::from(axis.min_value), f64::from(axis.max_value));
+        if (rounded - f64::from(axis.def_value)).abs() > f64::EPSILON {
+            let tag_num = collections::new_number(Number::Integer(i64::from(axis.tag.0)));
+            let val_num = collections::new_number(Number::Float(rounded));
+            owned.push(tag_num);
+            owned.push(val_num);
+            pairs.push((tag_num, val_num));
+        }
+    }
+    let dict = new_dictionary(&pairs);
+    for obj in owned {
+        release(obj);
+    }
+    dict
+}
+
+pub unsafe extern "C" fn CTFontCollectionCreateFromAvailableFonts(options: CFTypeRef) -> CFTypeRef {
+    let remove_duplicates = !options.is_null() && {
+        let flag = get(options, FONT_COLLECTION_REMOVE_DUPLICATES_OPTION);
+        !flag.is_null()
+            && (flag == collections::boolean(true)
+                || unsafe { collections::number(flag) }.is_some_and(|n| n.as_i64() != 0))
+    };
+    new_dictionary(&[(
+        key(COLLECTION_REMOVE_DUPLICATES_KEY),
+        collections::boolean(remove_duplicates),
+    )])
+}
+
+pub unsafe extern "C" fn CTFontCollectionCreateMatchingFontDescriptors(
+    collection: CFTypeRef,
+) -> CFTypeRef {
+    if collection.is_null() || unsafe { collections::dictionary(collection) }.is_none() {
+        return std::ptr::null();
+    }
+    let remove_duplicates =
+        get(collection, COLLECTION_REMOVE_DUPLICATES_KEY) == collections::boolean(true);
+    let mut faces = fonts::all_faces();
+    if remove_duplicates {
+        let mut seen = std::collections::HashSet::new();
+        faces.retain(|face| {
+            let id = match face.postscript.is_empty() {
+                true => format!(
+                    "{}|{}",
+                    face.family.to_lowercase(),
+                    face.style.to_lowercase()
+                ),
+                false => face.postscript.to_lowercase(),
+            };
+            seen.insert(id)
+        });
+    }
+    descriptors_for(&faces)
+}
+
+/// `CTFontCreateForString(CTFontRef, CFStringRef, CFRange)`: returns `current_font`
+/// retained when it covers `range`, or a fallback font at the same point size.
+pub unsafe extern "C" fn CTFontCreateForString(
+    current_font: CFTypeRef,
+    string_ref: CFTypeRef,
+    range_location: isize,
+    range_length: isize,
+) -> CFTypeRef {
+    if current_font.is_null() || string_ref.is_null() {
+        return std::ptr::null();
+    }
+    let total = unsafe { corefoundation::api::CFStringGetLength(string_ref) };
+    if range_location < 0 || range_length < 0 || range_location.saturating_add(range_length) > total
+    {
+        return std::ptr::null();
+    }
+    if range_length == 0 {
+        return unsafe { corefoundation::api::CFRetain(current_font) };
+    }
+    let mut units = vec![0u16; range_length as usize];
+    unsafe {
+        corefoundation::api::CFStringGetCharacters(
+            string_ref,
+            range_location,
+            range_length,
+            units.as_mut_ptr(),
+        );
+    }
+    let chars: Vec<char> = char::decode_utf16(units).flatten().collect();
+    let current = loaded(current_font);
+    let Some(&missing) = chars.iter().find(|&&ch| {
+        current
+            .as_ref()
+            .is_none_or(|face| face.face().glyph_index(ch).is_none())
+    }) else {
+        return unsafe { corefoundation::api::CFRetain(current_font) };
+    };
+    let size = font_size(current_font);
+    let size = if size > 0.0 { size } else { DEFAULT_SIZE };
+    let all = fonts::all_faces();
+    let family = get_string(current_font, FONT_FAMILY_NAME_ATTRIBUTE);
+    if let Some(info) = all.iter().find(|face| {
+        Some(&face.family) == family.as_ref()
+            && fonts::load(&face.path, face.index)
+                .is_some_and(|loaded| loaded.face().glyph_index(missing).is_some())
+    }) {
+        return face_attributes(info, size);
+    }
+    for preferred in [
+        "Noto Sans CJK SC",
+        "Noto Sans",
+        "DejaVu Sans",
+        "Noto Color Emoji",
+    ] {
+        if let Some(info) = all.iter().find(|face| {
+            face.family == preferred
+                && fonts::load(&face.path, face.index)
+                    .is_some_and(|loaded| loaded.face().glyph_index(missing).is_some())
+        }) {
+            return face_attributes(info, size);
+        }
+    }
+    if let Some(info) = all.iter().find(|face| {
+        fonts::load(&face.path, face.index)
+            .is_some_and(|loaded| loaded.face().glyph_index(missing).is_some())
+    }) {
+        return face_attributes(info, size);
+    }
+    unsafe { corefoundation::api::CFRetain(current_font) }
 }
 
 /// One dictionary per axis of the face's `fvar` table, or null for a face that
@@ -1032,9 +1450,9 @@ pub unsafe extern "C" fn CTFontCopyDefaultCascadeListForLanguages(
         .iter()
         .map(|family| {
             let name = string(family);
-            let descriptor = new_dictionary(&[(key("CTFontFamilyNameAttribute"), name)]);
+            let descriptor = new_dictionary(&[(key(FONT_FAMILY_NAME_ATTRIBUTE), name)]);
             release(name);
-            descriptor
+            font_object::create(Kind::Descriptor, descriptor)
         })
         .collect();
     let array = collections::new_array(&descriptors, type_policy(), false);
@@ -1055,13 +1473,33 @@ pub unsafe extern "C" fn CTFontManagerCopyAvailableFontFamilyNames() -> CFTypeRe
     array
 }
 
+/// `CFArrayRef CTFontManagerCopyAvailablePostScriptNames(void)`.
+///
+/// AppKit's `-[NSFontManager availableFonts]` caches this array.  CoreText
+/// returns each available face's PostScript name once, in case-insensitive
+/// display order.
+pub unsafe extern "C" fn CTFontManagerCopyAvailablePostScriptNames() -> CFTypeRef {
+    let mut names: Vec<String> = fonts::all_faces()
+        .into_iter()
+        .map(|face| face.postscript)
+        .collect();
+    names.sort_unstable_by_key(|name| name.to_lowercase());
+    names.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+    let strings: Vec<CFTypeRef> = names.iter().map(|name| string(name)).collect();
+    let array = collections::new_array(&strings, type_policy(), false);
+    for string in strings {
+        release(string);
+    }
+    array
+}
+
 pub(crate) fn descriptors_for(faces: &[FaceInfo]) -> CFTypeRef {
     if faces.is_empty() {
         return std::ptr::null();
     }
     let descriptors: Vec<CFTypeRef> = faces
         .iter()
-        .map(|face| face_attributes(face, 0.0))
+        .map(|face| font_object::create(Kind::Descriptor, face_dictionary(face, 0.0)))
         .collect();
     let array = collections::new_array(&descriptors, type_policy(), false);
     descriptors.into_iter().for_each(release);
@@ -1117,17 +1555,23 @@ pub unsafe extern "C" fn CTFontManagerCreateFontDescriptorFromData(data: CFTypeR
     let Some(first) = faces.first() else {
         return std::ptr::null();
     };
-    face_attributes(first, 0.0)
+    font_object::create(Kind::Descriptor, face_dictionary(first, 0.0))
 }
 
 exports::exports! {
     functions {
+        "CTFontGetTypeID" => CTFontGetTypeID,
+        "CTFontDescriptorGetTypeID" => CTFontDescriptorGetTypeID,
+        "CTFontDescriptorIsSystemUIFont" => CTFontDescriptorIsSystemUIFont,
         "CTFontCreateUIFontForLanguage" => CTFontCreateUIFontForLanguage,
         "CTFontCreateWithName" => CTFontCreateWithName,
+        "CTFontCreateForString" => CTFontCreateForString,
         "CTFontCopyFontDescriptor" => CTFontCopyFontDescriptor,
         "CTFontCopyGraphicsFont" => CTFontCopyGraphicsFont,
         "CTFontCopyName" => CTFontCopyName,
         "CTFontCopyFamilyName" => CTFontCopyFamilyName,
+        "CTFontCopyFullName" => CTFontCopyFullName,
+        "CTFontCopyLocalizedName" => CTFontCopyLocalizedName,
         "CTFontCopyPostScriptName" => CTFontCopyPostScriptName,
         "CTFontGetSymbolicTraits" => CTFontGetSymbolicTraits,
         "CTFontGetUnitsPerEm" => CTFontGetUnitsPerEm,
@@ -1145,15 +1589,22 @@ exports::exports! {
         "CTFontGetAdvancesForGlyphs" => CTFontGetAdvancesForGlyphs,
         "CTFontGetGlyphsForCharacters" => CTFontGetGlyphsForCharacters,
         "CTFontDescriptorCopyAttribute" => CTFontDescriptorCopyAttribute,
+        "CTFontDescriptorCopyLocalizedAttribute" => CTFontDescriptorCopyLocalizedAttribute,
         "CTFontCopyAttribute" => CTFontCopyAttribute,
         "CTFontCopyTraits" => CTFontCopyTraits,
         "CTFontDescriptorCreateWithAttributes" => CTFontDescriptorCreateWithAttributes,
         "CTFontDescriptorCreateMatchingFontDescriptor" => CTFontDescriptorCreateMatchingFontDescriptor,
         "CTFontCreateWithFontDescriptor" => CTFontCreateWithFontDescriptor,
+        "CTFontCopyAvailableTables" => CTFontCopyAvailableTables,
+        "CTFontCopyCharacterSet" => CTFontCopyCharacterSet,
         "CTFontCopyTable" => CTFontCopyTable,
+        "CTFontCopyVariation" => CTFontCopyVariation,
         "CTFontCopyVariationAxes" => CTFontCopyVariationAxes,
         "CTFontCopyDefaultCascadeListForLanguages" => CTFontCopyDefaultCascadeListForLanguages,
+        "CTFontCollectionCreateFromAvailableFonts" => CTFontCollectionCreateFromAvailableFonts,
+        "CTFontCollectionCreateMatchingFontDescriptors" => CTFontCollectionCreateMatchingFontDescriptors,
         "CTFontManagerCopyAvailableFontFamilyNames" => CTFontManagerCopyAvailableFontFamilyNames,
+        "CTFontManagerCopyAvailablePostScriptNames" => CTFontManagerCopyAvailablePostScriptNames,
         "CTFontManagerCreateFontDescriptorsFromURL" => CTFontManagerCreateFontDescriptorsFromURL,
         "CTFontManagerCreateFontDescriptorFromData" => CTFontManagerCreateFontDescriptorFromData,
         "CTFontDescriptorCreateCopyWithAttributes" => CTFontDescriptorCreateCopyWithAttributes,
@@ -1163,20 +1614,13 @@ exports::exports! {
         "CTFontCreateCopyWithSymbolicTraits" => CTFontCreateCopyWithSymbolicTraits,
         "CTFontCreateWithGraphicsFont" => CTFontCreateWithGraphicsFont,
         "CTGetCoreTextVersion" => CTGetCoreTextVersion,
-        "CTFontCopyFullName" => CTFontCopyFullName,
-        "CTFontCopyLocalizedName" => CTFontCopyLocalizedName,
-        "CTFontCopyAvailableTables" => CTFontCopyAvailableTables,
-        "CTFontCopyCharacterSet" => CTFontCopyCharacterSet,
-        "CTFontCopyVariation" => CTFontCopyVariation,
-        "CTFontCreateForString" => CTFontCreateForString,
-        "CTFontCollectionCreateFromAvailableFonts" => CTFontCollectionCreateFromAvailableFonts,
-        "CTFontCollectionCreateMatchingFontDescriptors" => CTFontCollectionCreateMatchingFontDescriptors,
     }
 }
 
 pub fn data_symbols() -> Vec<(String, u64)> {
     let names: Vec<(&str, &str)> = face::NAME_KEYS
         .iter()
+        .filter(|(symbol, _, _)| !ATTRIBUTE_GLOBALS.iter().any(|(known, _)| known == symbol))
         .map(|(symbol, value, _)| (*symbol, *value))
         .collect();
     let mut symbols = corefoundation::base::string_globals(ATTRIBUTE_GLOBALS);
@@ -1199,6 +1643,51 @@ mod tests {
     }
 
     #[test]
+    fn font_registry_notification_exports_apples_name() {
+        let symbols = data_symbols();
+        let (_, cell) = symbols
+            .iter()
+            .find(|(name, _)| name == "_kCTFontManagerRegisteredFontsChangedNotification")
+            .expect("published");
+        // SAFETY: the exported data symbol is a live cell holding a CFString.
+        let object = unsafe { *(*cell as *const CFTypeRef) };
+        assert_eq!(
+            unsafe { foundation::string::bytes(object.cast_mut().cast()) },
+            b"CTFontManagerFontChangedNotification"
+        );
+    }
+
+    #[test]
+    fn available_postscript_names_are_unique_and_sorted() {
+        // SAFETY: no arguments and a retained array result.
+        let array = unsafe { CTFontManagerCopyAvailablePostScriptNames() };
+        let count = unsafe { corefoundation::api::CFArrayGetCount(array) };
+        let names: Vec<String> = (0..count)
+            .map(|index| {
+                let value = unsafe { corefoundation::api::CFArrayGetValueAtIndex(array, index) };
+                String::from_utf8_lossy(&unsafe {
+                    foundation::string::bytes(value.cast_mut().cast())
+                })
+                .into_owned()
+            })
+            .collect();
+        assert!(
+            names
+                .windows(2)
+                .all(|pair| { pair[0].to_lowercase() < pair[1].to_lowercase() })
+        );
+        assert_eq!(
+            names.len(),
+            names
+                .iter()
+                .map(|name| name.to_lowercase())
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+        );
+        unsafe { corefoundation::api::CFRelease(array) };
+    }
+
+    #[test]
     fn weight_traits_round_trip_through_weight_classes() {
         for class in [100, 300, 400, 500, 600, 700, 900] {
             assert_eq!(weight_class(weight_trait(class)), class);
@@ -1217,11 +1706,128 @@ mod tests {
             let descent = CTFontGetDescent(font);
             assert!(ascent > 10.0 && ascent < 30.0, "ascent {ascent}");
             assert!(descent > 0.0 && descent < 10.0, "descent {descent}");
+            let descriptor = CTFontCopyFontDescriptor(font);
+            assert!(CTFontDescriptorIsSystemUIFont(descriptor));
+            let ty = corefoundation::api::CFGetTypeID;
+            assert_eq!(ty(font), CTFontGetTypeID());
+            assert_eq!(ty(descriptor), CTFontDescriptorGetTypeID());
+            assert_ne!(ty(font), ty(descriptor));
+            assert_ne!(ty(font), corefoundation::api::CFDictionaryGetTypeID());
+            release(descriptor);
+
+            let tables = CTFontCopyAvailableTables(font, 0);
+            assert!(!tables.is_null());
+            let table_count = corefoundation::api::CFArrayGetCount(tables);
+            assert!(table_count > 0);
+            let head_tag = u32::from_be_bytes(*b"head") as usize as CFTypeRef;
+            let has_head = (0..table_count)
+                .any(|at| corefoundation::api::CFArrayGetValueAtIndex(tables, at) == head_tag);
+            assert!(has_head);
+            release(tables);
+
+            let charset = CTFontCopyCharacterSet(font);
+            assert!(!charset.is_null());
+            assert_eq!(
+                foundation::characterset::CFCharacterSetIsLongCharacterMember(
+                    charset.cast_mut().cast(),
+                    u32::from(b'A')
+                ),
+                1
+            );
+            release(charset);
+
+            let mut lang = std::ptr::null();
+            let loc_family = CTFontCopyLocalizedName(font, key(FAMILY_NAME_KEY), &raw mut lang);
+            assert!(!loc_family.is_null());
+            release(loc_family);
+            release(lang);
+
+            let sample = string("Hello");
+            let for_str = CTFontCreateForString(font, sample, 0, 5);
+            assert!(!for_str.is_null());
+            release(for_str);
+            release(sample);
+
+            let collection = CTFontCollectionCreateFromAvailableFonts(std::ptr::null());
+            let matching = CTFontCollectionCreateMatchingFontDescriptors(collection);
+            assert!(!matching.is_null());
+            assert!(corefoundation::api::CFArrayGetCount(matching) > 0);
+            release(matching);
+            release(collection);
+
             let head = CTFontCopyTable(font, u32::from_be_bytes(*b"head"), 0);
             assert!(!head.is_null());
             release(head);
             release(font);
         }
+    }
+
+    #[test]
+    fn width_trait_and_attribute_globals_match_macos_coretext() {
+        let symbols = data_symbols();
+        for (symbol, expected) in [
+            ("_kCTFontWidthTrait", b"NSCTFontProportionTrait".as_slice()),
+            ("_kCTFontWeightTrait", b"NSCTFontWeightTrait".as_slice()),
+            ("_kCTFontSlantTrait", b"NSCTFontSlantTrait".as_slice()),
+            ("_kCTFontSymbolicTrait", b"NSCTFontSymbolicTrait".as_slice()),
+            (
+                "_kCTFontTraitsAttribute",
+                b"NSCTFontTraitsAttribute".as_slice(),
+            ),
+            (
+                "_kCTFontDisplayNameAttribute",
+                b"NSFontVisibleNameAttribute".as_slice(),
+            ),
+            (
+                "_kCTFontCollectionRemoveDuplicatesOption",
+                b"NSCTFontCollectionRemoveDuplicatesOption".as_slice(),
+            ),
+        ] {
+            let (_, cell) = symbols
+                .iter()
+                .find(|(name, _)| name == symbol)
+                .unwrap_or_else(|| panic!("missing {symbol}"));
+            let object = unsafe { *(*cell as *const CFTypeRef) };
+            assert_eq!(
+                unsafe { foundation::string::bytes(object.cast_mut().cast()) },
+                expected
+            );
+        }
+
+        assert_eq!(width_trait(1), f64::from(-0.4f32));
+        assert_eq!(width_trait(5), 0.0);
+        assert_eq!(width_trait(9), f64::from(0.4f32));
+        assert_eq!(width_trait(11), 0.0);
+
+        let mut face = FaceInfo {
+            family: "Test".into(),
+            style: "Condensed".into(),
+            postscript: "Test-Condensed".into(),
+            path: "/nonexistent/Test-Condensed.ttf".into(),
+            index: 0,
+            weight: 400,
+            width: 3,
+            italic: false,
+            monospace: false,
+        };
+        let attrs = face_attributes(&face, 14.0);
+        let traits = unsafe { CTFontCopyTraits(attrs) };
+        assert_eq!(
+            get_number(traits, WIDTH_TRAIT_KEY),
+            Some(f64::from(-0.2f32))
+        );
+        assert_eq!(
+            unsafe { CTFontGetSymbolicTraits(attrs) } & CONDENSED_TRAIT,
+            CONDENSED_TRAIT
+        );
+        release(traits);
+        release(attrs);
+
+        face.width = 7;
+        assert_eq!(
+            symbolic_traits(&face, false) & EXPANDED_TRAIT,
+            EXPANDED_TRAIT
+        );
     }
 
     #[test]
@@ -1232,7 +1838,7 @@ mod tests {
         unsafe {
             let original = CTFontDescriptorCreateWithNameAndSize(name, 12.0);
             let size = collections::new_number(Number::Float(20.0));
-            let overrides = new_dictionary(&[(key("CTFontSizeAttribute"), size)]);
+            let overrides = new_dictionary(&[(key(FONT_SIZE_ATTRIBUTE), size)]);
             let copy = CTFontDescriptorCreateCopyWithAttributes(original, overrides);
             assert_eq!(CTFontGetSize(copy), 20.0);
             assert_eq!(CTFontGetSize(original), 12.0);

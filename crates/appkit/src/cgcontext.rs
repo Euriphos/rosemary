@@ -51,6 +51,27 @@ impl CGAffineTransform {
             self.b * x + self.d * y + self.ty,
         )
     }
+    pub fn apply_rect(self, rect: NSRect) -> NSRect {
+        let (x0, y0) = (rect.origin.x, rect.origin.y);
+        let (x1, y1) = (x0 + rect.size.width, y0 + rect.size.height);
+        let corners = [
+            self.apply(x0, y0),
+            self.apply(x1, y0),
+            self.apply(x0, y1),
+            self.apply(x1, y1),
+        ];
+        let [left, bottom, right, top] = corners.iter().fold(
+            [f64::MAX, f64::MAX, f64::MIN, f64::MIN],
+            |[l, b, r, t], &(x, y)| [l.min(x), b.min(y), r.max(x), t.max(y)],
+        );
+        NSRect {
+            origin: NSPoint { x: left, y: bottom },
+            size: NSSize {
+                width: right - left,
+                height: top - bottom,
+            },
+        }
+    }
 }
 
 #[repr(C)]
@@ -325,6 +346,13 @@ pub unsafe extern "C" fn CGContextSetCTM(context: CFTypeRef, transform: CGAffine
     }
 }
 
+// The base transform is context state, separate from the saved current CTM.
+pub(crate) fn set_base_ctm(context: CFTypeRef, transform: CGAffineTransform) {
+    if let Some(state) = state_of(context) {
+        state.base_ctm = transform;
+    }
+}
+
 pub unsafe extern "C" fn CGContextTranslateCTM(context: CFTypeRef, x: f64, y: f64) {
     unsafe { CGContextConcatCTM(context, CGAffineTransformMakeTranslation(x, y)) };
 }
@@ -593,8 +621,8 @@ fn blend_mode(mode: i32) -> sk::BlendMode {
         23 => B::DestinationOut,
         24 => B::DestinationAtop,
         25 => B::Xor,
-        // FIXME (ACCURACY): `kCGBlendModePlusDarker` has no counterpart in
-        // the rasterizer and draws as normal.
+        // Plus-darker is composited by `quartz` around this placeholder.
+        26 => B::SourceOver,
         27 => B::Plus,
         _ => B::SourceOver,
     }
@@ -603,6 +631,7 @@ fn blend_mode(mode: i32) -> sk::BlendMode {
 pub unsafe extern "C" fn CGContextSetBlendMode(context: CFTypeRef, mode: i32) {
     if let Some(state) = gstate(context) {
         state.blend = blend_mode(mode);
+        state.plus_darker = mode == 26;
     }
 }
 
@@ -622,12 +651,28 @@ pub unsafe extern "C" fn CGContextSetCompositeOperation(context: CFTypeRef, oper
         9 => B::DestinationAtop,
         10 => B::Xor,
         13 => B::Plus,
-        // Source-over, highlight (which is source-over), and plus-darker,
-        // which has no counterpart - see `blend_mode`.
+        14 => B::Multiply,
+        15 => B::Screen,
+        16 => B::Overlay,
+        17 => B::Darken,
+        18 => B::Lighten,
+        19 => B::ColorDodge,
+        20 => B::ColorBurn,
+        21 => B::SoftLight,
+        22 => B::HardLight,
+        23 => B::Difference,
+        24 => B::Exclusion,
+        25 => B::Hue,
+        26 => B::Saturation,
+        27 => B::Color,
+        28 => B::Luminosity,
+        // Source-over and highlight (which is source-over).
         _ => B::SourceOver,
     };
     if let Some(state) = gstate(context) {
         state.blend = mode;
+        // `NSCompositePlusDarker`.
+        state.plus_darker = operation == 11;
     }
 }
 
@@ -1080,7 +1125,7 @@ pub unsafe extern "C" fn CGContextSelectFont(
     context: CFTypeRef,
     name: *const c_char,
     size: f64,
-    _encoding: i32,
+    encoding: i32,
 ) {
     if name.is_null() {
         return;
@@ -1094,6 +1139,7 @@ pub unsafe extern "C" fn CGContextSelectFont(
     if let Some(state) = gstate(context) {
         state.font = Retained::new(font);
         state.font_size = size;
+        state.text_encoding = encoding;
     }
     if !font.is_null() {
         // SAFETY: the reference this call made; the state holds its own.
@@ -1219,23 +1265,52 @@ pub unsafe extern "C" fn CGContextShowGlyphsAtPoint(
     }
 }
 
-/// `CGContextShowText(CGContextRef, const char *, size_t)`, in the font
-/// `CGContextSelectFont` chose.
-///
-/// FIXME (ACCURACY): the bytes are read as Latin-1, which is MacRoman only
-/// below 128.
+const CG_ENCODING_FONT_SPECIFIC: i32 = 0;
+const CG_ENCODING_MAC_ROMAN: i32 = 1;
+
+fn encoded_glyph(face: &owned_ttf_parser::Face<'_>, encoding: i32, byte: u8) -> u16 {
+    let glyph = match encoding {
+        CG_ENCODING_MAC_ROMAN => {
+            corefoundation::eightbit::decode(byte, corefoundation::string::encoding::MAC_ROMAN)
+                .and_then(|unit| char::from_u32(u32::from(unit)))
+                .and_then(|character| face.glyph_index(character))
+        }
+        CG_ENCODING_FONT_SPECIFIC => face
+            .tables()
+            .cmap
+            .and_then(|cmap| {
+                let tables = cmap.subtables;
+                tables
+                    .into_iter()
+                    .find(|table| table.platform_id == owned_ttf_parser::PlatformId::Macintosh)
+                    .or_else(|| tables.into_iter().find(|table| !table.is_unicode()))
+                    .and_then(|table| table.glyph_index(u32::from(byte)))
+            })
+            .or_else(|| {
+                (byte < 0x80)
+                    .then(|| char::from(byte))
+                    .and_then(|c| face.glyph_index(c))
+            }),
+        _ => None,
+    };
+    glyph.map_or(0, |glyph| glyph.0)
+}
+
+/// `CGContextShowText(CGContextRef, const char *, size_t)`, mapping each byte
+/// through the encoding vector `CGContextSelectFont` chose.
 pub unsafe extern "C" fn CGContextShowText(context: CFTypeRef, text: *const c_char, length: usize) {
     if text.is_null() || length == 0 {
         return;
     }
     // SAFETY: the caller supplies `length` bytes.
     let bytes = unsafe { std::slice::from_raw_parts(text.cast::<u8>(), length) };
+    let encoding = gstate(context).map_or(CG_ENCODING_FONT_SPECIFIC, |state| state.text_encoding);
     let Some((face, _)) = state_face(context) else {
         return;
     };
     let glyphs: Vec<u16> = bytes
         .iter()
-        .map(|b| face.face().glyph_index(char::from(*b)).map_or(0, |g| g.0))
+        .map(|byte| encoded_glyph(face.face(), encoding, *byte))
         .collect();
     let advances = font_advances(context, &glyphs);
     show_glyphs(context, &glyphs, &advances);
@@ -1340,25 +1415,7 @@ pub unsafe extern "C" fn CGAffineTransformIsIdentity(t: CGAffineTransform) -> u8
 }
 
 pub unsafe extern "C" fn CGRectApplyAffineTransform(rect: NSRect, t: CGAffineTransform) -> NSRect {
-    let (x0, y0) = (rect.origin.x, rect.origin.y);
-    let (x1, y1) = (x0 + rect.size.width, y0 + rect.size.height);
-    let corners = [
-        t.apply(x0, y0),
-        t.apply(x1, y0),
-        t.apply(x0, y1),
-        t.apply(x1, y1),
-    ];
-    let [left, bottom, right, top] = corners.iter().fold(
-        [f64::MAX, f64::MAX, f64::MIN, f64::MIN],
-        |[l, b, r, t], &(x, y)| [l.min(x), b.min(y), r.max(x), t.max(y)],
-    );
-    NSRect {
-        origin: NSPoint { x: left, y: bottom },
-        size: NSSize {
-            width: right - left,
-            height: top - bottom,
-        },
-    }
+    t.apply_rect(rect)
 }
 
 //
@@ -1473,12 +1530,7 @@ pub unsafe extern "C" fn CGColorGetColorSpace(color: CFTypeRef) -> CFTypeRef {
 
 /// The model of a space: `kCGColorSpaceModelMonochrome`, `RGB` or `Pattern`.
 pub unsafe extern "C" fn CGColorSpaceGetModel(space: CFTypeRef) -> i32 {
-    match crate::graphics::space_components(space) {
-        Some(1) => 0,
-        Some(0) => 6,
-        Some(_) => 1,
-        None => -1,
-    }
+    crate::graphics::space_model(space).unwrap_or(-1)
 }
 
 /// `CGRectNull`.
@@ -1733,6 +1785,69 @@ mod tests {
         }
     }
 
+    #[test]
+    fn selected_text_encoding_is_graphics_state() {
+        crate::bootstrap();
+        // SAFETY: a context over its own storage and a static font name.
+        unsafe {
+            let context =
+                CGBitmapContextCreate(std::ptr::null_mut(), 4, 4, 8, 16, std::ptr::null(), 1);
+            CGContextSelectFont(context, c"Helvetica".as_ptr(), 12.0, CG_ENCODING_MAC_ROMAN);
+            assert_eq!(
+                gstate(context).unwrap().text_encoding,
+                CG_ENCODING_MAC_ROMAN
+            );
+            let (face, _) = state_face(context).expect("the selected font has a face");
+            for byte in 0..=u8::MAX {
+                let expected = corefoundation::eightbit::decode(
+                    byte,
+                    corefoundation::string::encoding::MAC_ROMAN,
+                )
+                .and_then(|unit| char::from_u32(u32::from(unit)))
+                .and_then(|character| face.face().glyph_index(character))
+                .map_or(0, |glyph| glyph.0);
+                assert_eq!(
+                    encoded_glyph(face.face(), CG_ENCODING_MAC_ROMAN, byte),
+                    expected,
+                    "MacRoman byte {byte:#04x}"
+                );
+            }
+            assert_ne!(
+                encoded_glyph(face.face(), CG_ENCODING_FONT_SPECIFIC, b'A'),
+                0
+            );
+            CGContextSaveGState(context);
+            CGContextSelectFont(
+                context,
+                c"Helvetica".as_ptr(),
+                12.0,
+                CG_ENCODING_FONT_SPECIFIC,
+            );
+            CGContextRestoreGState(context);
+            assert_eq!(
+                gstate(context).unwrap().text_encoding,
+                CG_ENCODING_MAC_ROMAN
+            );
+            CGContextRelease(context);
+        }
+    }
+
+    #[test]
+    fn mac_roman_upper_bytes_are_not_latin1() {
+        assert_eq!(
+            corefoundation::eightbit::decode(0x80, corefoundation::string::encoding::MAC_ROMAN),
+            Some('Ä' as u16)
+        );
+        assert_eq!(
+            corefoundation::eightbit::decode(0xc9, corefoundation::string::encoding::MAC_ROMAN),
+            Some('…' as u16)
+        );
+        assert_eq!(
+            corefoundation::eightbit::decode(0xdb, corefoundation::string::encoding::MAC_ROMAN),
+            Some('€' as u16)
+        );
+    }
+
     /// The four pixels of a 2x2 premultiplied RGBA context, top row first.
     fn pixels_after(draw: impl FnOnce(CFTypeRef)) -> [[u8; 4]; 4] {
         crate::bootstrap();
@@ -1780,6 +1895,51 @@ mod tests {
             let white = [255u8; 4];
             assert_eq!(pixels, [white, inside, white, inside], "blend mode {mode}");
         }
+    }
+
+    #[test]
+    fn plus_darker_uses_core_graphics_premultiplied_equation_and_clip() {
+        let pixels = pixels_after(|context| unsafe {
+            CGContextSetRGBFillColor(context, 0.75, 0.5, 0.25, 1.0);
+            CGContextFillRect(context, rect(0.0, 0.0, 2.0, 2.0));
+            CGContextClipToRect(context, rect(1.0, 0.0, 1.0, 2.0));
+            CGContextSetBlendMode(context, 26);
+            CGContextSetRGBFillColor(context, 0.5, 0.75, 1.0, 1.0);
+            CGContextFillRect(context, rect(0.0, 0.0, 2.0, 2.0));
+        });
+        assert_eq!(
+            pixels,
+            [
+                [191, 128, 64, 255],
+                [64, 64, 64, 255],
+                [191, 128, 64, 255],
+                [64, 64, 64, 255],
+            ]
+        );
+    }
+
+    #[test]
+    fn plus_darker_applies_the_same_equation_to_alpha() {
+        let pixels = pixels_after(|context| unsafe {
+            CGContextSetRGBFillColor(context, 0.0, 1.0, 0.0, 0.5);
+            CGContextFillRect(context, rect(0.0, 0.0, 2.0, 2.0));
+            CGContextSetBlendMode(context, 26);
+            CGContextSetRGBFillColor(context, 1.0, 0.0, 0.0, 0.5);
+            CGContextFillRect(context, rect(0.0, 0.0, 2.0, 2.0));
+        });
+        assert_eq!(pixels, [[0, 0, 0, 1]; 4]);
+    }
+
+    #[test]
+    fn plus_darker_interpolates_through_mask_coverage() {
+        let pixels = pixels_after(|context| unsafe {
+            CGContextSetRGBFillColor(context, 1.0, 1.0, 1.0, 1.0);
+            CGContextFillRect(context, rect(0.0, 0.0, 2.0, 2.0));
+            CGContextSetBlendMode(context, 26);
+            CGContextSetRGBFillColor(context, 0.0, 0.0, 0.0, 1.0);
+            quartz::draw_through_mask(context, rect(0.0, 0.0, 2.0, 2.0), 2, 2, vec![128; 4]);
+        });
+        assert_eq!(pixels, [[127, 127, 127, 255]; 4]);
     }
 
     /// A clip keeps drawing inside it, and restoring the state lifts it.

@@ -136,7 +136,7 @@ unsafe extern "C" fn set_current(_class: Id, _sel: Sel, appearance: Id) {
     objc::arc::release(old as Id);
 }
 
-unsafe extern "C" fn perform_current(receiver: Id, sel: Sel, block: Id) {
+pub(crate) fn with_current<T>(appearance: Id, action: impl FnOnce() -> T) -> T {
     struct Restore(usize);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -146,11 +146,62 @@ unsafe extern "C" fn perform_current(receiver: Id, sel: Sel, block: Id) {
     }
     let previous = CURRENT.with(Cell::get);
     let _restore = Restore(objc::arc::retain(previous as Id) as usize);
-    unsafe { set_current(std::ptr::null_mut(), sel, receiver) };
-    if let Some(invoke) = unsafe { crate::animation::invoke(block) } {
-        let invoke: unsafe extern "C" fn(Id) = unsafe { std::mem::transmute(invoke) };
-        unsafe { invoke(block) };
+    unsafe {
+        set_current(
+            std::ptr::null_mut(),
+            objc::sel::get("setCurrentAppearance:"),
+            appearance,
+        )
+    };
+    action()
+}
+
+unsafe extern "C" fn perform_current(receiver: Id, _sel: Sel, block: Id) {
+    with_current(receiver, || {
+        if let Some(invoke) = unsafe { crate::animation::invoke(block) } {
+            let invoke: unsafe extern "C" fn(Id) = unsafe { std::mem::transmute(invoke) };
+            unsafe { darwin::call_as_darwin!(invoke(block)) };
+        }
+    });
+}
+
+unsafe extern "C" fn copy_custom_color(receiver: Id, _sel: Sel, name: Id, tint: Id) -> Id {
+    if name.is_null() {
+        return std::ptr::null_mut();
     }
+    if !tint.is_null() {
+        // FIXME (ACCURACY): CoreUI tint effects and brightness/temperature options remain unsupported.
+        return std::ptr::null_mut();
+    }
+    let name = unsafe { foundation::string::bytes(name) };
+    let appearance =
+        unsafe { foundation::string::bytes(self::name(receiver, objc::sel::get("name"))) };
+    let dark = String::from_utf8_lossy(&appearance).contains("Dark");
+    match crate::catalog::system_color(&name, dark) {
+        Some([r, g, b, a]) => {
+            unsafe { crate::cgcontext::CGColorCreateGenericRGB(r, g, b, a) }.cast_mut()
+        }
+        None => std::ptr::null_mut(),
+    }
+}
+
+unsafe extern "C" fn custom_color(receiver: Id, sel: Sel, name: Id, tint: Id) -> Id {
+    let cg = unsafe { copy_custom_color(receiver, sel, name, tint) };
+    if cg.is_null() {
+        return cg;
+    }
+    let class = objc::class::lookup(c"NSColor").expect("registered color");
+    let call: unsafe extern "C" fn(Id, Sel, *const std::ffi::c_void) -> Id =
+        unsafe { std::mem::transmute(objc::msg::entry()) };
+    let color = unsafe {
+        darwin::call_as_darwin!(call(
+            objc::class::ptr(class) as Id,
+            objc::sel::get("colorWithCGColor:"),
+            cg
+        ))
+    };
+    unsafe { crate::cgcontext::CGColorRelease(cg) };
+    color
 }
 
 /// Draw this thread in Aqua, so a test's colours do not follow the host theme.
@@ -233,6 +284,8 @@ pub(crate) fn install() {
     });
     methods!(class, {
         "name" => name, c"@16@0:8";
+        "_copyCustomCGColor:withTint:" => copy_custom_color, c"^{CGColor=}32@0:8@16@24";
+        "_customColor:withTint:" => custom_color, c"@32@0:8@16@24";
         "initWithAppearanceNamed:bundle:" => init_named, c"@32@0:8@16@24";
         "allowsVibrancy" => allows_vibrancy, c"c16@0:8";
         "bestMatchFromAppearancesWithNames:" => best_match, c"@24@0:8@16";

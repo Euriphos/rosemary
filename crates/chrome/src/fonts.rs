@@ -14,6 +14,8 @@ pub struct FaceInfo {
     pub index: u32,
     /// OpenType `usWeightClass`: 400 regular, 700 bold.
     pub weight: u16,
+    /// OpenType `usWidthClass`: 1 ultra-condensed, 5 normal, 9 ultra-expanded.
+    pub width: u16,
     pub italic: bool,
     pub monospace: bool,
 }
@@ -129,6 +131,7 @@ fn face_from_pattern(pattern: &FcPattern, path: &str, index: usize) -> Option<Fa
         path: path.to_string(),
         index: u32::try_from(index).ok()?,
         weight: pattern.weight as u16,
+        width: pattern.stretch as u16,
         // fontconfig's slant counts oblique faces as italic too.
         italic: pattern.italic == PatternMatch::True || pattern.oblique == PatternMatch::True,
         monospace: pattern.monospace == PatternMatch::True,
@@ -164,6 +167,22 @@ pub fn register_file(path: &str) -> Vec<FaceInfo> {
     faces
 }
 
+/// Stop application-font lookup from considering every face registered from
+/// `path`. Loaded `Font` objects keep their own bytes and remain usable.
+pub fn unregister_file(path: &str) -> Vec<FaceInfo> {
+    let mut registered = REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut removed = Vec::new();
+    registered.retain(|face| {
+        if face.path == path {
+            removed.push(face.clone());
+            false
+        } else {
+            true
+        }
+    });
+    removed
+}
+
 fn describe(bytes: &[u8], index: u32, path: &str) -> Option<FaceInfo> {
     let face = owned_ttf_parser::Face::parse(bytes, index).ok()?;
     let name = |ids: &[u16]| {
@@ -184,6 +203,7 @@ fn describe(bytes: &[u8], index: u32, path: &str) -> Option<FaceInfo> {
         path: path.to_string(),
         index,
         weight: face.weight().to_number(),
+        width: face.width().to_number(),
         italic: face.is_italic(),
         monospace: face.is_monospaced(),
     })
@@ -238,6 +258,7 @@ fn named_instances(bytes: &[u8], base: &FaceInfo) -> Vec<FaceInfo> {
                     weight: coordinate(b"wght").map_or(base.weight, |weight| {
                         weight.round().clamp(1.0, 1000.0) as u16
                     }),
+                    width: coordinate(b"wdth").map_or(base.width, width_class_from_percent),
                     italic: base.italic
                         || style.contains("Italic")
                         || style.contains("Oblique")
@@ -249,6 +270,29 @@ fn named_instances(bytes: &[u8], base: &FaceInfo) -> Vec<FaceInfo> {
             },
         )
         .collect()
+}
+
+/// Map an OpenType `wdth` axis percentage (100 = normal) to `usWidthClass` 1..=9.
+fn width_class_from_percent(percent: f32) -> u16 {
+    if percent <= 56.25 {
+        1
+    } else if percent <= 68.75 {
+        2
+    } else if percent <= 81.25 {
+        3
+    } else if percent <= 93.75 {
+        4
+    } else if percent <= 106.25 {
+        5
+    } else if percent <= 118.75 {
+        6
+    } else if percent <= 137.5 {
+        7
+    } else if percent <= 175.0 {
+        8
+    } else {
+        9
+    }
 }
 
 /// One named instance in an `fvar` table.
@@ -319,8 +363,64 @@ fn wants_monospace(family: &str) -> bool {
         .any(|name| family.contains(name))
 }
 
+fn wants_serif(family: &str) -> bool {
+    matches!(
+        family.trim().to_ascii_lowercase().as_str(),
+        "times"
+            | "times new roman"
+            | "times-roman"
+            | "georgia"
+            | "palatino"
+            | "baskerville"
+            | "hoefler text"
+            | "american typewriter"
+    )
+}
+
+/// Resolve an installed family name, or map a standard macOS built-in system
+/// family (`Times`, `Lucida Grande`, `Helvetica`, `Courier`, `Menlo`, ...) to
+/// the host's corresponding generic family while leaving arbitrary unknown
+/// web/custom font names unresolved (`None`).
+pub fn macos_system_family(family: &str) -> Option<String> {
+    if let Some(found) = all_faces()
+        .into_iter()
+        .find(|face| face.family.eq_ignore_ascii_case(family))
+    {
+        return Some(found.family);
+    }
+    let lower = family.trim().to_ascii_lowercase();
+    if wants_serif(&lower) {
+        return default_serif_family().or_else(|| default_family(false));
+    }
+    if matches!(
+        lower.as_str(),
+        "courier" | "courier new" | "menlo" | "monaco" | "sf mono" | "andale mono"
+    ) {
+        return default_family(true);
+    }
+    if matches!(
+        lower.as_str(),
+        "helvetica"
+            | "helvetica neue"
+            | "lucida grande"
+            | "arial"
+            | "verdana"
+            | "geneva"
+            | "tahoma"
+            | "trebuchet ms"
+            | "gill sans"
+            | "futura"
+            | "optima"
+            | ".applesystemuifont"
+            | "system font"
+    ) {
+        return default_family(false);
+    }
+    None
+}
+
 /// The face for `family` closest to `weight` and `italic`, falling back to the
-/// host's default sans-serif or monospace family.
+/// host's default serif, sans-serif or monospace family.
 pub fn resolve(family: &str, weight: u16, italic: bool) -> Option<FaceInfo> {
     let faces = all_faces();
     let best = |family: &str| {
@@ -338,11 +438,38 @@ pub fn resolve(family: &str, weight: u16, italic: bool) -> Option<FaceInfo> {
     if let Some(face) = best(family) {
         return Some(face);
     }
+    if let Some(mapped) = macos_system_family(family)
+        && let Some(face) = best(&mapped)
+    {
+        return Some(face);
+    }
     let fallback = match wants_monospace(family) {
         true => default_family(true),
-        false => default_family(false),
+        false => match wants_serif(family) {
+            true => default_serif_family().or_else(|| default_family(false)),
+            false => default_family(false),
+        },
     }?;
     best(&fallback)
+}
+
+fn default_serif_family() -> Option<String> {
+    static SERIF: OnceLock<Option<String>> = OnceLock::new();
+    SERIF
+        .get_or_init(|| {
+            let config = system_cache().fallback_config();
+            let faces = system_faces();
+            config
+                .generic_candidates(GenericFamily::Serif)
+                .iter()
+                .find_map(|wanted| {
+                    faces
+                        .iter()
+                        .find(|face| face.family.eq_ignore_ascii_case(wanted))
+                        .map(|face| face.family.clone())
+                })
+        })
+        .clone()
 }
 
 /// The first installed family the host's configuration lists for `sans-serif`
@@ -428,6 +555,28 @@ impl<T> FaceCache<T> {
         self.bytes += bytes;
         self.entries.push_back((key, face, bytes));
     }
+}
+
+/// The `fvar` axis coordinates `(tag, value)` for a named instance encoded in
+/// the high half of `index`, or empty for a base face.
+pub fn instance_variations(face: &owned_ttf_parser::Face<'_>, index: u32) -> Vec<(u32, f32)> {
+    let Some(instance) = (index >> 16).checked_sub(1) else {
+        return Vec::new();
+    };
+    let Ok(instance) = usize::try_from(instance) else {
+        return Vec::new();
+    };
+    fvar_instances(face)
+        .into_iter()
+        .nth(instance)
+        .map(|entry| {
+            entry
+                .coordinates
+                .into_iter()
+                .map(|(tag, value)| (tag.0, value))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The parsed face at `path` and `index`, from a bounded working-set cache.
@@ -638,6 +787,7 @@ mod tests {
         assert_eq!(face.style, "SemiBold Italic");
         assert_eq!(face.postscript, "NotoSans-SemiBoldItalic");
         assert_eq!(face.weight, 600);
+        assert_eq!(face.width, 5);
         assert!(face.italic);
         assert!(!face.monospace);
         assert!(face_from_pattern(&pattern, "/fonts/NotoSans.woff2", 0).is_none());

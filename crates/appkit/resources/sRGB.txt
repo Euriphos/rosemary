@@ -1,0 +1,11 @@
+sRGB Color Space Profile.icm
+
+Copyright (c) 1998 Hewlett-Packard Company.
+
+This unmodified IEC 61966-2.1 profile is provided AS IS, with no express or
+implied warranty. Its original copyright tag is retained.
+
+Source: GraphicsMagick profiles/sRGB Color Space Profile.ICM
+https://github.com/xorgy/graphicsmagick/blob/263119bfc62e74b478c3da9acbfd0d9e092d19a2/profiles/sRGB%20Color%20Space%20Profile.ICM
+
+SHA-256: 2b3aa1645779a9e634744faf9b01e9102b0c9b88fd6deced7934df86b949af7e

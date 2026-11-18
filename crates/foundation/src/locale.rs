@@ -60,8 +60,8 @@ pub(crate) fn is_english() -> bool {
     language() == "en"
 }
 
-/// `language-REGION`, which is how a BCP 47 tag spells what `posix` returns.
-fn tag() -> String {
+/// The preferred guest locale as a BCP 47 language tag.
+pub fn preferred_language_tag() -> String {
     format!("{}-{}", language(), country())
 }
 
@@ -79,7 +79,7 @@ fn available_identifiers() -> Vec<String> {
 
 /// The language tags a bundle should be localized for, most preferred first.
 pub(crate) fn preferred_tags() -> Vec<String> {
-    vec![tag()]
+    vec![preferred_language_tag()]
 }
 
 /// `language_REGION`, the identifier `-localeIdentifier` answers with.
@@ -234,6 +234,9 @@ fn icu_symbol(symbol_base: &str) -> Option<usize> {
     static HANDLE: std::sync::OnceLock<Option<(usize, Option<u32>)>> = std::sync::OnceLock::new();
     let &(handle, suffix) = HANDLE
         .get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            let mut sonames = vec!["/usr/lib/libicucore.A.dylib".to_string()];
+            #[cfg(not(target_os = "macos"))]
             let mut sonames = vec!["libicuuc.so".to_string()];
             sonames.extend((40..=160).rev().map(|major| format!("libicuuc.so.{major}")));
             for soname in sonames {
@@ -293,6 +296,30 @@ fn character_orientation_entry() -> Option<GetCharacterOrientation> {
     address.map(|address| unsafe {
         std::mem::transmute::<*mut c_void, GetCharacterOrientation>(address as *mut c_void)
     })
+}
+
+/// Resolve an OpenType Windows name record's language through ICU.
+pub fn locale_for_windows_lcid(lcid: u16) -> Option<String> {
+    type GetLocale = unsafe extern "C" fn(u32, *mut c_char, i32, *mut i32) -> i32;
+    static ENTRY: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let address = (*ENTRY.get_or_init(|| icu_symbol("uloc_getLocaleForLCID")))?;
+    // SAFETY: the resolver stored this exact ICU entry point.
+    let get: GetLocale = unsafe { std::mem::transmute(address) };
+    let mut buffer = [0u8; 128];
+    let mut error = 0;
+    let length = unsafe {
+        get(
+            u32::from(lcid),
+            buffer.as_mut_ptr().cast(),
+            buffer.len() as i32,
+            &mut error,
+        )
+    };
+    if error > 0 || length <= 0 {
+        return None;
+    }
+    let identifier = std::str::from_utf8(buffer.get(..length as usize)?).ok()?;
+    Some(identifier.replace('_', "-"))
 }
 
 /// `NSLocaleLanguageDirection` / `CFLocaleLanguageDirection`.
@@ -476,7 +503,7 @@ unsafe extern "C" fn iso_language_codes(_class: Id, _sel: Sel) -> Id {
 
 /// The array [`preferred_languages`] answers, with one reference the caller owns.
 fn preferred_languages_array() -> corefoundation::base::CFTypeRef {
-    let tag = crate::string::from_str(&tag());
+    let tag = crate::string::from_str(&preferred_language_tag());
     let array = corefoundation::collections::new_array(
         &[tag as corefoundation::base::CFTypeRef],
         corefoundation::callbacks::Policy::from_type_callbacks(),

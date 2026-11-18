@@ -201,12 +201,29 @@ pub unsafe extern "C" fn NSOffsetRect(rect: NSRect, dx: CGFloat, dy: CGFloat) ->
     }
 }
 
-/// [`standardized`] as a rectangle again.
-fn standard_rect(rect: NSRect) -> NSRect {
-    let (x, y, width, height) = standardized(rect);
+/// CoreGraphics standardization preserves its null rectangle and clears size signs.
+pub(crate) fn standard_rect(rect: NSRect) -> NSRect {
+    if rect.origin.x == f64::INFINITY || rect.origin.y == f64::INFINITY {
+        return CG_RECT_NULL;
+    }
+    let x = rect.origin.x
+        + if rect.size.width < 0.0 {
+            rect.size.width
+        } else {
+            0.0
+        };
+    let y = rect.origin.y
+        + if rect.size.height < 0.0 {
+            rect.size.height
+        } else {
+            0.0
+        };
     NSRect {
         origin: NSPoint { x, y },
-        size: NSSize { width, height },
+        size: NSSize {
+            width: rect.size.width.abs(),
+            height: rect.size.height.abs(),
+        },
     }
 }
 
@@ -232,7 +249,7 @@ pub unsafe extern "C" fn CGRectOffset(rect: NSRect, dx: CGFloat, dy: CGFloat) ->
 /// contains it.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn CGRectIntegral(rect: NSRect) -> NSRect {
-    if rect.origin.x.is_infinite() || rect.origin.y.is_infinite() {
+    if rect.origin.x == f64::INFINITY || rect.origin.y == f64::INFINITY {
         return rect;
     }
     let rect = standard_rect(rect);
@@ -304,6 +321,38 @@ accessors! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integral_rectangles_preserve_only_positive_infinite_origins_and_clear_negative_zero() {
+        let rect = NSRect {
+            origin: NSPoint { x: -0.0, y: -0.0 },
+            size: NSSize {
+                width: 1.0,
+                height: 2.0,
+            },
+        };
+        let integral = unsafe { CGRectIntegral(rect) };
+        assert_eq!(integral.origin.x.to_bits(), 0);
+        assert_eq!(integral.origin.y.to_bits(), 0);
+        let null = NSRect {
+            origin: NSPoint {
+                x: f64::INFINITY,
+                y: 3.0,
+            },
+            ..rect
+        };
+        assert_eq!(unsafe { CGRectIntegral(null) }, null);
+        let negative = NSRect {
+            origin: NSPoint {
+                x: f64::NEG_INFINITY,
+                y: 3.0,
+            },
+            ..rect
+        };
+        let integral = unsafe { CGRectIntegral(negative) };
+        assert_eq!(integral.origin.x, f64::NEG_INFINITY);
+        assert!(integral.size.width.is_nan());
+    }
 
     /// The accessors standardize first, which is what makes a rectangle with a
     /// negative extent measure the same as the one it describes.

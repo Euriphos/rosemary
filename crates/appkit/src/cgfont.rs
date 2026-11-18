@@ -33,7 +33,7 @@ const INVALID_FONT: u32 = 0;
 static REFERENCES: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
 
 /// Memory fonts activated through `ATSFontActivateFromMemory`, by container.
-static CONTAINERS: Mutex<Vec<Vec<u32>>> = Mutex::new(Vec::new());
+static CONTAINERS: Mutex<Vec<Option<Vec<u32>>>> = Mutex::new(Vec::new());
 
 /// Bumped whenever the set of faces changes, for `ATSGetGeneration`.
 static GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
@@ -287,7 +287,7 @@ pub unsafe extern "C" fn ATSFontActivateFromMemory(
         .map(|face| reference(&face.path, face.index))
         .collect();
     let mut containers = CONTAINERS.lock().unwrap_or_else(|e| e.into_inner());
-    containers.push(refs);
+    containers.push(Some(refs));
     GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: writable, per the caller.
     unsafe { out.write(containers.len() as u32) };
@@ -307,6 +307,7 @@ pub unsafe extern "C" fn ATSFontFindFromContainer(
     let Some(refs) = container
         .checked_sub(1)
         .and_then(|at| containers.get(at as usize))
+        .and_then(Option::as_ref)
     else {
         return PARAM_ERR;
     };
@@ -324,23 +325,41 @@ pub unsafe extern "C" fn ATSFontFindFromContainer(
 }
 
 /// `OSStatus ATSFontDeactivate(ATSFontContainerRef, void *, ATSOptionFlags)`
-///
-/// FIXME (ACCURACY): the faces stay findable by name; the face database has no
-/// way to forget a file. A page that unloads a web font and loads another of
-/// the same name gets whichever was registered first.
 pub unsafe extern "C" fn ATSFontDeactivate(
     container: u32,
     _refcon: *mut c_void,
     _options: u32,
 ) -> OSStatus {
-    let containers = CONTAINERS.lock().unwrap_or_else(|e| e.into_inner());
-    match container
+    let mut containers = CONTAINERS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(refs) = container
         .checked_sub(1)
-        .and_then(|at| containers.get(at as usize))
-    {
-        Some(_) => NO_ERR,
-        None => PARAM_ERR,
+        .and_then(|at| containers.get_mut(at as usize))
+        .and_then(Option::take)
+    else {
+        return PARAM_ERR;
+    };
+    let references = REFERENCES.lock().unwrap_or_else(|e| e.into_inner());
+    let removed_paths: std::collections::HashSet<String> = refs
+        .iter()
+        .filter_map(|reference| references.get(reference.saturating_sub(1) as usize))
+        .map(|(path, _)| path.clone())
+        .collect();
+    let active_paths: std::collections::HashSet<String> = containers
+        .iter()
+        .flatten()
+        .flatten()
+        .filter_map(|reference| references.get(reference.saturating_sub(1) as usize))
+        .map(|(path, _)| path.clone())
+        .collect();
+    for path in removed_paths {
+        if !active_paths.contains(&path) {
+            fonts::unregister_file(&path);
+        }
     }
+    drop(references);
+    drop(containers);
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    NO_ERR
 }
 
 /// `ATSFontFamilyRef ATSFontFamilyFindFromQuickDrawName(ConstStr255Param)`
@@ -406,6 +425,18 @@ pub unsafe extern "C" fn CTFontGetPlatformFont(font: CFTypeRef, attributes: *mut
 pub unsafe extern "C" fn CGFontCreateWithFontName(name: CFTypeRef) -> CFTypeRef {
     // SAFETY: a string or null.
     unsafe { coretext::CTFontCreateWithName(name, 0.0, std::ptr::null()) }
+}
+
+/// `CFStringRef CGFontCopyPostScriptName(CGFontRef)`.
+///
+/// A graphics font and a CoreText font share the same resolved attribute
+/// dictionary in this runtime, so CoreText owns the retained-name semantics.
+pub unsafe extern "C" fn CGFontCopyPostScriptName(font: CFTypeRef) -> CFTypeRef {
+    if font.is_null() {
+        return std::ptr::null();
+    }
+    // SAFETY: the shared CGFont/CTFont representation described above.
+    unsafe { coretext::CTFontCopyPostScriptName(font) }
 }
 
 /// `CGFontRef CGFontCreateWithDataProvider(CGDataProviderRef)`: a font file's
@@ -484,6 +515,12 @@ pub unsafe extern "C" fn CGFontGetGlyphAdvances(
 pub unsafe extern "C" fn CGFontCopyTableForTag(font: CFTypeRef, tag: u32) -> CFTypeRef {
     // SAFETY: a font this runtime made, or null.
     unsafe { coretext::CTFontCopyTable(font, tag, 0) }
+}
+
+/// `CFArrayRef CGFontCopyTableTags(CGFontRef)`
+pub unsafe extern "C" fn CGFontCopyTableTags(font: CFTypeRef) -> CFTypeRef {
+    // SAFETY: a font this runtime made, or null.
+    unsafe { coretext::CTFontCopyAvailableTables(font, 0) }
 }
 
 /// `CFIndex CTFontGetGlyphCount(CTFontRef)`
@@ -610,6 +647,11 @@ pub unsafe extern "C" fn CGFontGetLeading(font: CFTypeRef) -> i32 {
     coretext::loaded(font).map_or(0, |face| i32::from(face.face().line_gap()))
 }
 
+/// Whether CoreGraphics globally disables font smoothing on this macOS level.
+pub unsafe extern "C" fn CGFontRenderingGetFontSmoothingDisabled() -> bool {
+    true
+}
+
 exports::exports! {
     functions {
         "ATSFontNotificationSubscribe" => ATSFontNotificationSubscribe,
@@ -627,12 +669,14 @@ exports::exports! {
         "CGFontCreateWithPlatformFont" => CGFontCreateWithPlatformFont,
         "CGFontCreateWithFontName" => CGFontCreateWithFontName,
         "CGFontCreateWithDataProvider" => CGFontCreateWithDataProvider,
+        "CGFontCopyPostScriptName" => CGFontCopyPostScriptName,
         "CGFontRetain" => CGFontRetain,
         "CGFontRelease" => CGFontRelease,
         "CGFontGetUnitsPerEm" => CGFontGetUnitsPerEm,
         "CGFontGetXHeight" => CGFontGetXHeight,
         "CGFontGetGlyphAdvances" => CGFontGetGlyphAdvances,
         "CGFontCopyTableForTag" => CGFontCopyTableForTag,
+        "CGFontCopyTableTags" => CGFontCopyTableTags,
         "CTFontCreateWithPlatformFont" => CTFontCreateWithPlatformFont,
         "CTFontGetPlatformFont" => CTFontGetPlatformFont,
         "CTFontGetGlyphCount" => CTFontGetGlyphCount,
@@ -643,12 +687,38 @@ exports::exports! {
         "CGFontGetAscent" => CGFontGetAscent,
         "CGFontGetDescent" => CGFontGetDescent,
         "CGFontGetLeading" => CGFontGetLeading,
+        "CGFontRenderingGetFontSmoothingDisabled" => CGFontRenderingGetFontSmoothingDisabled,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static MEMORY_FONT_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn font_smoothing_is_disabled_as_on_macos_15() {
+        assert!(unsafe { CGFontRenderingGetFontSmoothingDisabled() });
+    }
+
+    #[test]
+    fn graphics_font_copies_the_resolved_coretext_postscript_name() {
+        foundation::bootstrap();
+        let font = coretext::ui_font(2, 13.0, 0.0);
+        let expected = unsafe { coretext::CTFontCopyPostScriptName(font) };
+        let actual = unsafe { CGFontCopyPostScriptName(font) };
+        assert!(!actual.is_null());
+        assert_eq!(
+            unsafe { foundation::string::bytes(actual.cast_mut().cast()) },
+            unsafe { foundation::string::bytes(expected.cast_mut().cast()) }
+        );
+        unsafe {
+            corefoundation::api::CFRelease(actual);
+            corefoundation::api::CFRelease(expected);
+            corefoundation::api::CFRelease(font);
+        }
+    }
 
     /// A reference converts back to the face it was made for, and the same face
     /// always gets the same reference.
@@ -697,5 +767,80 @@ mod tests {
         let status =
             unsafe { ATSFontGetTable(u32::MAX, 0, 0, 0, std::ptr::null_mut(), &mut length) };
         assert_eq!(status, INVALID_FONT_ACCESS);
+    }
+
+    #[test]
+    fn a_memory_font_stays_registered_until_its_last_container_deactivates() {
+        let _serial = MEMORY_FONT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(system) = fonts::all_faces()
+            .into_iter()
+            .find(|face| std::path::Path::new(&face.path).is_file())
+        else {
+            eprintln!("skipped: no readable fonts on this host");
+            return;
+        };
+        let bytes = std::fs::read(&system.path).expect("system font bytes");
+        let mut first = 0;
+        let mut second = 0;
+        unsafe {
+            assert_eq!(
+                ATSFontActivateFromMemory(
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut first,
+                ),
+                NO_ERR
+            );
+            assert_eq!(
+                ATSFontActivateFromMemory(
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut second,
+                ),
+                NO_ERR
+            );
+        }
+        let mut reference = 0;
+        let mut count = 0;
+        assert_eq!(
+            unsafe { ATSFontFindFromContainer(first, 0, 1, &mut reference, &mut count) },
+            NO_ERR
+        );
+        assert!(count > 0 && reference != 0);
+        let path = REFERENCES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get((reference - 1) as usize)
+            .expect("font reference")
+            .0
+            .clone();
+        assert!(fonts::all_faces().iter().any(|face| face.path == path));
+
+        assert_eq!(
+            unsafe { ATSFontDeactivate(first, std::ptr::null_mut(), 0) },
+            NO_ERR
+        );
+        assert!(fonts::all_faces().iter().any(|face| face.path == path));
+        assert_eq!(
+            unsafe { ATSFontDeactivate(first, std::ptr::null_mut(), 0) },
+            PARAM_ERR
+        );
+        assert_eq!(
+            unsafe { ATSFontFindFromContainer(first, 0, 1, &mut reference, &mut count) },
+            PARAM_ERR
+        );
+        assert_eq!(
+            unsafe { ATSFontDeactivate(second, std::ptr::null_mut(), 0) },
+            NO_ERR
+        );
+        assert!(!fonts::all_faces().iter().any(|face| face.path == path));
     }
 }

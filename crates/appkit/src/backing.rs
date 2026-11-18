@@ -10,6 +10,8 @@ use objc::sel::Sel;
 
 use crate::define::{class_methods, methods};
 
+pub(crate) mod bitmap;
+
 static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct Store {
@@ -1313,6 +1315,28 @@ fn current_focus() -> Option<Focus> {
 }
 
 impl Focus {
+    fn bounds_mapping(&self) -> (NSRect, NSSize) {
+        if self.offscreen {
+            return (
+                NSRect {
+                    origin: NSPoint::default(),
+                    size: NSSize {
+                        width: self.width / self.density,
+                        height: self.height / self.density,
+                    },
+                },
+                NSSize {
+                    width: 1.0,
+                    height: 1.0,
+                },
+            );
+        }
+        (
+            crate::view::bounds_of(self.view),
+            crate::view::bounds_scale_of(self.view),
+        )
+    }
+
     /// The store's top-left pixel in the view.
     fn origin(&self) -> (i64, i64) {
         (self.left as i64, self.top as i64)
@@ -1321,19 +1345,20 @@ impl Focus {
     /// The rectangle of the view, in its own points, that `area` - a
     /// rectangle of the store's pixels - shows.
     fn points_of(&self, area: Rect) -> NSRect {
+        let (bounds, scale) = self.bounds_mapping();
         let top = area.y as f64 + self.top;
-        let y = match self.flipped {
+        let frame_y = match self.flipped {
             true => top,
             false => self.view_height - (top + area.height as f64),
         };
         NSRect {
             origin: NSPoint {
-                x: (area.x as f64 + self.left) / self.density,
-                y: y / self.density,
+                x: bounds.origin.x + (area.x as f64 + self.left) / (self.density * scale.width),
+                y: bounds.origin.y + frame_y / (self.density * scale.height),
             },
             size: NSSize {
-                width: area.width as f64 / self.density,
-                height: area.height as f64 / self.density,
+                width: area.width as f64 / (self.density * scale.width),
+                height: area.height as f64 / (self.density * scale.height),
             },
         }
     }
@@ -1386,11 +1411,15 @@ pub(crate) struct Device {
     pub view_height: f64,
     pub density: f64,
     pub flipped: bool,
+    pub bounds_origin: NSPoint,
+    pub bounds_scale: NSSize,
 }
 
 impl Device {
     /// A point in the view's coordinates, in pixels from the store's top left.
     pub fn to_pixels(self, x: f64, y: f64) -> [f64; 2] {
+        let x = (x - self.bounds_origin.x) * self.bounds_scale.width;
+        let y = (y - self.bounds_origin.y) * self.bounds_scale.height;
         let y = match self.flipped {
             true => y * self.density,
             false => self.view_height - y * self.density,
@@ -1403,6 +1432,7 @@ pub(crate) fn focused_device() -> Option<Device> {
     FOCUS.with(|stack| {
         let stack = stack.borrow();
         let focus = stack.last()?;
+        let (bounds, scale) = focus.bounds_mapping();
         Some(Device {
             key: focus.view as usize,
             depth: stack.len(),
@@ -1413,6 +1443,8 @@ pub(crate) fn focused_device() -> Option<Device> {
             view_height: focus.view_height,
             density: focus.density,
             flipped: focus.flipped,
+            bounds_origin: bounds.origin,
+            bounds_scale: scale,
         })
     })
 }
@@ -1491,7 +1523,10 @@ pub(crate) fn paint_coverage(left: i64, top: i64, width: usize, coverage: &[f32]
 
 /// Pixels per point of what is being drawn into, 1 with nothing focused.
 pub(crate) fn focus_density() -> f64 {
-    current_focus().map_or(1.0, |focus| focus.density)
+    current_focus().map_or(1.0, |focus| {
+        let (_, scale) = focus.bounds_mapping();
+        focus.density * (scale.width.abs() * scale.height.abs()).sqrt()
+    })
 }
 
 fn damage(window: sdl3::Window, rect: Rect) {
@@ -1533,7 +1568,19 @@ pub(crate) fn draw_image(
     let Some(focus) = current_focus() else {
         return;
     };
-    let destination = crate::bezier::transform_rect(destination);
+    let (matrix, appkit_clip) = crate::bezier::image_state();
+    let quartz_clip = crate::cgcontext::with_focus_clip(|clip, width| (clip.to_vec(), width));
+    let (view_bounds, view_scale) = focus.bounds_mapping();
+    let transformed = matrix != crate::transform::Matrix::IDENTITY
+        || appkit_clip.is_some()
+        || quartz_clip.is_some()
+        || view_bounds.origin != NSPoint::default()
+        || view_scale
+            != (NSSize {
+                width: 1.0,
+                height: 1.0,
+            });
+    let bounds = crate::bezier::transform_rect(destination);
     let drawn = {
         let stores = match focus.offscreen {
             true => &OFFSCREEN,
@@ -1541,18 +1588,38 @@ pub(crate) fn draw_image(
         };
         let mut stores = stores.lock().unwrap_or_else(|e| e.into_inner());
         let store = focused_store(stores.get_or_insert_with(HashMap::new), &focus);
-        draw_into(
-            store,
-            source,
-            source_width,
-            source_height,
-            points,
-            destination,
-            from,
-            operation,
-            fraction,
-            respect_flipped,
-        )
+        match transformed {
+            true => draw_into_transformed(
+                store,
+                source,
+                source_width,
+                source_height,
+                points,
+                destination,
+                bounds,
+                from,
+                operation,
+                fraction,
+                respect_flipped,
+                matrix,
+                appkit_clip.as_ref().map(|clip| clip.as_slice()),
+                quartz_clip
+                    .as_ref()
+                    .map(|(clip, width)| (clip.as_slice(), *width)),
+            ),
+            false => draw_into(
+                store,
+                source,
+                source_width,
+                source_height,
+                points,
+                destination,
+                from,
+                operation,
+                fraction,
+                respect_flipped,
+            ),
+        }
     };
     if focus.offscreen {
         return;
@@ -1617,6 +1684,165 @@ pub(crate) fn draw_focused(draw: impl FnOnce(&mut [u8], u32, u32) -> Option<Rect
         );
     }
     true
+}
+
+/// [`draw_image`], into the focused view's store; answers the rectangle of
+/// it that changed.
+#[allow(clippy::too_many_arguments)]
+fn draw_into_transformed(
+    store: &mut Store,
+    source: &[u8],
+    source_width: usize,
+    source_height: usize,
+    points: NSSize,
+    destination: NSRect,
+    bounds: NSRect,
+    from: NSRect,
+    operation: usize,
+    fraction: f64,
+    respect_flipped: bool,
+    matrix: crate::transform::Matrix,
+    appkit_clip: Option<&[f32]>,
+    quartz_clip: Option<(&[u8], u32)>,
+) -> Rect {
+    let Some(focus) = current_focus() else {
+        return Rect::default();
+    };
+    if source_width == 0
+        || source_height == 0
+        || fraction <= 0.0
+        || destination.size.width <= 0.0
+        || destination.size.height <= 0.0
+        || source.len() < source_width * source_height * 4
+    {
+        return Rect::default();
+    }
+    let Some(inverse) = matrix.inverse() else {
+        return Rect::default();
+    };
+    let from = match from.size.width <= 0.0 || from.size.height <= 0.0 {
+        true => NSRect {
+            origin: NSPoint::default(),
+            size: points,
+        },
+        false => from,
+    };
+    let source_scale_x = source_width as f64 / points.width.max(f64::MIN_POSITIVE);
+    let source_scale_y = source_height as f64 / points.height.max(f64::MIN_POSITIVE);
+    let source_left = from.origin.x * source_scale_x;
+    let source_top = source_height as f64 - (from.origin.y + from.size.height) * source_scale_y;
+    let source_w = from.size.width * source_scale_x;
+    let source_h = from.size.height * source_scale_y;
+
+    let (view_bounds, view_scale) = focus.bounds_mapping();
+    let frame_origin = NSPoint {
+        x: (bounds.origin.x - view_bounds.origin.x) * view_scale.width,
+        y: (bounds.origin.y - view_bounds.origin.y) * view_scale.height,
+    };
+    let frame_size = NSSize {
+        width: bounds.size.width * view_scale.width,
+        height: bounds.size.height * view_scale.height,
+    };
+    let view_height = focus.view_height / focus.density;
+    let top = match focus.flipped {
+        true => frame_origin.y,
+        false => view_height - (frame_origin.y + frame_size.height),
+    };
+    let left = frame_origin.x * focus.density - focus.left;
+    let top = top * focus.density - focus.top;
+    let width = frame_size.width * focus.density;
+    let height = frame_size.height * focus.density;
+    if width <= 0.0 || height <= 0.0 {
+        return Rect::default();
+    }
+    let clip = focus.clip.unwrap_or(Rect {
+        x: 0,
+        y: 0,
+        width: i64::from(store.width),
+        height: i64::from(store.height),
+    });
+    let x0 = (left.max(0.0).floor() as i64).max(clip.x);
+    let x1 = ((left + width).min(f64::from(store.width)).ceil() as i64).min(clip.x + clip.width);
+    let y0 = (top.max(0.0).floor() as i64).max(clip.y);
+    let y1 = ((top + height).min(f64::from(store.height)).ceil() as i64).min(clip.y + clip.height);
+    if x0 >= x1 || y0 >= y1 {
+        return Rect::default();
+    }
+
+    let opacity = fraction.min(1.0);
+    let mut changed = None::<Rect>;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let full_x = x as f64 + 0.5 + focus.left;
+            let full_y = y as f64 + 0.5 + focus.top;
+            let in_view = [
+                view_bounds.origin.x + full_x / (focus.density * view_scale.width),
+                view_bounds.origin.y
+                    + match focus.flipped {
+                        true => full_y / (focus.density * view_scale.height),
+                        false => (focus.view_height - full_y) / (focus.density * view_scale.height),
+                    },
+            ];
+            let [user_x, user_y] = inverse.apply(in_view);
+            let u = (user_x - destination.origin.x) / destination.size.width;
+            let bottom = (user_y - destination.origin.y) / destination.size.height;
+            if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&bottom) {
+                continue;
+            }
+            let top_fraction = match focus.flipped && respect_flipped {
+                true => bottom,
+                false => 1.0 - bottom,
+            };
+            let column =
+                ((source_left + u * source_w).floor().max(0.0) as usize).min(source_width - 1);
+            let row = ((source_top + top_fraction * source_h).floor().max(0.0) as usize)
+                .min(source_height - 1);
+            let texel = &source[(row * source_width + column) * 4..][..4];
+            let index = y as usize * store.width as usize + x as usize;
+            let mut coverage = appkit_clip
+                .and_then(|clip| clip.get(index))
+                .copied()
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0) as f64;
+            if let Some((clip, clip_width)) = quartz_clip {
+                coverage *= f64::from(
+                    clip.get(y as usize * clip_width as usize + x as usize)
+                        .copied()
+                        .unwrap_or(0),
+                ) / 255.0;
+            }
+            if coverage <= 0.0 {
+                continue;
+            }
+            let target = &mut store.pixels[index * 4..][..4];
+            let source_alpha = f64::from(texel[3]) / 255.0 * opacity;
+            for channel in 0..4 {
+                let source = f64::from(texel[channel]) / 255.0 * opacity;
+                let destination = f64::from(target[channel]) / 255.0;
+                let result = match operation {
+                    COMPOSITE_COPY => source,
+                    COMPOSITE_DESTINATION_IN => destination * source_alpha,
+                    _ => source + destination * (1.0 - source_alpha),
+                };
+                target[channel] = ((destination + coverage * (result - destination)) * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+            let pixel = Rect {
+                x,
+                y,
+                width: 1,
+                height: 1,
+            };
+            changed = Some(changed.map_or(pixel, |area| area.union(&pixel)));
+        }
+    }
+    if let Some(changed) = changed {
+        store.touch_region(changed);
+        changed
+    } else {
+        Rect::default()
+    }
 }
 
 /// [`draw_image`], into the focused view's store; answers the rectangle of
@@ -2322,7 +2548,19 @@ fn place_tree(window: Id, sdl: sdl3::Window) -> Vec<Placed> {
         host_points: (points_wide, points_high),
         host_pixels: (pixel_width, pixel_height),
     };
-    place_view(content, base, false, logical_clip, geometry, 0, &mut out);
+    place_view(
+        content,
+        base,
+        NSRect {
+            origin: NSPoint::default(),
+            size: base.size,
+        },
+        false,
+        logical_clip,
+        geometry,
+        0,
+        &mut out,
+    );
     // What a view blending behind the window shows is behind all of the
     // window's drawing, wherever the view is among its siblings.
     let (behind, mut rest): (Vec<Placed>, Vec<Placed>) = out
@@ -2369,6 +2607,7 @@ struct Geometry {
 fn place_view(
     view: Id,
     outer: NSRect,
+    outer_bounds: NSRect,
     outer_flipped: bool,
     clip: Rect,
     geometry: Geometry,
@@ -2379,24 +2618,36 @@ fn place_view(
         return;
     }
     let frame = crate::view::frame_of(view);
+    let scale_x = match outer_bounds.size.width == 0.0 {
+        true => 1.0,
+        false => outer.size.width / outer_bounds.size.width,
+    };
+    let scale_y = match outer_bounds.size.height == 0.0 {
+        true => 1.0,
+        false => outer.size.height / outer_bounds.size.height,
+    };
+    let x = outer.origin.x + (frame.origin.x - outer_bounds.origin.x) * scale_x;
     let y = match outer_flipped {
-        true => outer.origin.y + outer.size.height - frame.origin.y - frame.size.height,
-        false => outer.origin.y + frame.origin.y,
+        true => {
+            outer.origin.y + outer.size.height
+                - (frame.origin.y - outer_bounds.origin.y + frame.size.height) * scale_y
+        }
+        false => outer.origin.y + (frame.origin.y - outer_bounds.origin.y) * scale_y,
     };
     let in_window = NSRect {
-        origin: NSPoint {
-            x: outer.origin.x + frame.origin.x,
-            y,
+        origin: NSPoint { x, y },
+        size: NSSize {
+            width: frame.size.width * scale_x,
+            height: frame.size.height * scale_y,
         },
-        size: frame.size,
     };
     let pixels = crate::window::pixel_rect_from_surface(
         NSRect {
             origin: NSPoint {
                 x: in_window.origin.x,
-                y: geometry.window_height - (y + frame.size.height),
+                y: geometry.window_height - (y + in_window.size.height),
             },
-            size: frame.size,
+            size: in_window.size,
         },
         geometry.host_points,
         geometry.host_pixels,
@@ -2416,22 +2667,19 @@ fn place_view(
         alpha,
     });
     let flipped = crate::view::is_flipped(view);
-    // Subviews' frames are measured from the bounds origin, so a scrolled
-    // clip view moves its document the other way.
-    let shift = crate::view::bounds_origin_of(view);
-    let inner = NSRect {
-        origin: NSPoint {
-            x: in_window.origin.x - shift.x,
-            y: match flipped {
-                true => in_window.origin.y + shift.y,
-                false => in_window.origin.y - shift.y,
-            },
-        },
-        size: in_window.size,
-    };
+    let bounds = crate::view::bounds_of(view);
     // SAFETY: a view this crate made.
     for child in unsafe { crate::view::children(view) } {
-        place_view(child, inner, flipped, clip, geometry, depth + 1, out);
+        place_view(
+            child,
+            in_window,
+            bounds,
+            flipped,
+            clip,
+            geometry,
+            depth + 1,
+            out,
+        );
     }
 }
 
@@ -4613,6 +4861,8 @@ fn draw_tree_into(view: Id, rect: NSRect, port: *const c_void) {
                 CGContextTranslateCTM(port, 0.0, frame.size.height);
                 CGContextScaleCTM(port, 1.0, -1.0);
             }
+            let scale = crate::view::bounds_scale_of(child);
+            CGContextScaleCTM(port, scale.width, scale.height);
             CGContextTranslateCTM(port, -bounds.origin.x, -bounds.origin.y);
         }
         draw_tree_into(child, bounds, port);
@@ -4736,27 +4986,8 @@ unsafe extern "C" fn zero(_receiver: Id, _sel: Sel) -> isize {
     0
 }
 
-pub(crate) unsafe extern "C" fn shared_color_space(_receiver: Id, _sel: Sel) -> Id {
-    shared_instance(c"NSColorSpace")
-}
-
-/// `-[NSColorSpace CGColorSpace]`, which the caller does not own.
-unsafe extern "C" fn cg_color_space(_receiver: Id, _sel: Sel) -> *const c_void {
-    static SPACE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    // SAFETY: creates an object this runtime keeps for the process.
-    *SPACE.get_or_init(|| unsafe { crate::graphics::CGColorSpaceCreateDeviceRGB() } as usize)
-        as *const c_void
-}
-
-/// `-[NSColorSpace ICCProfileData]`: the one space's sRGB profile, kept for
-/// the process like the space itself.
-unsafe extern "C" fn icc_profile_data(_receiver: Id, _sel: Sel) -> Id {
-    static DATA: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *DATA.get_or_init(|| corefoundation::collections::new_data(crate::icc::srgb_profile()) as usize)
-        as Id
-}
-
 pub(crate) fn install() {
+    bitmap::install();
     let view = objc::class::lookup(c"NSView").expect("declared before its methods");
     methods!(view, {
         "lockFocusIfCanDraw" => lock_focus_if_can_draw, c"c16@0:8";
@@ -4788,24 +5019,13 @@ pub(crate) fn install() {
         "setCompositingOperation:" => ignored_integer, c"v24@0:8q16";
     });
 
-    let space = objc::class::lookup(c"NSColorSpace").expect("declared");
-    class_methods!(space, {
-        "sRGBColorSpace" => shared_color_space, c"@16@0:8";
-        "deviceRGBColorSpace" => shared_color_space, c"@16@0:8";
-        "genericRGBColorSpace" => shared_color_space, c"@16@0:8";
-    });
-    methods!(space, {
-        "CGColorSpace" => cg_color_space, c"^v16@0:8";
-        "ICCProfileData" => icc_profile_data, c"@16@0:8";
-    });
     let window = objc::class::lookup(c"NSWindow").expect("declared");
     methods!(window, {
-        "colorSpace" => shared_color_space, c"@16@0:8";
+        "colorSpace" => crate::color::shared_rgb_space, c"@16@0:8";
     });
-    // Every colour is in the one space; see `crate::color`.
     let color = objc::class::lookup(c"NSColor").expect("declared");
     methods!(color, {
-        "colorSpace" => shared_color_space, c"@16@0:8";
+        "colorSpace" => crate::color::shared_rgb_space, c"@16@0:8";
     });
 }
 
@@ -6328,6 +6548,7 @@ mod tests {
         place_view(
             content,
             rect(0.0, 0.0, 200.0, 100.0),
+            rect(0.0, 0.0, 200.0, 100.0),
             false,
             whole,
             Geometry {
@@ -6371,6 +6592,148 @@ mod tests {
         );
     }
 
+    #[test]
+    fn placement_maps_subview_frames_through_the_superviews_bounds_scale() {
+        let pool = objc::arc::pool_push();
+        let content = view(rect(0.0, 0.0, 200.0, 100.0), true);
+        let child = view(rect(10.0, 5.0, 20.0, 10.0), true);
+        add(content, child);
+        let set: unsafe extern "C" fn(Id, Sel, NSRect) =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        unsafe {
+            set(
+                content,
+                objc::sel::get("setBounds:"),
+                rect(0.0, 0.0, 100.0, 50.0),
+            )
+        };
+        let mut placed = Vec::new();
+        place_view(
+            content,
+            rect(0.0, 0.0, 200.0, 100.0),
+            rect(0.0, 0.0, 200.0, 100.0),
+            false,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 200,
+                height: 100,
+            },
+            Geometry {
+                window_height: 100.0,
+                host_points: (200, 100),
+                host_pixels: (200, 100),
+            },
+            0,
+            &mut placed,
+        );
+        assert_eq!(
+            placed[1].rect,
+            Rect {
+                x: 20,
+                y: 10,
+                width: 40,
+                height: 20,
+            }
+        );
+        objc::arc::release(child);
+        objc::arc::release(content);
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn focused_device_maps_dirty_pixels_through_bounds_scale() {
+        let pool = objc::arc::pool_push();
+        let object = view(rect(0.0, 0.0, 100.0, 80.0), true);
+        let set: unsafe extern "C" fn(Id, Sel, NSRect) =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        unsafe {
+            set(
+                object,
+                objc::sel::get("setBounds:"),
+                rect(5.0, 7.0, 50.0, 40.0),
+            )
+        };
+        let focus = Focus {
+            view: object,
+            window: std::ptr::null_mut(),
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 80.0,
+            left: 0.0,
+            top: 0.0,
+            view_height: 80.0,
+            density: 1.0,
+            flipped: true,
+            offscreen: false,
+            clip: None,
+        };
+        FOCUS.with(|stack| stack.borrow_mut().push(focus));
+        let device = focused_device().expect("focused device");
+        assert_eq!(device.to_pixels(5.0, 7.0), [0.0, 0.0]);
+        assert_eq!(device.to_pixels(55.0, 47.0), [100.0, 80.0]);
+        assert_eq!(
+            focus.points_of(Rect {
+                x: 20,
+                y: 10,
+                width: 40,
+                height: 20,
+            }),
+            rect(15.0, 12.0, 20.0, 10.0)
+        );
+        FOCUS.with(|stack| stack.borrow_mut().clear());
+        objc::arc::release(object);
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn focused_quartz_scales_bounds_units_to_the_full_backing_store() {
+        let pool = objc::arc::pool_push();
+        let object = view(rect(0.0, 0.0, 4.0, 2.0), true);
+        let set: unsafe extern "C" fn(Id, Sel, NSRect) =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        unsafe {
+            set(
+                object,
+                objc::sel::get("setBounds:"),
+                rect(0.0, 0.0, 2.0, 1.0),
+            )
+        };
+        FOCUS.with(|stack| {
+            stack.borrow_mut().push(Focus {
+                view: object,
+                window: std::ptr::null_mut(),
+                x: 0.0,
+                y: 0.0,
+                width: 4.0,
+                height: 2.0,
+                left: 0.0,
+                top: 0.0,
+                view_height: 2.0,
+                density: 1.0,
+                flipped: true,
+                offscreen: false,
+                clip: None,
+            })
+        });
+        let context = crate::cgcontext::focus_context();
+        unsafe {
+            crate::cgcontext::CGContextSetRGBFillColor(context, 1.0, 0.0, 0.0, 1.0);
+            crate::cgcontext::CGContextFillRect(context, rect(0.0, 0.0, 2.0, 1.0));
+        }
+        FOCUS.with(|stack| stack.borrow_mut().clear());
+        let store = VIEW_STORES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|stores| stores.remove(&(object as usize)))
+            .expect("focused view store");
+        assert_eq!(store.pixels, [0, 0, 255, 255].repeat(8));
+        objc::arc::release(object);
+        objc::arc::pool_pop(pool);
+    }
+
     /// A hidden view is placed nowhere, and takes its subviews with it.
     #[test]
     fn a_hidden_view_is_not_placed() {
@@ -6387,6 +6750,7 @@ mod tests {
         let mut placed = Vec::new();
         place_view(
             content,
+            rect(0.0, 0.0, 10.0, 10.0),
             rect(0.0, 0.0, 10.0, 10.0),
             false,
             Rect {
@@ -6561,6 +6925,87 @@ mod tests {
         );
         assert_eq!(mirrored.pixels, [255, 0, 0, 255, 0, 0, 255, 255]);
         FOCUS.with(|stack| stack.borrow_mut().clear());
+    }
+
+    #[test]
+    fn a_sheared_image_keeps_its_parallelogram_and_path_clip() {
+        crate::bootstrap();
+        let source = [0, 0, 255, 255];
+        let points = NSSize {
+            width: 1.0,
+            height: 1.0,
+        };
+        let destination = NSRect {
+            origin: NSPoint::default(),
+            size: NSSize {
+                width: 2.0,
+                height: 2.0,
+            },
+        };
+        begin_offscreen(0x51ea, 4, 2, 1.0, true);
+        crate::bezier::update_ctm(|_| crate::transform::Matrix {
+            m11: 1.0,
+            m12: 0.0,
+            m21: 1.0,
+            m22: 1.0,
+            tx: 0.0,
+            ty: 0.0,
+        });
+        draw_image(
+            &source,
+            1,
+            1,
+            points,
+            destination,
+            NSRect::default(),
+            COMPOSITE_COPY,
+            1.0,
+            true,
+        );
+        let sheared = end_offscreen(0x51ea).expect("sheared image store");
+        let alpha: Vec<_> = sheared
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| pixel[3])
+            .collect();
+        assert_eq!(alpha, [255, 255, 0, 0, 0, 255, 255, 0]);
+
+        begin_offscreen(0x51eb, 4, 2, 1.0, true);
+        crate::bezier::clip_rect(NSRect {
+            origin: NSPoint { x: 1.0, y: 0.0 },
+            size: NSSize {
+                width: 2.0,
+                height: 2.0,
+            },
+        });
+        draw_image(
+            &source,
+            1,
+            1,
+            points,
+            NSRect {
+                origin: NSPoint::default(),
+                size: NSSize {
+                    width: 4.0,
+                    height: 2.0,
+                },
+            },
+            NSRect::default(),
+            COMPOSITE_COPY,
+            1.0,
+            true,
+        );
+        let clipped = end_offscreen(0x51eb).expect("clipped image store");
+        let alpha: Vec<_> = clipped
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| pixel[3])
+            .collect();
+        assert_eq!(alpha, [0, 255, 255, 0, 0, 255, 255, 0]);
     }
 
     #[test]

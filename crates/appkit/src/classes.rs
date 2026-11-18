@@ -147,13 +147,87 @@ static HIERARCHY: &[(&str, Option<&str>, usize)] = &[
     ("NSCursor", None, crate::cursor::CURSOR_INSTANCE_SIZE),
     ("NSColor", None, crate::color::INSTANCE_SIZE),
     (
+        "NSCalibratedRGBColor",
+        Some("NSColor"),
+        crate::color::RGB_INSTANCE_SIZE,
+    ),
+    (
+        "NSDeviceRGBColor",
+        Some("NSCalibratedRGBColor"),
+        crate::color::RGB_INSTANCE_SIZE,
+    ),
+    (
+        "NSCalibratedWhiteColor",
+        Some("NSColor"),
+        crate::color::WHITE_INSTANCE_SIZE,
+    ),
+    (
+        "NSDeviceWhiteColor",
+        Some("NSCalibratedWhiteColor"),
+        crate::color::WHITE_INSTANCE_SIZE,
+    ),
+    (
+        "NSCachedWhiteColor",
+        Some("NSCalibratedWhiteColor"),
+        crate::color::WHITE_INSTANCE_SIZE,
+    ),
+    (
+        "NSColorSpaceColor",
+        Some("NSColor"),
+        crate::color::SPACE_INSTANCE_SIZE,
+    ),
+    (
+        "NSCachedColorSpaceColor",
+        Some("NSColorSpaceColor"),
+        crate::color::SPACE_INSTANCE_SIZE,
+    ),
+    (
+        "NSCatalogColor",
+        Some("NSColor"),
+        crate::color::CATALOG_INSTANCE_SIZE,
+    ),
+    (
+        "NSDynamicNamedColor",
+        Some("NSCatalogColor"),
+        crate::color::CATALOG_INSTANCE_SIZE,
+    ),
+    (
+        "NSCoreUICatalogColor",
+        Some("NSDynamicNamedColor"),
+        crate::color::CORE_UI_INSTANCE_SIZE,
+    ),
+    (
+        "NSDynamicSystemColor",
+        Some("NSDynamicNamedColor"),
+        crate::color::DYNAMIC_INSTANCE_SIZE,
+    ),
+    (
         "NSAppearance",
         None,
         size_of::<crate::appearance::Appearance>(),
     ),
     ("NSImage", None, crate::image::INSTANCE_SIZE),
-    ("NSGraphicsContext", None, 0),
-    ("NSColorSpace", None, 0),
+    ("NSGraphicsContext", None, size_of::<usize>()),
+    (
+        "NSCGSContext",
+        Some("NSGraphicsContext"),
+        crate::backing::bitmap::CGS_INSTANCE_SIZE,
+    ),
+    (
+        "NSWindowGraphicsContext",
+        Some("NSCGSContext"),
+        crate::backing::bitmap::WINDOW_INSTANCE_SIZE,
+    ),
+    (
+        "NSBitmapGraphicsContext",
+        Some("NSWindowGraphicsContext"),
+        crate::backing::bitmap::INSTANCE_SIZE,
+    ),
+    (
+        "NSColorSpace",
+        None,
+        crate::color::COLOR_SPACE_INSTANCE_SIZE,
+    ),
     ("NSImageRep", None, 0),
     (
         "NSBitmapImageRep",

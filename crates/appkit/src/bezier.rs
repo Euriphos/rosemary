@@ -307,12 +307,13 @@ pub(crate) fn clip_rect(rect: NSRect) {
     clip_to(vec![rect_points(rect)], false);
 }
 
-/// Where `rect` lands in the view under the current transform, for drawing
-/// that can only place axis-aligned images.
-///
-/// FIXME (ACCURACY): a rotated or sheared transform places the image at the
-/// bounding box of where it would land, unrotated, and the clip is not
-/// applied to images.
+/// The current transform and AppKit path clip for raster drawing.
+pub(crate) fn image_state() -> (Matrix, Option<Rc<Vec<f32>>>) {
+    let (ctm, clip, _) = current();
+    (ctm, clip)
+}
+
+/// The axis-aligned device bound of `rect` through the current transform.
 pub(crate) fn transform_rect(rect: NSRect) -> NSRect {
     let (ctm, _, _) = current();
     if ctm == Matrix::IDENTITY {

@@ -1,22 +1,19 @@
 //! What a font's face says about itself: its tables, characters and names.
 
+use crate::{key, loaded, string};
 use corefoundation::base::CFTypeRef;
-use corefoundation::callbacks::Policy;
-use corefoundation::collections;
-
-use crate::{get, key, loaded, string};
 
 /// The name keys, as `kCTFont...NameKey` spell them, and the `name` table
 /// record each reads.
 pub(crate) const NAME_KEYS: &[(&str, &str, u16)] = &[
-    ("_kCTFontCopyrightNameKey", "CTFontCopyrightNameKey", 0),
-    ("_kCTFontFamilyNameKey", "CTFontFamilyNameKey", 1),
-    ("_kCTFontSubFamilyNameKey", "CTFontSubFamilyNameKey", 2),
-    ("_kCTFontStyleNameKey", "CTFontStyleNameKey", 2),
-    ("_kCTFontUniqueNameKey", "CTFontUniqueNameKey", 3),
-    ("_kCTFontFullNameKey", "CTFontFullNameKey", 4),
-    ("_kCTFontVersionNameKey", "CTFontVersionNameKey", 5),
-    ("_kCTFontPostScriptNameKey", "CTFontPostScriptNameKey", 6),
+    ("_kCTFontCopyrightNameKey", crate::COPYRIGHT_NAME_KEY, 0),
+    ("_kCTFontFamilyNameKey", crate::FAMILY_NAME_KEY, 1),
+    ("_kCTFontSubFamilyNameKey", crate::SUBFAMILY_NAME_KEY, 2),
+    ("_kCTFontStyleNameKey", crate::SUBFAMILY_NAME_KEY, 2),
+    ("_kCTFontUniqueNameKey", crate::UNIQUE_NAME_KEY, 3),
+    ("_kCTFontFullNameKey", crate::FULL_NAME_KEY, 4),
+    ("_kCTFontVersionNameKey", crate::VERSION_NAME_KEY, 5),
+    ("_kCTFontPostScriptNameKey", crate::POSTSCRIPT_NAME_KEY, 6),
     ("_kCTFontTrademarkNameKey", "CTFontTrademarkNameKey", 7),
     (
         "_kCTFontManufacturerNameKey",
@@ -36,12 +33,6 @@ pub(crate) const NAME_KEYS: &[(&str, &str, u16)] = &[
         20,
     ),
 ];
-
-/// The language `CTFontCopyLocalizedName` reports.
-///
-/// FIXME (ACCURACY): a name read from a record in another language, used when
-/// the face has none in English, is still reported as English.
-const ENGLISH: &str = "en";
 
 /// The `name` record `key` reads, or `None` for a key that is not a name key.
 fn name_id(name_key: CFTypeRef) -> Option<u16> {
@@ -76,49 +67,6 @@ pub(crate) fn copy_name(font: CFTypeRef, name_key: CFTypeRef) -> Option<CFTypeRe
     name_record(font, id).map(|name| string(&name))
 }
 
-/// `CFStringRef CTFontCopyFullName(CTFontRef)`.
-pub unsafe extern "C" fn CTFontCopyFullName(font: CFTypeRef) -> CFTypeRef {
-    // SAFETY: the caller's font, and a name key.
-    unsafe { crate::CTFontCopyName(font, key("CTFontFullNameKey")) }
-}
-
-/// `CFStringRef CTFontCopyLocalizedName(CTFontRef, CFStringRef nameKey,
-/// CFStringRef *actualLanguage)`.
-pub unsafe extern "C" fn CTFontCopyLocalizedName(
-    font: CFTypeRef,
-    name_key: CFTypeRef,
-    actual_language: *mut CFTypeRef,
-) -> CFTypeRef {
-    // SAFETY: the caller's arguments, unchanged.
-    let name = unsafe { crate::CTFontCopyName(font, name_key) };
-    if !actual_language.is_null() {
-        let language = match name.is_null() {
-            true => std::ptr::null(),
-            false => string(ENGLISH),
-        };
-        // SAFETY: the caller's optional out-parameter.
-        unsafe { *actual_language = language };
-    }
-    name
-}
-
-/// `CFArrayRef CTFontCopyAvailableTables(CTFontRef, CTFontTableOptions)`:
-/// each table tag as the value itself, which is how CoreText's array holds
-/// them.
-pub unsafe extern "C" fn CTFontCopyAvailableTables(font: CFTypeRef, _options: u32) -> CFTypeRef {
-    let Some(face) = loaded(font) else {
-        return std::ptr::null();
-    };
-    let tags: Vec<CFTypeRef> = face
-        .face()
-        .raw_face()
-        .table_records
-        .into_iter()
-        .map(|record| record.tag.0 as usize as CFTypeRef)
-        .collect();
-    collections::new_array(&tags, Policy::NONE, false)
-}
-
 /// `CFCharacterSetRef CTFontCopyCharacterSet(CTFontRef)`: every character the
 /// face's Unicode character maps give a glyph.
 pub unsafe extern "C" fn CTFontCopyCharacterSet(font: CFTypeRef) -> CFTypeRef {
@@ -148,19 +96,4 @@ pub unsafe extern "C" fn CTFontCopyCharacterSet(font: CFTypeRef) -> CFTypeRef {
         }
     }
     foundation::characterset::create_with_ranges(ranges) as CFTypeRef
-}
-
-/// `CFDictionaryRef CTFontCopyVariation(CTFontRef)`: the axis values the font
-/// was made with, an empty dictionary for a variable font at its defaults,
-/// and null for a face with no axes.
-pub unsafe extern "C" fn CTFontCopyVariation(font: CFTypeRef) -> CFTypeRef {
-    let variation = get(font, "NSCTFontVariationAttribute");
-    if !variation.is_null() {
-        // SAFETY: a live attribute value.
-        return unsafe { corefoundation::api::CFRetain(variation) };
-    }
-    match loaded(font) {
-        Some(face) if face.face().is_variable() => crate::new_dictionary(&[]),
-        _ => std::ptr::null(),
-    }
 }

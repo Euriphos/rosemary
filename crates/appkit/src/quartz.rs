@@ -77,6 +77,8 @@ pub(crate) struct GState {
     pub stroke_components: usize,
     pub alpha: f64,
     pub blend: sk::BlendMode,
+    /// `kCGBlendModePlusDarker`, composited outside tiny-skia.
+    pub plus_darker: bool,
     pub quality: sk::FilterQuality,
     pub antialias: bool,
     pub line: Line,
@@ -85,6 +87,8 @@ pub(crate) struct GState {
     pub text_matrix: CGAffineTransform,
     pub font: Option<Retained>,
     pub font_size: f64,
+    /// `CGTextEncoding` selected with the legacy font API.
+    pub text_encoding: i32,
     pub text_mode: i32,
     pub pattern_phase: (f64, f64),
 }
@@ -99,6 +103,7 @@ impl Default for GState {
             stroke_components: 3,
             alpha: 1.0,
             blend: sk::BlendMode::SourceOver,
+            plus_darker: false,
             quality: sk::FilterQuality::Bilinear,
             antialias: true,
             line: Line {
@@ -112,6 +117,7 @@ impl Default for GState {
             text_matrix: IDENTITY,
             font: None,
             font_size: 0.0,
+            text_encoding: 0,
             text_mode: 0,
             pattern_phase: (0.0, 0.0),
         }
@@ -120,6 +126,7 @@ impl Default for GState {
 
 pub(crate) struct State {
     pub current: GState,
+    pub base_ctm: CGAffineTransform,
     pub saved: Vec<GState>,
     /// The current path, in base space.
     pub path: Elements,
@@ -132,6 +139,7 @@ impl State {
     pub(crate) fn new(storage: Option<Vec<u8>>) -> State {
         State {
             current: GState::default(),
+            base_ctm: IDENTITY,
             saved: Vec::new(),
             path: Elements::default(),
             _storage: storage,
@@ -198,20 +206,22 @@ pub(crate) fn frame_of(context: CFTypeRef) -> Option<Frame> {
     if ctx.focus {
         let device = crate::backing::focused_device()?;
         let d = device.density;
+        let sx = d * device.bounds_scale.width;
+        let sy = d * device.bounds_scale.height;
         // The store holds the part of the view on screen, from `left`, `top`.
         let base = match device.flipped {
             true => CGAffineTransform {
-                a: d,
-                d,
-                tx: -device.left,
-                ty: -device.top,
+                a: sx,
+                d: sy,
+                tx: -device.bounds_origin.x * sx - device.left,
+                ty: -device.bounds_origin.y * sy - device.top,
                 ..IDENTITY
             },
             false => CGAffineTransform {
-                a: d,
-                d: -d,
-                tx: -device.left,
-                ty: device.view_height - device.top,
+                a: sx,
+                d: -sy,
+                tx: -device.bounds_origin.x * sx - device.left,
+                ty: device.view_height + device.bounds_origin.y * sy - device.top,
                 ..IDENTITY
             },
         };
@@ -220,7 +230,7 @@ pub(crate) fn frame_of(context: CFTypeRef) -> Option<Frame> {
             width: device.width,
             height: device.height,
             swap: true,
-            scale: d,
+            scale: (sx.abs() * sy.abs()).sqrt(),
         });
     }
     if ctx.data.is_null() {
@@ -606,6 +616,67 @@ fn clips_by_scaling_source(mode: sk::BlendMode) -> bool {
     )
 }
 
+/// Core Graphics' `R = max(0, S + D - 1)`, where all four channels are
+/// premultiplied. Path and clip coverage interpolate that result with the
+/// destination; they are not part of S itself.
+fn fill_plus_darker(
+    pixmap: &mut sk::PixmapMut,
+    path: &sk::Path,
+    paint: &sk::Paint,
+    rule: sk::FillRule,
+    transform: sk::Transform,
+    clip: Option<&sk::Mask>,
+) {
+    let Some(area) = touched(path, transform, 1.0, pixmap.width(), pixmap.height()) else {
+        return;
+    };
+    let Some(mut source) = sk::Pixmap::new(area.width(), area.height()) else {
+        return;
+    };
+    let Some(mut coverage) = sk::Mask::new(area.width(), area.height()) else {
+        return;
+    };
+    let shifted = transform.post_translate(-(area.x() as f32), -(area.y() as f32));
+    let mut source_paint = paint.clone();
+    source_paint.blend_mode = sk::BlendMode::SourceOver;
+    source.fill_path(path, &source_paint, rule, shifted, None);
+    coverage.fill_path(path, rule, paint.anti_alias, shifted);
+
+    let target_width = pixmap.width() as usize;
+    let clip_width = clip.map_or(0, |mask| mask.width() as usize);
+    let target = pixmap.data_mut();
+    for row in 0..area.height() as usize {
+        for column in 0..area.width() as usize {
+            let local = row * area.width() as usize + column;
+            let path_coverage = u16::from(coverage.data()[local]);
+            if path_coverage == 0 {
+                continue;
+            }
+            let x = area.x() as usize + column;
+            let y = area.y() as usize + row;
+            let clip_coverage = clip.map_or(255, |mask| u16::from(mask.data()[y * clip_width + x]));
+            let coverage = (path_coverage * clip_coverage + 127) / 255;
+            if coverage == 0 {
+                continue;
+            }
+            let target_at = (y * target_width + x) * 4;
+            let source_at = local * 4;
+            for channel in 0..4 {
+                let destination = u16::from(target[target_at + channel]);
+                // tiny-skia already multiplied the source by path coverage;
+                // recover S before applying Core Graphics' equation.
+                let source = ((u16::from(source.data()[source_at + channel]) * 255
+                    + path_coverage / 2)
+                    / path_coverage)
+                    .min(255);
+                let darker = source.saturating_add(destination).saturating_sub(255);
+                target[target_at + channel] =
+                    ((destination * (255 - coverage) + darker * coverage + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
 /// `fill_path` with `clip` honoured in every blend mode: where tiny-skia
 /// would not, the fill is made unclipped on a copy of the area it reaches,
 /// which is then laid back over the target by the clip's coverage.
@@ -616,7 +687,12 @@ fn fill_clipped(
     rule: sk::FillRule,
     transform: sk::Transform,
     clip: Option<&sk::Mask>,
+    plus_darker: bool,
 ) {
+    if plus_darker {
+        fill_plus_darker(pixmap, path, paint, rule, transform, clip);
+        return;
+    }
     let Some(clip) = clip.filter(|_| !clips_by_scaling_source(paint.blend_mode)) else {
         pixmap.fill_path(path, paint, rule, transform, clip);
         return;
@@ -675,7 +751,15 @@ pub(crate) fn fill(context: CFTypeRef, path: &Elements, rule: sk::FillRule, stro
         let paint = source.paint(frame.base, &state, frame.swap)?;
         let transform = frame.base.sk();
         let clip = clip_for(&state, pixmap.width(), pixmap.height());
-        fill_clipped(pixmap, &skia, &paint, rule, transform, clip);
+        fill_clipped(
+            pixmap,
+            &skia,
+            &paint,
+            rule,
+            transform,
+            clip,
+            state.plus_darker,
+        );
         touched(&skia, transform, 1.0, pixmap.width(), pixmap.height())
     });
 }
@@ -728,7 +812,7 @@ pub(crate) fn stroke(context: CFTypeRef, path: &Elements) {
         let style = stroke_style(&state.line);
         let transform = geometry.sk();
         let clip = clip_for(&state, pixmap.width(), pixmap.height());
-        match clip.is_some() && !clips_by_scaling_source(paint.blend_mode) {
+        match state.plus_darker || (clip.is_some() && !clips_by_scaling_source(paint.blend_mode)) {
             // The outline, filled, so `fill_clipped` can honour the clip.
             true => {
                 let scale = sk::PathStroker::compute_resolution_scale(&transform);
@@ -744,6 +828,7 @@ pub(crate) fn stroke(context: CFTypeRef, path: &Elements) {
                     sk::FillRule::Winding,
                     transform,
                     clip,
+                    state.plus_darker,
                 );
             }
             false => pixmap.stroke_path(&skia, &paint, &style, transform, clip),
@@ -975,6 +1060,7 @@ pub(crate) fn draw_pixels(
             sk::FillRule::Winding,
             transform,
             clip,
+            state.plus_darker,
         );
         touched(&path, transform, 1.0, pixmap.width(), pixmap.height())
     });
@@ -1011,6 +1097,7 @@ pub(crate) fn draw_through_mask(
             sk::FillRule::Winding,
             transform,
             clip,
+            state.plus_darker,
         );
         touched(&path, transform, 1.0, pixmap.width(), pixmap.height())
     });
@@ -1060,6 +1147,7 @@ pub(crate) fn clear(context: CFTypeRef, rect: NSRect) {
             sk::FillRule::Winding,
             transform,
             clip,
+            false,
         );
         touched(&path, transform, 1.0, pixmap.width(), pixmap.height())
     });
@@ -1075,6 +1163,236 @@ pub(crate) struct Shading {
     pub stops: Vec<(f32, [f64; 4])>,
 }
 
+/// The largest circle parameter that paints `point`, clamped to the colour
+/// function's domain. CoreGraphics' radial rasterizer tests the larger root
+/// first, then the smaller one when the larger lies outside the enabled
+/// extensions.
+fn radial_location(
+    point: (f64, f64),
+    start: (f64, f64),
+    end: (f64, f64),
+    radii: (f64, f64),
+    extend: (bool, bool),
+) -> Option<f64> {
+    let (dx, dy) = (end.0 - start.0, end.1 - start.1);
+    let (px, py) = (point.0 - start.0, point.1 - start.1);
+    let dr = radii.1 - radii.0;
+    // |P - (C0 + s(C1-C0))|^2 = (r0 + s(r1-r0))^2.
+    let a = dx * dx + dy * dy - dr * dr;
+    let b = -2.0 * (px * dx + py * dy + radii.0 * dr);
+    let c = px * px + py * py - radii.0 * radii.0;
+    let scale = a.abs().max(b.abs()).max(c.abs()).max(1.0);
+    let epsilon = f64::EPSILON * 128.0 * scale;
+    let accepts = |s: f64| {
+        if !s.is_finite() {
+            return None;
+        }
+        let radius = radii.0 + s * dr;
+        let radius_epsilon =
+            f64::EPSILON * 128.0 * radii.0.abs().max(radii.1.abs()).max(radius.abs()).max(1.0);
+        if radius < -radius_epsilon
+            || (s < -radius_epsilon && !extend.0)
+            || (s > 1.0 + radius_epsilon && !extend.1)
+        {
+            return None;
+        }
+        Some(s.clamp(0.0, 1.0))
+    };
+
+    if a.abs() <= epsilon {
+        if b.abs() <= epsilon {
+            // Coincident circles have no area, but their circumference has
+            // every parameter; the last defined circle wins there.
+            return (c.abs() <= epsilon).then_some(1.0);
+        }
+        return accepts(-c / b);
+    }
+    let discriminant = b * b - 4.0 * a * c;
+    let discriminant_epsilon =
+        f64::EPSILON * 256.0 * (b * b).abs().max((4.0 * a * c).abs()).max(1.0);
+    if discriminant < -discriminant_epsilon {
+        return None;
+    }
+    let root = discriminant.max(0.0).sqrt();
+    let mut roots = [(-b + root) / (2.0 * a), (-b - root) / (2.0 * a)];
+    if roots[0] < roots[1] {
+        roots.swap(0, 1);
+    }
+    accepts(roots[0]).or_else(|| accepts(roots[1]))
+}
+
+fn gradient_color(stops: &[(f32, [f64; 4])], at: f64) -> Option<[f64; 4]> {
+    let (first_at, first) = *stops.first()?;
+    if at <= f64::from(first_at) {
+        return Some(first);
+    }
+    for pair in stops.windows(2) {
+        let (left_at, left) = pair[0];
+        let (right_at, right) = pair[1];
+        if at <= f64::from(right_at) {
+            let width = f64::from(right_at - left_at);
+            if width <= 0.0 {
+                return Some(right);
+            }
+            let t = ((at - f64::from(left_at)) / width).clamp(0.0, 1.0);
+            return Some(std::array::from_fn(|i| left[i] + t * (right[i] - left[i])));
+        }
+    }
+    stops.last().map(|(_, color)| *color)
+}
+
+/// Rasterize a two-circle gradient in device space. The colours remain a
+/// normal tiny-skia source and the separate mask says exactly where the
+/// radial equation has a root allowed by the extension flags.
+fn radial_raster(
+    frame: &Frame,
+    device_to_user: CGAffineTransform,
+    shading: &Shading,
+    radii: (f64, f64),
+    stops: &[(f32, [f64; 4])],
+    antialias: bool,
+) -> Option<(sk::Pixmap, sk::Mask)> {
+    const CENTRE: &[(f64, f64)] = &[(0.5, 0.5)];
+    const GRID: &[(f64, f64)] = &[
+        (0.125, 0.125),
+        (0.375, 0.125),
+        (0.625, 0.125),
+        (0.875, 0.125),
+        (0.125, 0.375),
+        (0.375, 0.375),
+        (0.625, 0.375),
+        (0.875, 0.375),
+        (0.125, 0.625),
+        (0.375, 0.625),
+        (0.625, 0.625),
+        (0.875, 0.625),
+        (0.125, 0.875),
+        (0.375, 0.875),
+        (0.625, 0.875),
+        (0.875, 0.875),
+    ];
+    if stops.is_empty() || (radii.0 == 0.0 && radii.1 == 0.0) {
+        return None;
+    }
+    let samples = if antialias { GRID } else { CENTRE };
+    let mut source = sk::Pixmap::new(frame.width, frame.height)?;
+    let mut mask = sk::Mask::new(frame.width, frame.height)?;
+    for y in 0..frame.height {
+        for x in 0..frame.width {
+            let mut covered = 0usize;
+            let mut premultiplied = [0.0f64; 4];
+            for &(ox, oy) in samples {
+                let point = device_to_user.apply(f64::from(x) + ox, f64::from(y) + oy);
+                let Some(at) =
+                    radial_location(point, shading.start, shading.end, radii, shading.extend)
+                else {
+                    continue;
+                };
+                let [mut r, g, mut b, a] = gradient_color(stops, at)?;
+                if frame.swap {
+                    std::mem::swap(&mut r, &mut b);
+                }
+                let a = a.clamp(0.0, 1.0);
+                premultiplied[0] += r.clamp(0.0, 1.0) * a;
+                premultiplied[1] += g.clamp(0.0, 1.0) * a;
+                premultiplied[2] += b.clamp(0.0, 1.0) * a;
+                premultiplied[3] += a;
+                covered += 1;
+            }
+            if covered == 0 {
+                continue;
+            }
+            let index = y as usize * frame.width as usize + x as usize;
+            mask.data_mut()[index] = ((covered * 255 + samples.len() / 2) / samples.len()) as u8;
+            let byte =
+                |value: f64| ((value / covered as f64).clamp(0.0, 1.0) * 255.0).round() as u8;
+            let alpha = byte(premultiplied[3]);
+            source.pixels_mut()[index] = sk::PremultipliedColorU8::from_rgba(
+                byte(premultiplied[0]).min(alpha),
+                byte(premultiplied[1]).min(alpha),
+                byte(premultiplied[2]).min(alpha),
+                alpha,
+            )?;
+        }
+    }
+    Some((source, mask))
+}
+
+fn mask_bounds(mask: &sk::Mask) -> Option<sk::IntRect> {
+    let (mut left, mut top) = (mask.width(), mask.height());
+    let (mut right, mut bottom) = (0, 0);
+    for y in 0..mask.height() {
+        for x in 0..mask.width() {
+            if mask.data()[y as usize * mask.width() as usize + x as usize] == 0 {
+                continue;
+            }
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x + 1);
+            bottom = bottom.max(y + 1);
+        }
+    }
+    sk::IntRect::from_ltrb(left as i32, top as i32, right as i32, bottom as i32)
+}
+
+fn draw_radial_shading(
+    pixmap: &mut sk::PixmapMut,
+    frame: &Frame,
+    state: &GState,
+    shading: &Shading,
+    radii: (f64, f64),
+    stops: &[(f32, [f64; 4])],
+    device_to_user: CGAffineTransform,
+) -> Option<sk::IntRect> {
+    let (source, mut mask) = radial_raster(
+        frame,
+        device_to_user,
+        shading,
+        radii,
+        stops,
+        state.antialias,
+    )?;
+    if let Some(clip) = clip_for(state, frame.width, frame.height) {
+        for (coverage, clip) in mask.data_mut().iter_mut().zip(clip.data()) {
+            *coverage = ((u16::from(*coverage) * u16::from(*clip) + 127) / 255) as u8;
+        }
+    }
+    let bounds = mask_bounds(&mask)?;
+    let source = Source::Raster {
+        pixmap: source,
+        to_device: IDENTITY,
+        spread: sk::SpreadMode::Pad,
+        quality: sk::FilterQuality::Nearest,
+        opacity: 1.0,
+    };
+    let paint = source.paint(IDENTITY, state, frame.swap)?;
+    let mut region = Elements::default();
+    region.rect(
+        IDENTITY,
+        NSRect {
+            origin: NSPoint {
+                x: f64::from(bounds.x()),
+                y: f64::from(bounds.y()),
+            },
+            size: NSSize {
+                width: f64::from(bounds.width()),
+                height: f64::from(bounds.height()),
+            },
+        },
+    );
+    let path = region.to_skia()?;
+    fill_clipped(
+        pixmap,
+        &path,
+        &paint,
+        sk::FillRule::Winding,
+        IDENTITY.sk(),
+        Some(&mask),
+        state.plus_darker,
+    );
+    Some(bounds)
+}
+
 /// `CGContextDrawShading`: the shading over the clip, in user space.
 pub(crate) fn draw_shading(context: CFTypeRef, shading: Shading) {
     let Some(state) = state_of(context) else {
@@ -1084,6 +1402,22 @@ pub(crate) fn draw_shading(context: CFTypeRef, shading: Shading) {
     render(context, |pixmap, frame| {
         let user_to_device = state.ctm.then(frame.base);
         let device_to_user = user_to_device.inverse()?;
+        let stops: Vec<(f32, [f64; 4])> = shading
+            .stops
+            .iter()
+            .map(|(at, [r, g, b, a])| (at.clamp(0.0, 1.0), [*r, *g, *b, a * state.alpha]))
+            .collect();
+        if let Some(radii) = shading.radial {
+            return draw_radial_shading(
+                pixmap,
+                frame,
+                &state,
+                &shading,
+                radii,
+                &stops,
+                device_to_user,
+            );
+        }
         // The whole target, in user space, is the most a shading can cover.
         let corners = [
             (0.0, 0.0),
@@ -1099,88 +1433,35 @@ pub(crate) fn draw_shading(context: CFTypeRef, shading: Shading) {
             * 4.0
             + 1.0;
         let mut region = Elements::default();
-        let (stops, start, end, radial) = match shading.radial {
-            None => {
-                // The band between the perpendiculars through the ends,
-                // carried out to the far side of the target on an extended end.
-                let (dx, dy) = (
-                    shading.end.0 - shading.start.0,
-                    shading.end.1 - shading.start.1,
-                );
-                let length = dx.hypot(dy);
-                if length == 0.0 {
-                    return None;
-                }
-                let (ux, uy) = (dx / length, dy / length);
-                let (px, py) = (-uy * reach, ux * reach);
-                let s0 = if shading.extend.0 { -reach } else { 0.0 };
-                let s1 = if shading.extend.1 {
-                    length + reach
-                } else {
-                    length
-                };
-                let at = |s: f64| (shading.start.0 + ux * s, shading.start.1 + uy * s);
-                let (a, b) = (at(s0), at(s1));
-                region.move_to(IDENTITY, a.0 + px, a.1 + py);
-                region.line_to(IDENTITY, b.0 + px, b.1 + py);
-                region.line_to(IDENTITY, b.0 - px, b.1 - py);
-                region.line_to(IDENTITY, a.0 - px, a.1 - py);
-                region.close();
-                (shading.stops.clone(), shading.start, shading.end, None)
-            }
-            Some((r0, r1)) => {
-                let concentric = shading.start == shading.end;
-                match shading.extend.1 {
-                    true => region.rect(
-                        IDENTITY,
-                        NSRect {
-                            origin: NSPoint {
-                                x: -reach,
-                                y: -reach,
-                            },
-                            size: NSSize {
-                                width: reach * 2.0,
-                                height: reach * 2.0,
-                            },
-                        },
-                    ),
-                    false => region.ellipse(
-                        IDENTITY,
-                        NSRect {
-                            origin: NSPoint {
-                                x: shading.end.0 - r1,
-                                y: shading.end.1 - r1,
-                            },
-                            size: NSSize {
-                                width: r1 * 2.0,
-                                height: r1 * 2.0,
-                            },
-                        },
-                    ),
-                }
-                // Concentric circles are exact: the gradient runs from the
-                // centre, so the stops move out to where the inner circle is.
-                // FIXME (ACCURACY): two circles with distinct centres and a
-                // nonzero inner radius are drawn as if the inner were a point.
-                let stops = match concentric && r1 > 0.0 {
-                    true => shading
-                        .stops
-                        .iter()
-                        .map(|(at, c)| (((r0 + f64::from(*at) * (r1 - r0)) / r1) as f32, *c))
-                        .collect(),
-                    false => shading.stops.clone(),
-                };
-                (stops, shading.start, shading.end, Some((r0, r1)))
-            }
+        // The band between the perpendiculars through the ends, carried out
+        // to the far side of the target on an extended end.
+        let (dx, dy) = (
+            shading.end.0 - shading.start.0,
+            shading.end.1 - shading.start.1,
+        );
+        let length = dx.hypot(dy);
+        if length == 0.0 {
+            return None;
+        }
+        let (ux, uy) = (dx / length, dy / length);
+        let (px, py) = (-uy * reach, ux * reach);
+        let s0 = if shading.extend.0 { -reach } else { 0.0 };
+        let s1 = if shading.extend.1 {
+            length + reach
+        } else {
+            length
         };
-        let stops: Vec<(f32, [f64; 4])> = stops
-            .into_iter()
-            .map(|(at, [r, g, b, a])| (at.clamp(0.0, 1.0), [r, g, b, a * state.alpha]))
-            .collect();
+        let at = |s: f64| (shading.start.0 + ux * s, shading.start.1 + uy * s);
+        let (a, b) = (at(s0), at(s1));
+        region.move_to(IDENTITY, a.0 + px, a.1 + py);
+        region.line_to(IDENTITY, b.0 + px, b.1 + py);
+        region.line_to(IDENTITY, b.0 - px, b.1 - py);
+        region.line_to(IDENTITY, a.0 - px, a.1 - py);
+        region.close();
         let source = Source::Gradient {
-            radial,
-            start,
-            end,
+            radial: None,
+            start: shading.start,
+            end: shading.end,
             stops,
             to_device: user_to_device,
         };
@@ -1195,6 +1476,7 @@ pub(crate) fn draw_shading(context: CFTypeRef, shading: Shading) {
             sk::FillRule::Winding,
             transform,
             clip,
+            state.plus_darker,
         );
         touched(&skia, transform, 1.0, pixmap.width(), pixmap.height())
     });
@@ -1336,5 +1618,91 @@ mod tests {
             ..IDENTITY
         };
         assert_eq!(row_aligned_origin((3.3, 10.4), rotated, base), (3.3, 10.4));
+    }
+
+    #[test]
+    fn radial_location_honours_both_radii_and_extensions() {
+        let concentric = |distance, extend| {
+            radial_location((distance, 0.0), (0.0, 0.0), (0.0, 0.0), (2.0, 6.0), extend)
+        };
+        assert_eq!(concentric(4.0, (false, false)), Some(0.5));
+        assert_eq!(concentric(1.0, (false, false)), None);
+        assert_eq!(concentric(1.0, (true, false)), Some(0.0));
+        assert_eq!(concentric(8.0, (false, false)), None);
+        assert_eq!(concentric(8.0, (false, true)), Some(1.0));
+    }
+
+    #[test]
+    fn radial_location_uses_the_last_valid_interpolated_circle() {
+        // The point is on the t=1/2 circle of a nested, off-centre family;
+        // the other algebraic root has a negative radius and is discarded.
+        let nested = radial_location(
+            (1.0, 3.0),
+            (0.0, 0.0),
+            (2.0, 0.0),
+            (1.0, 5.0),
+            (false, false),
+        );
+        assert!(nested.is_some_and(|at| (at - 0.5).abs() < 1e-12));
+
+        // Equal radii with moving centres are the cylindrical case that the
+        // previous point-to-circle approximation could not represent.
+        let cylindrical = radial_location(
+            (2.0, 1.0),
+            (0.0, 0.0),
+            (4.0, 0.0),
+            (1.0, 1.0),
+            (false, false),
+        );
+        assert!(cylindrical.is_some_and(|at| (at - 0.5).abs() < 1e-12));
+    }
+
+    #[test]
+    fn radial_location_falls_back_to_the_smaller_allowed_root() {
+        // This point lies on two circles. The later circle is beyond the end
+        // and is ignored without extension, leaving the earlier circle.
+        let point = (8.0, 0.0);
+        let unextended =
+            radial_location(point, (0.0, 0.0), (10.0, 0.0), (1.0, 5.0), (false, false));
+        assert!(unextended.is_some_and(|at| (at - 0.5).abs() < 1e-12));
+        assert_eq!(
+            radial_location(point, (0.0, 0.0), (10.0, 0.0), (1.0, 5.0), (false, true),),
+            Some(1.0)
+        );
+    }
+
+    #[test]
+    fn radial_raster_draws_an_off_centre_nonzero_inner_circle() {
+        let frame = Frame {
+            base: IDENTITY,
+            width: 7,
+            height: 7,
+            swap: false,
+            scale: 1.0,
+        };
+        let shading = Shading {
+            radial: Some((1.0, 5.0)),
+            start: (0.5, 0.5),
+            end: (2.5, 0.5),
+            extend: (false, false),
+            stops: vec![(0.0, [1.0, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, 1.0, 1.0])],
+        };
+        let (pixels, mask) = radial_raster(
+            &frame,
+            IDENTITY,
+            &shading,
+            (1.0, 5.0),
+            &shading.stops,
+            false,
+        )
+        .expect("radial raster");
+        // Pixel centre (1.5, 3.5) lies on the t=1/2 interpolated circle:
+        // centre (1.5, .5), radius 3.
+        let pixel = pixels.pixel(1, 3).expect("in bounds");
+        assert_eq!(mask.data()[3 * 7 + 1], 255);
+        assert!((i16::from(pixel.red()) - 128).abs() <= 1);
+        assert_eq!(pixel.green(), 0);
+        assert!((i16::from(pixel.blue()) - 128).abs() <= 1);
+        assert_eq!(pixel.alpha(), 255);
     }
 }

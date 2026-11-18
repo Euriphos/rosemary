@@ -9,6 +9,7 @@ license.workspace = true
 exports.workspace = true
 corefoundation.workspace = true
 foundation.workspace = true
+objc.workspace = true
 chrome.workspace = true
 prefix.workspace = true
 owned_ttf_parser.workspace = true
