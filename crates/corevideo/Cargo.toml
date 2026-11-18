@@ -10,6 +10,7 @@ exports.workspace = true
 corefoundation.workspace = true
 darwin.workspace = true
 objc.workspace = true
+iosurface.workspace = true
 sdl3.workspace = true
 
 [dev-dependencies]

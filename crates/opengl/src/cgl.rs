@@ -58,7 +58,7 @@ mod property {
 /// Apple's own hardware IDs reports. Naming a real one - an AMD or Intel ID -
 /// would be telling the program which GPU family this is, and it is not one of
 /// the four Apple ever shipped.
-const GENERIC_FLOAT_ID: i32 = 0x0002_0400;
+const GENERIC_FLOAT_ID: i32 = appkit::opengl::GENERIC_FLOAT_RENDERER_ID;
 
 /// `kCGLRPBufferModes`: single and double buffered, and stereo is not offered.
 const MONOSCOPIC_BIT: i32 = 1;
@@ -314,6 +314,7 @@ exports::exports! {
     functions {
         "CGLChoosePixelFormat" => context::CGLChoosePixelFormat,
         "CGLDestroyPixelFormat" => context::CGLDestroyPixelFormat,
+        "CGLReleasePixelFormat" => context::CGLReleasePixelFormat,
         "CGLCreateContext" => context::CGLCreateContext,
         "CGLDestroyContext" => context::CGLDestroyContext,
         "CGLReleaseContext" => context::CGLReleaseContext,
@@ -323,15 +324,21 @@ exports::exports! {
         "CGLGetVersion" => context::CGLGetVersion,
         "CGLEnable" => context::CGLEnable,
         "CGLDisable" => context::CGLDisable,
+        "CGLIsEnabled" => context::CGLIsEnabled,
         "CGLGetParameter" => context::CGLGetParameter,
         "CGLSetParameter" => context::CGLSetParameter,
+        "CGLGetVirtualScreen" => context::CGLGetVirtualScreen,
+        "CGLSetVirtualScreen" => context::CGLSetVirtualScreen,
+        "CGLDescribePixelFormat" => context::CGLDescribePixelFormat,
         "CGLSetCurrentContext" => context::CGLSetCurrentContext,
         "CGLGetCurrentContext" => context::CGLGetCurrentContext,
         "CGLFlushDrawable" => context::CGLFlushDrawable,
         "CGLClearDrawable" => context::CGLClearDrawable,
+        "CGLUpdateContext" => context::CGLUpdateContext,
         "CGLLockContext" => context::CGLLockContext,
         "CGLUnlockContext" => context::CGLUnlockContext,
         "CGLGetShareGroup" => context::CGLGetShareGroup,
+        "CGLTexImageIOSurface2D" => context::CGLTexImageIOSurface2D,
         "CGLQueryRendererInfo" => CGLQueryRendererInfo,
         "CGLDescribeRenderer" => CGLDescribeRenderer,
         "CGLDestroyRendererInfo" => CGLDestroyRendererInfo,

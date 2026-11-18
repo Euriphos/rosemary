@@ -70,21 +70,74 @@ fn a_surface_without_a_size_is_not_made() {
 }
 
 #[test]
-fn a_planar_surface_is_refused() {
+fn a_planar_surface_preserves_each_plane_layout() {
     corefoundation::bootstrap();
-    let planes = corefoundation::collections::new_array(&[], Policy::from_type_callbacks(), false);
+    let plane = |width, height, element, row, offset, size| {
+        let pairs = [
+            (PLANE_WIDTH, width),
+            (PLANE_HEIGHT, height),
+            (PLANE_BYTES_PER_ELEMENT, element),
+            (PLANE_BYTES_PER_ROW, row),
+            (PLANE_OFFSET, offset),
+            (PLANE_SIZE, size),
+        ];
+        let pairs: Vec<_> = pairs
+            .into_iter()
+            .map(|(name, value)| (key(name), new_number(Number::Integer(value))))
+            .collect();
+        new_dictionary(
+            &pairs,
+            Policy::from_key_callbacks(),
+            Policy::from_type_callbacks(),
+            false,
+        )
+    };
+    let first = plane(7, 5, 1, 64, 0, 320);
+    let second = plane(4, 3, 2, 64, 320, 192);
+    let planes = corefoundation::collections::new_array(
+        &[first, second],
+        Policy::from_type_callbacks(),
+        false,
+    );
     let options = new_dictionary(
         &[
-            (key(WIDTH), new_number(Number::Integer(4))),
-            (key(HEIGHT), new_number(Number::Integer(4))),
+            (key(WIDTH), new_number(Number::Integer(7))),
+            (key(HEIGHT), new_number(Number::Integer(5))),
+            (
+                key(PIXEL_FORMAT),
+                new_number(Number::Integer(i64::from(u32::from_be_bytes(*b"420v")))),
+            ),
             (key(PLANE_INFO), planes),
         ],
         Policy::from_key_callbacks(),
         Policy::from_type_callbacks(),
         false,
     );
-    // SAFETY: a dictionary.
-    assert!(unsafe { IOSurfaceCreate(options) }.is_null());
+    // SAFETY: a complete planar property dictionary.
+    let surface = unsafe { IOSurfaceCreate(options) };
+    assert!(!surface.is_null());
+    // SAFETY: a live surface this test owns.
+    unsafe {
+        assert_eq!(IOSurfaceGetPlaneCount(surface), 2);
+        assert_eq!(IOSurfaceGetWidthOfPlane(surface, 0), 7);
+        assert_eq!(IOSurfaceGetHeightOfPlane(surface, 0), 5);
+        assert_eq!(IOSurfaceGetBytesPerRowOfPlane(surface, 0), 64);
+        assert_eq!(IOSurfaceGetBytesPerElementOfPlane(surface, 0), 1);
+        assert_eq!(IOSurfaceGetWidthOfPlane(surface, 1), 4);
+        assert_eq!(IOSurfaceGetHeightOfPlane(surface, 1), 3);
+        assert_eq!(IOSurfaceGetBytesPerElementOfPlane(surface, 1), 2);
+        assert_eq!(IOSurfaceGetOffsetOfPlane(surface, 1), 320);
+        assert_eq!(IOSurfaceGetSizeOfPlane(surface, 1), 192);
+        assert_eq!(
+            IOSurfaceGetBaseAddressOfPlane(surface, 1) as usize
+                - IOSurfaceGetBaseAddress(surface) as usize,
+            320
+        );
+        assert_eq!(IOSurfaceGetWidthOfPlane(surface, 2), 0);
+        assert!(IOSurfaceGetBaseAddressOfPlane(surface, 2).is_null());
+        assert!(pixels(surface).is_none());
+        corefoundation::api::CFRelease(surface);
+    }
 }
 
 #[test]
@@ -165,11 +218,86 @@ fn a_surface_is_found_by_its_id_until_it_goes() {
         let id = IOSurfaceGetID(surface);
         assert_ne!(id, 0);
         let found = IOSurfaceLookup(id);
-        assert_eq!(found, surface);
-        corefoundation::api::CFRelease(found);
+        assert!(!found.is_null());
+        assert_ne!(found, surface);
+        assert!(same_backing(found, surface));
         corefoundation::api::CFRelease(surface);
+        assert_eq!(IOSurfaceGetID(found), id);
+        corefoundation::api::CFRelease(found);
         assert!(IOSurfaceLookup(id).is_null());
     }
+}
+
+#[test]
+fn mach_port_lookup_keeps_local_state_while_the_creator_is_released() {
+    let surface = bgra(2, 1);
+    let port = unsafe { IOSurfaceCreateMachPort(surface) };
+    assert_ne!(port, darwin::mach::space::MACH_PORT_NULL);
+    let other = unsafe { IOSurfaceLookupFromMachPort(port) };
+    let id = unsafe { IOSurfaceGetID(surface) };
+    assert_ne!(other, surface);
+    assert!(unsafe { same_backing(other, surface) });
+    unsafe { corefoundation::api::CFRelease(other) };
+
+    let start = std::sync::Barrier::new(2);
+    let received = std::thread::scope(|threads| {
+        let reader = threads.spawn(|| {
+            start.wait();
+            for _ in 0..32 {
+                let lookup = unsafe { IOSurfaceLookupFromMachPort(port) };
+                assert_eq!(unsafe { IOSurfaceGetID(lookup) }, id);
+                unsafe { corefoundation::api::CFRelease(lookup) };
+            }
+            (unsafe { IOSurfaceLookupFromMachPort(port) }) as usize
+        });
+        start.wait();
+        unsafe { corefoundation::api::CFRelease(surface) };
+        reader.join().unwrap() as CFTypeRef
+    });
+    let found = unsafe { IOSurfaceLookup(id) };
+    assert!(unsafe { same_backing(found, received) });
+    unsafe {
+        corefoundation::api::CFRelease(found);
+        corefoundation::api::CFRelease(received);
+    }
+    assert!(unsafe { IOSurfaceLookup(id) }.is_null());
+    assert_eq!(
+        darwin::mach::space::mach_port_deallocate(darwin::mach::space::TASK_SELF, port),
+        0
+    );
+}
+
+#[test]
+fn mach_port_reconstructs_the_same_shared_backing_after_the_creator_is_released() {
+    let surface = bgra(2, 1);
+    let id = unsafe { IOSurfaceGetID(surface) };
+    unsafe {
+        assert_eq!(IOSurfaceLock(surface, 0, std::ptr::null_mut()), SUCCESS);
+        (IOSurfaceGetBaseAddress(surface) as *mut u8).write(0x5a);
+        assert_eq!(IOSurfaceUnlock(surface, 0, std::ptr::null_mut()), SUCCESS);
+    }
+    let port = unsafe { IOSurfaceCreateMachPort(surface) };
+    assert_ne!(port, darwin::mach::space::MACH_PORT_NULL);
+    unsafe { corefoundation::api::CFRelease(surface) };
+
+    let received = unsafe { IOSurfaceLookupFromMachPort(port) };
+    assert!(!received.is_null());
+    assert_eq!(unsafe { IOSurfaceGetID(received) }, id);
+    assert_eq!(unsafe { IOSurfaceGetSeed(received) }, 1);
+    assert_eq!(
+        unsafe { *(IOSurfaceGetBaseAddress(received) as *const u8) },
+        0x5a
+    );
+    assert_eq!(
+        darwin::mach::space::mach_port_deallocate(darwin::mach::space::TASK_SELF, port),
+        0
+    );
+    // The mapped surface owns a descriptor independently of the port.
+    assert_eq!(
+        unsafe { *(IOSurfaceGetBaseAddress(received) as *const u8) },
+        0x5a
+    );
+    unsafe { corefoundation::api::CFRelease(received) };
 }
 
 #[test]
@@ -292,7 +420,8 @@ fn seed_wrap_does_not_reuse_an_old_snapshot() {
     let before = unsafe { snapshot(surface, None).unwrap() };
     state(surface)
         .unwrap()
-        .seed
+        .backing
+        .seed()
         .store(u32::MAX, Ordering::Release);
     publish_pixels(surface, 2);
     assert_eq!(unsafe { IOSurfaceGetSeed(surface) }, 0);
@@ -399,6 +528,58 @@ fn oversized_surface_still_tracks_publications_without_owned_bytes() {
 }
 
 #[test]
+fn gpu_plane_publication_moves_content_revision_but_not_cpu_seed() {
+    let surface = bgra(2, 2);
+    let before = content_revision(surface).unwrap();
+    let rows = vec![7_u8; 16];
+
+    // SAFETY: a live two-row surface with eight visible bytes per row.
+    let written = unsafe { publish_gpu_plane_rows(surface, 0, 8, 2, &rows).unwrap() };
+    assert!(!content_revision_is_current(surface, &before));
+    assert!(content_revision_is_current(surface, &written));
+    assert_eq!(unsafe { IOSurfaceGetSeed(surface) }, 0);
+
+    // SAFETY: the same retained surface and checked plane dimensions.
+    let copied = unsafe { copy_plane_rows(surface, 0, 8, 2).unwrap() };
+    assert_eq!(copied.bytes, rows);
+    assert!(content_revision_is_current(surface, &copied.revision));
+
+    // Publishing identical GPU bytes is not a new content revision.
+    let same = unsafe { publish_gpu_plane_rows(surface, 0, 8, 2, &rows).unwrap() };
+    assert!(content_revision_is_current(surface, &written));
+    assert!(content_revision_is_current(surface, &same));
+
+    unsafe { corefoundation::api::CFRelease(surface) };
+}
+
+#[test]
+fn plane_row_transfer_rejects_out_of_bounds_and_active_cpu_writers() {
+    let surface = bgra(2, 2);
+    assert_eq!(
+        unsafe { copy_plane_rows(surface, 0, ROW_ALIGNMENT + 1, 2) }.err(),
+        Some(SnapshotError::Unsupported)
+    );
+    assert_eq!(
+        unsafe { copy_plane_rows(surface, 1, 8, 2) }.err(),
+        Some(SnapshotError::Unsupported)
+    );
+
+    unsafe { IOSurfaceLock(surface, 0, std::ptr::null_mut()) };
+    assert_eq!(
+        unsafe { copy_plane_rows(surface, 0, 8, 2) }.err(),
+        Some(SnapshotError::Busy)
+    );
+    assert_eq!(
+        unsafe { publish_gpu_plane_rows(surface, 0, 8, 2, &[0; 16]) }.err(),
+        Some(SnapshotError::Busy)
+    );
+    unsafe {
+        IOSurfaceUnlock(surface, 0, std::ptr::null_mut());
+        corefoundation::api::CFRelease(surface);
+    }
+}
+
+#[test]
 fn read_only_locks_do_not_hold_back_a_snapshot() {
     let surface = bgra(2, 1);
     publish_pixels(surface, 5);
@@ -460,4 +641,51 @@ fn the_cached_image_goes_with_its_last_holder() {
     let again = unsafe { snapshot(surface, None).unwrap() };
     assert_eq!(again.bytes()[..4], [8; 4]);
     unsafe { corefoundation::api::CFRelease(surface) };
+}
+
+#[test]
+fn mach_port_gpu_publications_reuse_snapshots_until_cpu_base_address_is_exposed() {
+    let producer = bgra(2, 1);
+    let other = bgra(2, 1);
+    unsafe {
+        assert!(
+            publish_gpu_plane_rows(producer, 0, 8, 1, &[10, 20, 30, 255, 40, 50, 60, 255]).is_ok()
+        );
+        assert!(publish_gpu_plane_rows(other, 0, 8, 1, &[99; 8]).is_ok());
+
+        let port1 = IOSurfaceCreateMachPort(producer);
+        let port2 = IOSurfaceCreateMachPort(producer);
+        corefoundation::api::CFRelease(producer);
+
+        let consumer1 = IOSurfaceLookupFromMachPort(port1);
+        assert_eq!(
+            darwin::mach::space::mach_port_deallocate(darwin::mach::space::TASK_SELF, port1),
+            0
+        );
+        let first = snapshot_revalidated(consumer1, None).unwrap();
+        let first_ptr = Arc::as_ptr(&first.bytes);
+        let other_snap = snapshot_revalidated(other, None).unwrap();
+        corefoundation::api::CFRelease(consumer1);
+
+        // Even after consumer1 is deallocated (dropping its Backing entry) and
+        // replaced by another surface's snapshot as `previous`, a fresh Mach-port
+        // lookup of the unchanged GPU publication reuses the exact Arc<[u8]>.
+        let consumer2 = IOSurfaceLookupFromMachPort(port2);
+        assert_eq!(
+            darwin::mach::space::mach_port_deallocate(darwin::mach::space::TASK_SELF, port2),
+            0
+        );
+        let second = snapshot_revalidated(consumer2, Some(&other_snap)).unwrap();
+        assert_eq!(Arc::as_ptr(&second.bytes), first_ptr);
+
+        // Once any handle exposes IOSurfaceGetBaseAddress, unannounced writes
+        // are revalidated again.
+        (IOSurfaceGetBaseAddress(consumer2) as *mut u8).write(77);
+        let third = snapshot_revalidated(consumer2, Some(&second)).unwrap();
+        assert_ne!(Arc::as_ptr(&third.bytes), first_ptr);
+        assert_eq!(third.bytes()[0], 77);
+
+        corefoundation::api::CFRelease(consumer2);
+        corefoundation::api::CFRelease(other);
+    }
 }

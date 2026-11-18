@@ -9,6 +9,23 @@ use static_init::dynamic;
 
 use crate::define::{class_methods, methods};
 
+#[path = "opengl_iosurface.rs"]
+mod opengl_iosurface;
+
+pub use opengl_iosurface::{
+    CGLTexImageIOSurface2D,
+    framebuffer_attachment_replaced as iosurface_framebuffer_attachment_replaced,
+    framebuffer_bound as iosurface_framebuffer_bound,
+    framebuffer_drawn as iosurface_framebuffer_drawn,
+    framebuffer_texture as iosurface_framebuffer_texture,
+    framebuffer_texture_2d as iosurface_framebuffer_texture_2d,
+    framebuffers_deleted as iosurface_framebuffers_deleted,
+    texture_bound as iosurface_texture_bound, texture_modified as iosurface_texture_modified,
+    texture_respecified as iosurface_texture_respecified,
+    textures_deleted as iosurface_textures_deleted, textures_flushed as iosurface_textures_flushed,
+    textures_synced as iosurface_textures_synced,
+};
+
 #[repr(C)]
 pub struct PixelFormat {
     isa: *const c_void,
@@ -88,6 +105,10 @@ struct Shared {
     siblings: Vec<(std::thread::ThreadId, sdl3::GlContext)>,
     /// Deferred until this context is current on the calling thread.
     swap_interval: Option<i32>,
+    /// CGL parameters whose values this backend owns rather than the driver.
+    parameters: std::collections::HashMap<u32, [i32; 4]>,
+    /// CGL context-enable values explicitly changed by the guest.
+    enabled: std::collections::HashMap<u32, bool>,
 }
 
 /// How many contexts have `wanted` set, so the idle hook can skip its lock
@@ -112,6 +133,8 @@ impl Shared {
 
 pub const PIXEL_FORMAT_INSTANCE_SIZE: usize = size_of::<PixelFormat>();
 pub const CONTEXT_INSTANCE_SIZE: usize = size_of::<Context>();
+/// The synthetic renderer ID shared with OpenGL.framework's renderer query.
+pub const GENERIC_FLOAT_RENDERER_ID: i32 = 0x0002_0400;
 // `corefoundation::base::register` takes the complete instance size, not the
 // number of bytes a class adds. If this were just `OpenGLView`'s size,
 // `NSOpenGLView` would add no storage after the much larger `NSView`: these two
@@ -249,6 +272,13 @@ fn format_of<'a>(receiver: Id) -> &'a mut PixelFormat {
     unsafe { &mut *(receiver as *mut PixelFormat) }
 }
 
+/// A CGL pixel-format handle backed by this runtime's NSOpenGLPixelFormat.
+fn format_handle(handle: *mut c_void) -> Option<Id> {
+    let class = objc::class::lookup(c"NSOpenGLPixelFormat")?;
+    (!handle.is_null() && unsafe { corefoundation::base::is_kind_of(handle.cast_const(), class) })
+        .then(|| handle.cast())
+}
+
 /// `-[NSOpenGLPixelFormat CGLPixelFormatObj]`.
 ///
 /// CGL pixel formats are opaque handles. The AppKit object already owns the
@@ -332,20 +362,27 @@ unsafe extern "C" fn get_values(
              one virtual screen, so {screen} names no renderer"
         );
     }
-    // One renderer, so one virtual screen - see `opengl::cgl`. Answered here
-    // rather than from the list because it is a property of the machine and not
-    // of what the program asked for.
-    if attribute == attribute::VIRTUAL_SCREEN_COUNT {
-        // SAFETY: the caller states it is writable.
-        unsafe { *values = 1 };
-        return;
-    }
-    let Some(takes_value) = attribute::takes_value(attribute) else {
+    let Some(answer) = pixel_format_value(receiver, attribute) else {
         objc::fail!(
             "-[NSOpenGLPixelFormat getValues:forAttribute:forVirtualScreen:]: attribute \
              {attribute} is not one this runtime knows"
         );
     };
+    // SAFETY: the caller states it is writable.
+    unsafe { *values = answer };
+}
+
+/// One selected property of this runtime's sole virtual screen.
+///
+/// The SDL drawable is always a window backed by one accelerated, compliant
+/// renderer. Buffer sizes and optional capabilities are the requested values:
+/// SDL chooses from that request but does not expose its chosen pixel-format
+/// record before a context exists.
+fn pixel_format_value(receiver: Id, attribute: u32) -> Option<i32> {
+    if attribute == attribute::VIRTUAL_SCREEN_COUNT {
+        return Some(1);
+    }
+    let takes_value = attribute::takes_value(attribute)?;
     let list = match receiver.is_null() {
         true => None,
         // SAFETY: a pixel format this crate made; the pointer is its own.
@@ -372,8 +409,19 @@ unsafe extern "C" fn get_values(
             i += 1 + valued as usize;
         }
     }
-    // SAFETY: the caller states it is writable.
-    unsafe { *values = answer };
+    Some(match attribute {
+        attribute::RENDERER_ID => GENERIC_FLOAT_RENDERER_ID,
+        attribute::SINGLE_RENDERER
+        | attribute::NO_RECOVERY
+        | attribute::ACCELERATED
+        | attribute::ROBUST
+        | attribute::BACKING_STORE
+        | attribute::MP_SAFE
+        | attribute::WINDOW
+        | attribute::COMPLIANT => 1,
+        attribute::OFF_SCREEN | attribute::FULL_SCREEN | attribute::MULTI_SCREEN => 0,
+        _ => answer,
+    })
 }
 
 /// Apply the format's attributes to SDL, for the context about to be created.
@@ -1287,6 +1335,7 @@ pub fn release_for_other_threads() {
     BINDING.with(|binding| binding.0.set(std::ptr::null_mut()));
     state.owner = None;
     state.set_wanted(false);
+    opengl_iosurface::flush_thread_draw_state();
     CURRENT.set(std::ptr::null_mut());
     cell.released.notify_all();
 }
@@ -1323,6 +1372,7 @@ unsafe extern "C" fn make_current_context(receiver: Id, _sel: Sel) {
     if !lingering.is_null() && lingering != receiver {
         let_go(lingering);
     }
+    opengl_iosurface::flush_thread_draw_state();
     let previous = CURRENT.replace(std::ptr::null_mut());
     if !previous.is_null() && previous != receiver {
         let_go(previous);
@@ -1539,6 +1589,10 @@ mod context_enable {
                 | DISPLAY_LIST_OPTIMIZATION
         )
     }
+
+    pub fn default_value(value: u32) -> bool {
+        matches!(value, RASTERIZATION | STATE_VALIDATION)
+    }
 }
 
 mod context_parameter {
@@ -1555,6 +1609,7 @@ mod context_parameter {
     pub const CURRENT_RENDERER_ID: u32 = 309;
     pub const GPU_VERTEX_PROCESSING: u32 = 310;
     pub const GPU_FRAGMENT_PROCESSING: u32 = 311;
+    pub const HAS_DRAWABLE: u32 = 314;
 
     pub fn is_settable(value: u32) -> bool {
         matches!(
@@ -1575,11 +1630,22 @@ mod context_parameter {
     pub fn is_read_only(value: u32) -> bool {
         matches!(
             value,
-            CURRENT_RENDERER_ID | GPU_VERTEX_PROCESSING | GPU_FRAGMENT_PROCESSING
+            CURRENT_RENDERER_ID | GPU_VERTEX_PROCESSING | GPU_FRAGMENT_PROCESSING | HAS_DRAWABLE
         )
+    }
+
+    pub fn width(value: u32) -> Option<usize> {
+        Some(match value {
+            SWAP_RECTANGLE => 4,
+            CLIENT_STORAGE | SURFACE_BACKING_SIZE => 2,
+            value if is_settable(value) || is_read_only(value) => 1,
+            _ => return None,
+        })
     }
 }
 
+#[allow(non_upper_case_globals)]
+const kCGLBadAttribute: i32 = 10000;
 #[allow(non_upper_case_globals)]
 const kCGLBadEnumeration: i32 = 10010;
 #[allow(non_upper_case_globals)]
@@ -1590,23 +1656,28 @@ const kCGLBadValue: i32 = 10008;
 const kCGLBadPixelFormat: i32 = 10002;
 #[allow(non_upper_case_globals)]
 const kCGLBadContext: i32 = 10004;
+#[allow(non_upper_case_globals)]
+const kCGLBadDrawable: i32 = 10005;
 
 pub type CGLContextObj = *mut c_void;
 pub type CGLContextParameter = c_uint;
 pub type GLint = c_int;
 pub type CGLError = c_int;
 
-unsafe fn cgl_set(ctx: CGLContextObj, pname: u32, _enabled: bool) -> i32 {
-    if handle_in(ctx).is_some() {
-        if context_enable::is_known(pname) {
-            0
-        } else {
-            // `kCGLBadEnumeration`.
-            kCGLBadEnumeration
-        }
-    } else {
-        kCGLBadContext
+unsafe fn cgl_set(ctx: CGLContextObj, pname: u32, enabled: bool) -> i32 {
+    let Some(receiver) = handle_in(ctx) else {
+        return kCGLBadContext;
+    };
+    if !context_enable::is_known(pname) {
+        return kCGLBadEnumeration;
     }
+    shared_of(context_of(receiver))
+        .state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .enabled
+        .insert(pname, enabled);
+    0
 }
 
 /// `CGLError CGLEnable(CGLContextObj ctx, CGLContextEnable pname)`.
@@ -1621,13 +1692,99 @@ pub unsafe extern "C" fn CGLDisable(ctx: CGLContextObj, pname: CGLContextParamet
     unsafe { cgl_set(ctx, pname, false) }
 }
 
-// FIXME (ACCURACY): stub!
-pub unsafe extern "C" fn CGLGetParameter(
-    _ctx: CGLContextObj,
-    _pname: CGLContextParameter,
-    _params: *mut GLint,
+/// `CGLError CGLIsEnabled(CGLContextObj ctx, CGLContextEnable pname,
+/// GLint *enable)`.
+///
+/// # Safety
+///
+/// `enable` is null or writable for one `GLint`.
+pub unsafe extern "C" fn CGLIsEnabled(
+    ctx: CGLContextObj,
+    pname: CGLContextParameter,
+    enable: *mut GLint,
 ) -> CGLError {
-    kCGLBadEnumeration
+    if handle_in(ctx).is_none() {
+        return kCGLBadContext;
+    }
+    if enable.is_null() {
+        return kCGLBadAddress;
+    }
+    if !context_enable::is_known(pname) {
+        return kCGLBadEnumeration;
+    }
+    let mut value = 0;
+    let error = unsafe { CGLGetParameter(ctx, pname, &mut value) };
+    if error == 0 {
+        unsafe { *enable = (value != 0) as i32 };
+    }
+    error
+}
+
+/// `CGLError CGLGetParameter(CGLContextObj ctx, CGLContextParameter pname,
+/// GLint *params)`.
+///
+/// # Safety
+///
+/// `ctx` is a handle returned by this module and `params` has room for the
+/// parameter's documented value count.
+pub unsafe extern "C" fn CGLGetParameter(
+    ctx: CGLContextObj,
+    pname: CGLContextParameter,
+    params: *mut GLint,
+) -> CGLError {
+    let Some(receiver) = handle_in(ctx) else {
+        return kCGLBadContext;
+    };
+    if params.is_null() {
+        return kCGLBadAddress;
+    }
+    let width = match pname {
+        pname if context_enable::is_known(pname) => 1,
+        _ => match context_parameter::width(pname) {
+            Some(width) => width,
+            None => return kCGLBadEnumeration,
+        },
+    };
+    let cell = shared_of(context_of(receiver));
+    let state = cell.state.lock().unwrap_or_else(|error| error.into_inner());
+    let mut value = [0i32; 4];
+    match pname {
+        context_parameter::SWAP_INTERVAL => {
+            value[0] = state
+                .swap_interval
+                .unwrap_or_else(|| swap_interval().unwrap_or(0));
+        }
+        context_parameter::SURFACE_OPACITY => {
+            value = state
+                .parameters
+                .get(&pname)
+                .copied()
+                .unwrap_or([1, 0, 0, 0]);
+        }
+        context_parameter::CURRENT_RENDERER_ID => value[0] = GENERIC_FLOAT_RENDERER_ID,
+        context_parameter::GPU_VERTEX_PROCESSING | context_parameter::GPU_FRAGMENT_PROCESSING => {
+            value[0] = 1;
+        }
+        context_parameter::HAS_DRAWABLE => {
+            value[0] = (!context_of(receiver).view.is_null()) as i32;
+        }
+        pname if context_enable::is_known(pname) => {
+            value[0] = state
+                .enabled
+                .get(&pname)
+                .copied()
+                .unwrap_or_else(|| context_enable::default_value(pname))
+                as i32;
+        }
+        _ if context_parameter::is_settable(pname) => {
+            value = state.parameters.get(&pname).copied().unwrap_or_default();
+        }
+        _ => return kCGLBadEnumeration,
+    }
+    for (index, value) in value.into_iter().take(width).enumerate() {
+        unsafe { *params.add(index) = value };
+    }
+    0
 }
 
 /// `CGLError CGLSetParameter(CGLContextObj ctx, CGLContextParameter pname,
@@ -1655,6 +1812,19 @@ pub unsafe extern "C" fn CGLSetParameter(
         // promises a readable parameter array.
         let requested = unsafe { *params };
         return set_swap_interval(receiver, requested);
+    }
+    let width = context_parameter::width(pname).expect("every settable parameter has a width");
+    let mut value = [0i32; 4];
+    for (index, slot) in value.iter_mut().take(width).enumerate() {
+        unsafe { *slot = *params.add(index) };
+    }
+    if pname != context_parameter::RECLAIM_RESOURCES {
+        shared_of(context_of(receiver))
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .parameters
+            .insert(pname, value);
     }
     0
 }
@@ -1712,6 +1882,22 @@ pub unsafe extern "C" fn CGLClearDrawable(ctx: CGLContextObj) -> i32 {
         return 0;
     }
     kCGLBadContext
+}
+
+/// `CGLError CGLUpdateContext(CGLContextObj ctx)`.
+///
+/// Geometry changes are applied by the AppKit/SDL drawable owner as they occur;
+/// this validates that the context has such a drawable and completes the same
+/// update boundary.
+pub unsafe extern "C" fn CGLUpdateContext(ctx: CGLContextObj) -> i32 {
+    let Some(receiver) = handle_in(ctx) else {
+        return kCGLBadContext;
+    };
+    if context_of(receiver).view.is_null() {
+        return kCGLBadDrawable;
+    }
+    unsafe { update(receiver, objc::sel::get("update")) };
+    0
 }
 
 /// The lock `CGLLockContext` takes, one per context.
@@ -1806,6 +1992,60 @@ pub unsafe extern "C" fn CGLGetShareGroup(ctx: CGLContextObj) -> *mut c_void {
     handle_in(ctx).map_or(std::ptr::null_mut(), |receiver| share_root(receiver).cast())
 }
 
+/// `CGLError CGLGetVirtualScreen(CGLContextObj ctx, GLint *screen)`.
+///
+/// # Safety
+///
+/// `screen` is writable when `ctx` is valid.
+pub unsafe extern "C" fn CGLGetVirtualScreen(ctx: CGLContextObj, screen: *mut i32) -> i32 {
+    if handle_in(ctx).is_none() {
+        return kCGLBadContext;
+    }
+    // This backend publishes one renderer and therefore one virtual screen.
+    unsafe { *screen = 0 };
+    0
+}
+
+/// `CGLError CGLSetVirtualScreen(CGLContextObj ctx, GLint screen)`.
+pub unsafe extern "C" fn CGLSetVirtualScreen(ctx: CGLContextObj, screen: i32) -> i32 {
+    if handle_in(ctx).is_none() {
+        return kCGLBadContext;
+    }
+    match screen {
+        0 => 0,
+        _ => kCGLBadValue,
+    }
+}
+
+/// `CGLError CGLDescribePixelFormat(CGLPixelFormatObj pix, GLint pix_num,
+/// CGLPixelFormatAttribute attrib, GLint *value)`.
+///
+/// # Safety
+///
+/// `value` is writable when `pix` is valid and `pix_num` names its sole virtual
+/// screen.
+pub unsafe extern "C" fn CGLDescribePixelFormat(
+    pix: *mut c_void,
+    pix_num: i32,
+    attribute: u32,
+    value: *mut i32,
+) -> i32 {
+    let Some(format) = format_handle(pix) else {
+        return kCGLBadPixelFormat;
+    };
+    if pix_num != 0 {
+        return kCGLBadValue;
+    }
+    if value.is_null() {
+        return kCGLBadAddress;
+    }
+    let Some(answer) = pixel_format_value(format, attribute) else {
+        return kCGLBadAttribute;
+    };
+    unsafe { *value = answer };
+    0
+}
+
 /// `CGLError CGLChoosePixelFormat(const CGLPixelFormatAttribute *attribs,
 /// CGLPixelFormatObj *pix, GLint *npix)`.
 ///
@@ -1844,11 +2084,23 @@ pub unsafe extern "C" fn CGLChoosePixelFormat(
 
 /// `CGLError CGLDestroyPixelFormat(CGLPixelFormatObj)`.
 pub unsafe extern "C" fn CGLDestroyPixelFormat(pix: *mut c_void) -> i32 {
-    if pix.is_null() {
+    let Some(format) = format_handle(pix) else {
         return kCGLBadPixelFormat;
-    }
-    objc::arc::release(pix.cast());
+    };
+    objc::arc::release(format);
     0
+}
+
+/// `void CGLReleasePixelFormat(CGLPixelFormatObj)`.
+///
+/// Apple's release entry point accepts null and otherwise drops the same
+/// reference that `CGLDestroyPixelFormat` owns. A CGL pixel-format handle is
+/// the backing `NSOpenGLPixelFormat` in this runtime, so Objective-C ARC is the
+/// single owner of that lifetime here as well.
+pub unsafe extern "C" fn CGLReleasePixelFormat(pix: *mut c_void) {
+    if !pix.is_null() {
+        objc::arc::release(pix.cast());
+    }
 }
 
 /// `CGLError CGLCreateContext(CGLPixelFormatObj, CGLContextObj share, CGLContextObj *)`.
@@ -1865,9 +2117,9 @@ pub unsafe extern "C" fn CGLCreateContext(
     share: CGLContextObj,
     ctx: *mut CGLContextObj,
 ) -> i32 {
-    if pix.is_null() {
+    let Some(format) = format_handle(pix) else {
         return kCGLBadPixelFormat;
-    }
+    };
     if ctx.is_null() {
         return kCGLBadValue;
     }
@@ -1878,7 +2130,7 @@ pub unsafe extern "C" fn CGLCreateContext(
         init_with_format(
             context,
             objc::sel::get("initWithFormat:shareContext:"),
-            pix.cast(),
+            format,
             handle_in(share).unwrap_or(std::ptr::null_mut()),
         )
     };
@@ -1893,11 +2145,37 @@ pub unsafe extern "C" fn CGLDestroyContext(ctx: CGLContextObj) -> i32 {
     let Some(receiver) = handle_in(ctx) else {
         return kCGLBadContext;
     };
-    if let Some(live) = HANDLES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        live.remove(&(ctx as usize));
+    // Native CGL destroys the drawable, then delegates ownership to the same
+    // release path as CGLReleaseContext.
+    let error = unsafe { CGLClearDrawable(ctx) };
+    release_context(ctx, receiver);
+    error
+}
+
+/// Drop one CGL reference, clearing a last current/lingering binding before
+/// its object can be finalized.
+fn release_context(ctx: CGLContextObj, receiver: Id) {
+    if objc::arc::retain_count(receiver) == 1 {
+        let current = CURRENT.get() == receiver;
+        let lingering = LINGERING.get() == receiver;
+        if current {
+            CURRENT.set(std::ptr::null_mut());
+        }
+        if lingering {
+            LINGERING.set(std::ptr::null_mut());
+        }
+        if current || lingering {
+            let_go(receiver);
+        }
+        if let Some(live) = HANDLES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            live.remove(&(ctx as usize));
+        }
+        opengl_iosurface::release_context(receiver as usize);
+        if context_of(receiver).share.is_null() {
+            opengl_iosurface::release_group(receiver as usize);
+        }
     }
     objc::arc::release(receiver);
-    0
 }
 
 /// `void CGLReleaseContext(CGLContextObj)`.
@@ -1908,7 +2186,7 @@ pub unsafe extern "C" fn CGLDestroyContext(ctx: CGLContextObj) -> i32 {
 /// the wrapper holding it, as on a Mac.
 pub unsafe extern "C" fn CGLReleaseContext(ctx: CGLContextObj) {
     if let Some(receiver) = handle_in(ctx) {
-        objc::arc::release(receiver);
+        release_context(ctx, receiver);
     }
 }
 
@@ -1983,6 +2261,7 @@ unsafe extern "C" fn current_context(_class: Id, _sel: Sel) -> Id {
 /// whichever thread asks next, rather than leaving every later thread on a
 /// sibling of a context nobody holds.
 unsafe extern "C" fn clear_current_context(_class: Id, _sel: Sel) {
+    opengl_iosurface::flush_thread_draw_state();
     let receiver = CURRENT.replace(std::ptr::null_mut());
     if receiver.is_null() {
         if LINGERING.get().is_null() && !sdl3::video::gl_current_context().is_null() {
@@ -2030,8 +2309,9 @@ fn double_buffered(format: Id) -> bool {
 /// `-flushBuffer`. Here every window surface has a back buffer, and on Wayland
 /// one that is never swapped is never even mapped.
 ///
-/// FIXME (ACCURACY): the back buffer is undefined after the swap, so a program
-/// that adds to its previous frame rather than redrawing it loses that frame.
+/// The host back buffer is undefined after a swap. [`chrome_blit::swap_preserving`]
+/// copies the completed frame across that boundary so incremental drawing sees
+/// the same contents a native single-buffered front buffer retains.
 pub fn present_single_buffered() {
     let receiver = CURRENT.get();
     if receiver.is_null() || double_buffered(context_of(receiver).format) {
@@ -2044,7 +2324,10 @@ pub fn present_single_buffered() {
 /// `-flushBuffer`: the swap that puts a frame on the screen.
 unsafe extern "C" fn flush_buffer(receiver: Id, _sel: Sel) {
     restore_current_drawable(receiver);
-    let window = drawable(context_of(receiver));
+    let (window, drawable_object, format) = {
+        let context = context_of(receiver);
+        (drawable(context), drawable_window(context), context.format)
+    };
     if !window.is_null() {
         // A fullscreen resize may happen while the context remains current.
         // Preserve explicit guest viewports; update only an auto-fitted one.
@@ -2057,9 +2340,13 @@ unsafe extern "C" fn flush_buffer(receiver: Id, _sel: Sel) {
         }
         chrome_blit::draw(window);
         if sdl3::video::gl_current_window() == window {
-            chrome_blit::mask_outside_logical_frame(drawable_window(context_of(receiver)), window);
+            chrome_blit::mask_outside_logical_frame(drawable_object, window);
         }
-        sdl3::video::swap_window(window);
+        if double_buffered(format) {
+            sdl3::video::swap_window(window);
+        } else {
+            chrome_blit::swap_preserving(window);
+        }
     }
 }
 
@@ -2236,6 +2523,7 @@ mod chrome_blit {
     const COLOR_CLEAR_VALUE: u32 = 0x0C22;
     const COLOR_WRITEMASK: u32 = 0x0C23;
     const RASTERIZER_DISCARD: u32 = 0x8C89;
+    const READ_BUFFER: u32 = 0x0C02;
     const DRAW_BUFFER: u32 = 0x0C01;
     const DOUBLEBUFFER: u32 = 0x0C32;
     const BACK: u32 = 0x0405;
@@ -2264,6 +2552,7 @@ mod chrome_blit {
         ClearColor: unsafe extern "C" fn(f32, f32, f32, f32),
         Clear: unsafe extern "C" fn(u32),
         Scissor: unsafe extern "C" fn(i32, i32, i32, i32),
+        ReadBuffer: unsafe extern "C" fn(u32),
         DrawBuffer: unsafe extern "C" fn(u32),
     }
 
@@ -2297,6 +2586,7 @@ mod chrome_blit {
                 ClearColor: get(c"glClearColor")?,
                 Clear: get(c"glClear")?,
                 Scissor: get(c"glScissor")?,
+                ReadBuffer: get(c"glReadBuffer")?,
                 DrawBuffer: get(c"glDrawBuffer")?,
             })
         }
@@ -2314,6 +2604,19 @@ mod chrome_blit {
 
     thread_local! {
         static CACHED: RefCell<Vec<Cached>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// A copy of a single-buffered context's completed frame, kept so the new
+    /// host back buffer can begin with those same pixels after SDL swaps it.
+    struct Preserved {
+        context: usize,
+        texture: u32,
+        framebuffer: u32,
+        size: (i32, i32),
+    }
+
+    thread_local! {
+        static PRESERVED: RefCell<Vec<Preserved>> = const { RefCell::new(Vec::new()) };
     }
 
     const VIEWPORT: u32 = 0x0BA2;
@@ -2619,6 +2922,154 @@ mod chrome_blit {
         }
     }
 
+    /// Present a guest single buffer through SDL's swap boundary and seed the
+    /// replacement back buffer with the frame that was just displayed.
+    pub(super) fn swap_preserving(window: sdl3::Window) {
+        let context = sdl3::video::gl_current_context();
+        if context.is_null() {
+            sdl3::video::swap_window(window);
+            return;
+        }
+        let Some((width, height)) = sdl3::video::window_size_in_pixels(window) else {
+            sdl3::video::swap_window(window);
+            return;
+        };
+        static GL: std::sync::OnceLock<Option<Gl>> = std::sync::OnceLock::new();
+        let Some(gl) = GL.get_or_init(Gl::load) else {
+            sdl3::video::swap_window(window);
+            return;
+        };
+        // SAFETY: this function is called with `context` current. It restores
+        // every binding and capability it changes before returning.
+        unsafe {
+            let get = |name| {
+                let mut value = 0;
+                (gl.GetIntegerv)(name, &mut value);
+                value
+            };
+            let read = get(READ_FRAMEBUFFER_BINDING);
+            let draw = get(DRAW_FRAMEBUFFER_BINDING);
+            let read_buffer = get(READ_BUFFER);
+            let draw_buffer = get(DRAW_BUFFER);
+            let texture = get(TEXTURE_BINDING_2D);
+            let unpack_buffer = get(PIXEL_UNPACK_BUFFER_BINDING);
+            let scissor = (gl.IsEnabled)(SCISSOR_TEST) != 0;
+            let srgb = (gl.IsEnabled)(FRAMEBUFFER_SRGB) != 0;
+            let double = get(DOUBLEBUFFER) != 0;
+            let default_buffer = if double { BACK } else { FRONT };
+
+            let (framebuffer, ready) = PRESERVED.with(|preserved| {
+                let mut preserved = preserved.borrow_mut();
+                let at = match preserved
+                    .iter()
+                    .position(|entry| entry.context == context as usize)
+                {
+                    Some(at) => at,
+                    None => {
+                        let (mut texture, mut framebuffer) = (0, 0);
+                        (gl.GenTextures)(1, &mut texture);
+                        (gl.GenFramebuffers)(1, &mut framebuffer);
+                        preserved.push(Preserved {
+                            context: context as usize,
+                            texture,
+                            framebuffer,
+                            size: (0, 0),
+                        });
+                        preserved.len() - 1
+                    }
+                };
+                let entry = &mut preserved[at];
+                (gl.BindTexture)(TEXTURE_2D, entry.texture);
+                (gl.BindBuffer)(PIXEL_UNPACK_BUFFER, 0);
+                (gl.BindFramebuffer)(DRAW_FRAMEBUFFER, entry.framebuffer);
+                if entry.size != (width, height) {
+                    (gl.TexParameteri)(TEXTURE_2D, TEXTURE_MIN_FILTER, NEAREST);
+                    (gl.TexParameteri)(TEXTURE_2D, TEXTURE_MAG_FILTER, NEAREST);
+                    (gl.TexImage2D)(
+                        TEXTURE_2D,
+                        0,
+                        RGBA8,
+                        width,
+                        height,
+                        0,
+                        BGRA,
+                        UNSIGNED_BYTE,
+                        std::ptr::null(),
+                    );
+                    (gl.FramebufferTexture2D)(
+                        DRAW_FRAMEBUFFER,
+                        COLOR_ATTACHMENT0,
+                        TEXTURE_2D,
+                        entry.texture,
+                        0,
+                    );
+                    entry.size = (width, height);
+                }
+                let ready = (gl.CheckFramebufferStatus)(DRAW_FRAMEBUFFER) == FRAMEBUFFER_COMPLETE;
+                (entry.framebuffer, ready)
+            });
+
+            if ready {
+                (gl.Disable)(SCISSOR_TEST);
+                (gl.Disable)(FRAMEBUFFER_SRGB);
+                (gl.BindFramebuffer)(READ_FRAMEBUFFER, 0);
+                (gl.ReadBuffer)(default_buffer);
+                (gl.BindFramebuffer)(DRAW_FRAMEBUFFER, framebuffer);
+                (gl.DrawBuffer)(COLOR_ATTACHMENT0);
+                (gl.BlitFramebuffer)(
+                    0,
+                    0,
+                    width,
+                    height,
+                    0,
+                    0,
+                    width,
+                    height,
+                    COLOR_BUFFER_BIT,
+                    NEAREST as u32,
+                );
+            }
+
+            sdl3::video::swap_window(window);
+
+            if ready {
+                (gl.BindFramebuffer)(READ_FRAMEBUFFER, framebuffer);
+                (gl.ReadBuffer)(COLOR_ATTACHMENT0);
+                (gl.BindFramebuffer)(DRAW_FRAMEBUFFER, 0);
+                (gl.DrawBuffer)(default_buffer);
+                (gl.BlitFramebuffer)(
+                    0,
+                    0,
+                    width,
+                    height,
+                    0,
+                    0,
+                    width,
+                    height,
+                    COLOR_BUFFER_BIT,
+                    NEAREST as u32,
+                );
+            }
+
+            (gl.BindFramebuffer)(READ_FRAMEBUFFER, read as u32);
+            (gl.ReadBuffer)(read_buffer as u32);
+            (gl.BindFramebuffer)(DRAW_FRAMEBUFFER, draw as u32);
+            (gl.DrawBuffer)(draw_buffer as u32);
+            (gl.BindTexture)(TEXTURE_2D, texture as u32);
+            (gl.BindBuffer)(PIXEL_UNPACK_BUFFER, unpack_buffer as u32);
+            if scissor {
+                (gl.Enable)(SCISSOR_TEST);
+            } else {
+                (gl.Disable)(SCISSOR_TEST);
+            }
+            if srgb {
+                (gl.Enable)(FRAMEBUFFER_SRGB);
+            } else {
+                (gl.Disable)(FRAMEBUFFER_SRGB);
+            }
+        }
+    }
+
     /// Give the content below the chrome's `top` rows full alpha, and clear
     /// the bottom corners outside a rounding of `radius` pixels.
     ///
@@ -2875,7 +3326,7 @@ mod tests {
     fn foreign_cgl_handles_are_rejected_without_dereferencing_them() {
         let mut foreign = 0u64;
         let handle = (&raw mut foreign).cast();
-        let value = 0;
+        let mut value = 0;
         unsafe {
             assert_eq!(CGLSetCurrentContext(handle), kCGLBadContext);
             assert_eq!(CGLFlushDrawable(handle), kCGLBadContext);
@@ -2894,7 +3345,32 @@ mod tests {
                 CGLSetParameter(handle, context_parameter::SWAP_INTERVAL, &value),
                 kCGLBadContext
             );
+            assert_eq!(CGLGetParameter(handle, 222, &mut value), kCGLBadContext);
+            assert_eq!(CGLGetVirtualScreen(handle, &mut value), kCGLBadContext);
+            assert_eq!(
+                CGLIsEnabled(handle, context_enable::RASTERIZATION, &mut value),
+                kCGLBadContext
+            );
+            assert_eq!(CGLSetVirtualScreen(handle, 0), kCGLBadContext);
+            assert_eq!(CGLUpdateContext(handle), kCGLBadContext);
             assert!(CGLGetShareGroup(handle).is_null());
+        }
+    }
+
+    #[test]
+    fn cgl_virtual_screen_is_the_single_renderer_and_update_requires_a_drawable() {
+        let receiver = test_context();
+        let handle = handle_out(receiver);
+        let mut screen = -1;
+        unsafe {
+            assert_eq!(CGLGetVirtualScreen(handle, &mut screen), 0);
+            assert_eq!(screen, 0);
+            assert_eq!(CGLSetVirtualScreen(handle, 0), 0);
+            assert_eq!(CGLSetVirtualScreen(handle, -1), kCGLBadValue);
+            assert_eq!(CGLSetVirtualScreen(handle, 1), kCGLBadValue);
+            assert_eq!(CGLUpdateContext(handle), kCGLBadDrawable);
+            context_of(receiver).view = receiver;
+            assert_eq!(CGLUpdateContext(handle), 0);
         }
     }
 
@@ -2914,6 +3390,38 @@ mod tests {
         assert!(unsafe { CGLGetCurrentContext() }.is_null());
         assert!(CURRENT.get().is_null());
         LINGERING.set(std::ptr::null_mut());
+    }
+
+    #[test]
+    fn last_cgl_release_clears_a_lingering_binding_before_finalization() {
+        let receiver = test_context();
+        let handle = handle_out(receiver);
+        CURRENT.set(receiver);
+        unsafe {
+            clear_current_context(std::ptr::null_mut(), objc::sel::get("clearCurrentContext"))
+        };
+        assert_eq!(LINGERING.get(), receiver);
+        assert_eq!(objc::arc::retain_count(receiver), 1);
+
+        unsafe { CGLReleaseContext(handle) };
+        assert!(CURRENT.get().is_null());
+        assert!(LINGERING.get().is_null());
+        assert!(handle_in(handle).is_none());
+        going_idle(darwin::idle::Idle::Wait);
+    }
+
+    #[test]
+    fn cgl_destroy_delegates_to_release_until_the_last_reference() {
+        let receiver = test_context();
+        let handle = handle_out(receiver);
+        assert_eq!(unsafe { CGLRetainContext(handle) }, handle);
+        assert_eq!(objc::arc::retain_count(receiver), 2);
+
+        assert_eq!(unsafe { CGLDestroyContext(handle) }, 0);
+        assert_eq!(objc::arc::retain_count(receiver), 1);
+        assert_eq!(handle_in(handle), Some(receiver));
+        unsafe { CGLReleaseContext(handle) };
+        assert!(handle_in(handle).is_none());
     }
 
     #[test]
@@ -2951,6 +3459,120 @@ mod tests {
         );
         assert!(context_of(first).sdl.is_null());
         assert!(context_of(second).sdl.is_null());
+    }
+
+    #[test]
+    fn cgl_parameters_round_trip_and_read_renderer_state() {
+        let receiver = test_context();
+        let handle = handle_out(receiver);
+        let mut value = [0i32; 4];
+        unsafe {
+            assert_eq!(
+                CGLGetParameter(
+                    handle,
+                    context_parameter::SURFACE_OPACITY,
+                    value.as_mut_ptr()
+                ),
+                0
+            );
+            assert_eq!(value[0], 1);
+            assert_eq!(
+                CGLGetParameter(handle, context_parameter::SWAP_INTERVAL, value.as_mut_ptr()),
+                0
+            );
+            assert_eq!(value[0], swap_interval().unwrap_or(0));
+
+            let size = [640, 480];
+            assert_eq!(
+                CGLSetParameter(
+                    handle,
+                    context_parameter::SURFACE_BACKING_SIZE,
+                    size.as_ptr()
+                ),
+                0
+            );
+            value = [0; 4];
+            assert_eq!(
+                CGLGetParameter(
+                    handle,
+                    context_parameter::SURFACE_BACKING_SIZE,
+                    value.as_mut_ptr()
+                ),
+                0
+            );
+            assert_eq!(&value[..2], &size);
+
+            assert_eq!(CGLEnable(handle, context_enable::SURFACE_BACKING_SIZE), 0);
+            assert_eq!(
+                CGLGetParameter(
+                    handle,
+                    context_enable::SURFACE_BACKING_SIZE,
+                    value.as_mut_ptr()
+                ),
+                0
+            );
+            assert_eq!(value[0], 1);
+            assert_eq!(CGLDisable(handle, context_enable::SURFACE_BACKING_SIZE), 0);
+            assert_eq!(
+                CGLGetParameter(
+                    handle,
+                    context_enable::SURFACE_BACKING_SIZE,
+                    value.as_mut_ptr()
+                ),
+                0
+            );
+            assert_eq!(value[0], 0);
+            assert_eq!(
+                CGLIsEnabled(handle, context_enable::RASTERIZATION, value.as_mut_ptr()),
+                0
+            );
+            assert_eq!(value[0], 1);
+            assert_eq!(CGLDisable(handle, context_enable::RASTERIZATION), 0);
+            assert_eq!(
+                CGLIsEnabled(handle, context_enable::RASTERIZATION, value.as_mut_ptr()),
+                0
+            );
+            assert_eq!(value[0], 0);
+
+            assert_eq!(
+                CGLGetParameter(
+                    handle,
+                    context_parameter::CURRENT_RENDERER_ID,
+                    value.as_mut_ptr()
+                ),
+                0
+            );
+            assert_eq!(value[0], GENERIC_FLOAT_RENDERER_ID);
+            assert_eq!(
+                CGLGetParameter(
+                    handle,
+                    context_parameter::GPU_VERTEX_PROCESSING,
+                    value.as_mut_ptr()
+                ),
+                0
+            );
+            assert_eq!(value[0], 1);
+            assert_eq!(
+                CGLGetParameter(handle, 9999, value.as_mut_ptr()),
+                kCGLBadEnumeration
+            );
+            assert_eq!(
+                CGLGetParameter(
+                    handle,
+                    context_parameter::SWAP_INTERVAL,
+                    std::ptr::null_mut()
+                ),
+                kCGLBadAddress
+            );
+            assert_eq!(
+                CGLSetParameter(
+                    handle,
+                    context_parameter::CURRENT_RENDERER_ID,
+                    value.as_ptr()
+                ),
+                kCGLBadEnumeration
+            );
+        }
     }
 
     #[test]
@@ -3004,6 +3626,87 @@ mod tests {
                 attributes.as_ptr(),
             )
         }
+    }
+
+    #[test]
+    fn cgl_describes_the_selected_pixel_format_and_rejects_bad_queries() {
+        crate::bootstrap();
+        let format = new_format(&[attribute::DOUBLE_BUFFER, attribute::DEPTH_SIZE, 24, 0]);
+        let mut value = -1;
+        unsafe {
+            assert_eq!(
+                CGLDescribePixelFormat(
+                    format.cast(),
+                    0,
+                    attribute::VIRTUAL_SCREEN_COUNT,
+                    &mut value
+                ),
+                0
+            );
+            assert_eq!(value, 1);
+            assert_eq!(
+                CGLDescribePixelFormat(format.cast(), 0, attribute::RENDERER_ID, &mut value),
+                0
+            );
+            assert_eq!(value, GENERIC_FLOAT_RENDERER_ID);
+            assert_eq!(
+                CGLDescribePixelFormat(format.cast(), 0, attribute::DEPTH_SIZE, &mut value),
+                0
+            );
+            assert_eq!(value, 24);
+            assert_eq!(
+                CGLDescribePixelFormat(format.cast(), 0, attribute::DOUBLE_BUFFER, &mut value),
+                0
+            );
+            assert_eq!(value, 1);
+            assert_eq!(
+                CGLDescribePixelFormat(format.cast(), 0, attribute::ACCELERATED, &mut value),
+                0
+            );
+            assert_eq!(value, 1);
+            assert_eq!(
+                CGLDescribePixelFormat(format.cast(), 1, attribute::DEPTH_SIZE, &mut value),
+                kCGLBadValue
+            );
+            assert_eq!(
+                CGLDescribePixelFormat(format.cast(), 0, 9999, &mut value),
+                kCGLBadAttribute
+            );
+            assert_eq!(
+                CGLDescribePixelFormat(
+                    format.cast(),
+                    0,
+                    attribute::DEPTH_SIZE,
+                    std::ptr::null_mut()
+                ),
+                kCGLBadAddress
+            );
+            let mut foreign = 0u64;
+            assert_eq!(
+                CGLDescribePixelFormat(
+                    (&raw mut foreign).cast(),
+                    0,
+                    attribute::DEPTH_SIZE,
+                    &mut value
+                ),
+                kCGLBadPixelFormat
+            );
+        }
+    }
+
+    #[test]
+    fn cgl_release_pixel_format_drops_its_reference_and_accepts_null() {
+        crate::bootstrap();
+        let format = new_format(&[attribute::DOUBLE_BUFFER, 0]);
+        objc::arc::retain(format);
+        assert_eq!(objc::arc::retain_count(format), 2);
+
+        unsafe {
+            CGLReleasePixelFormat(format.cast());
+            CGLReleasePixelFormat(std::ptr::null_mut());
+        }
+        assert_eq!(objc::arc::retain_count(format), 1);
+        objc::arc::release(format);
     }
 
     #[test]

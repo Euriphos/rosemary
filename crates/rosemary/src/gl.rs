@@ -103,9 +103,13 @@ mod tests {
         crate::frameworks::provider();
         for name in [
             "CGLChoosePixelFormat",
+            "CGLDescribePixelFormat",
             "CGLGetCurrentContext",
+            "CGLGetVirtualScreen",
+            "CGLIsEnabled",
             "CGLFlushDrawable",
             "CGLGetShareGroup",
+            "CGLUpdateContext",
         ] {
             let mangled = format!("_{name}");
             if builtin {
@@ -122,11 +126,7 @@ mod tests {
         if builtin {
             // Unimplemented, and a function a Mac's framework does not export:
             // neither may fall through to the host.
-            for name in [
-                "CGLDescribePixelFormat",
-                "gluPerspective",
-                "glDispatchCompute",
-            ] {
+            for name in ["CGLCreatePBuffer", "gluPerspective", "glDispatchCompute"] {
                 assert!(symbol(name).is_none(), "{name}");
                 assert!(darwin::symbol(name).is_none(), "{name}");
                 assert!(darwin::shim_symbol(name).is_none(), "{name}");

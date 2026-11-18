@@ -1106,6 +1106,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CGLGetPixelFormat", P, P),
     sig!("CGLGetShareGroup", P, P),
     sig!("CGLGetVirtualScreen", I32, P, P),
+    sig!("CGLIsEnabled", I32, P, U32, P),
     sig!("CGLLockContext", I32, P),
     sig!("CGLQueryRendererInfo", I32, U32, P, P),
     sig!("CGLReleaseContext", V, P),
@@ -1115,6 +1116,19 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CGLSetCurrentContext", I32, P),
     sig!("CGLSetParameter", I32, P, U32, P),
     sig!("CGLSetVirtualScreen", I32, P, I32),
+    sig!(
+        "CGLTexImageIOSurface2D",
+        I32,
+        P,
+        U32,
+        U32,
+        I32,
+        I32,
+        U32,
+        U32,
+        P,
+        U32
+    ),
     sig!("CGLUnlockContext", I32, P),
     sig!("CGLUpdateContext", I32, P),
     //
@@ -1267,7 +1281,9 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // IOSurface. `IOSurfaceID`, `OSType` and `IOSurfaceLockOptions` are
     // `uint32_t`; sizes are `size_t`; `IOReturn` is an `int`.
     sig!("IOSurfaceCreate", P, P),
+    sig!("IOSurfaceCreateMachPort", U32, P),
     sig!("IOSurfaceLookup", P, U32),
+    sig!("IOSurfaceLookupFromMachPort", P, U32),
     sig!("IOSurfaceGetID", U32, P),
     sig!("IOSurfaceGetTypeID", U64),
     sig!("IOSurfaceLock", I32, P, U32, P),
@@ -1282,6 +1298,16 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("IOSurfaceGetElementHeight", U64, P),
     sig!("IOSurfaceGetPixelFormat", U32, P),
     sig!("IOSurfaceGetBaseAddress", P, P),
+    sig!("IOSurfaceGetPlaneCount", U64, P),
+    sig!("IOSurfaceGetWidthOfPlane", U64, P, U64),
+    sig!("IOSurfaceGetHeightOfPlane", U64, P, U64),
+    sig!("IOSurfaceGetBytesPerRowOfPlane", U64, P, U64),
+    sig!("IOSurfaceGetBytesPerElementOfPlane", U64, P, U64),
+    sig!("IOSurfaceGetElementWidthOfPlane", U64, P, U64),
+    sig!("IOSurfaceGetElementHeightOfPlane", U64, P, U64),
+    sig!("IOSurfaceGetOffsetOfPlane", U64, P, U64),
+    sig!("IOSurfaceGetSizeOfPlane", U64, P, U64),
+    sig!("IOSurfaceGetBaseAddressOfPlane", P, P, U64),
     sig!("IOSurfaceIncrementUseCount", V, P),
     sig!("IOSurfaceDecrementUseCount", V, P),
     sig!("IOSurfaceGetUseCount", I32, P),
@@ -1323,6 +1349,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CVPixelBufferIsPlanar", BOOL, P),
     sig!("CVPixelBufferGetDataSize", U64, P),
     sig!("CVPixelBufferGetIOSurface", P, P),
+    sig!("CVPixelBufferCreateWithIOSurface", I32, P, P, P, P),
     sig!("CVPixelBufferRetain", P, P),
     // Attachments: a `CVAttachmentMode` is a `uint32_t`.
     sig!("CVBufferSetAttachment", V, P, P, P, U32),
@@ -4078,6 +4105,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("zlibVersion", P),
     // Metal symbols
     sig!("MTLCopyAllDevices", P),
+    sig!("MTLCopyAllDevicesWithObserver", P, P, P),
+    sig!("MTLRemoveDeviceObserver", V, P),
     sig!("AudioConvertHostTimeToNanos", U64, U64),
     sig!("AudioGetCurrentHostTime", U64),
     // `AudioDeviceIOProcID` looks like a function pointer in the header - it is

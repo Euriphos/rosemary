@@ -283,7 +283,7 @@ fn vulkan_graphical_test_prerequisites_are_available() {
 }
 
 #[test]
-fn present_copy_requires_identical_format_and_unscaled_coordinates() {
+fn present_copy_requires_matching_channel_order_and_unscaled_coordinates() {
     let bgra = vk::Format::B8G8R8A8_UNORM;
     let rgba = vk::Format::R8G8B8A8_UNORM;
     let from = [vk::Offset3D::default(), vk::Offset3D { x: 5, y: 6, z: 1 }];
@@ -300,6 +300,8 @@ fn present_copy_requires_identical_format_and_unscaled_coordinates() {
         })
     );
     assert_eq!(copy_extent(bgra, from, rgba, to), None);
+    assert!(copy_extent(bgra, from, vk::Format::B8G8R8A8_SRGB, to).is_some());
+    assert!(copy_extent(bgra, from, vk::Format::R8G8B8A8_SRGB, to).is_none());
     assert_eq!(copy_extent(bgra, from, bgra, [to[1], to[0]]), None);
     let scaled = [to[0], vk::Offset3D { x: 9, ..to[1] }];
     assert_eq!(copy_extent(bgra, from, bgra, scaled), None);
@@ -3150,6 +3152,7 @@ fn present_copy_preserves_texels_and_converting_blit_swizzles_channels() {
                 (target.image, target.format),
                 vk::ImageLayout::GENERAL,
                 to,
+                None,
             );
         }
     })
@@ -5629,6 +5632,170 @@ fn fifo_flattened_static_drawable_recomposes_after_ca_mask_change() {
     );
     drop(state);
     gpu.destroy_image(source);
+    sdl3::video::destroy_window(window);
+}
+
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn scaled_display_blits_preserve_encoded_midtone_and_alpha() {
+    if isolate_vulkan_graphical_test("scaled_display_blits_preserve_encoded_midtone_and_alpha") {
+        return;
+    }
+    let Some((window, gpu, mut state, fixture_image, _)) = v10_fifo_fixture() else {
+        return;
+    };
+    let image = |format, width, height| {
+        gpu.create_image(&ImageDescription {
+            image_type: vk::ImageType::TYPE_2D,
+            view_type: vk::ImageViewType::TYPE_2D,
+            format,
+            width,
+            height,
+            depth: 1,
+            levels: 1,
+            layers: 1,
+            samples: 1,
+            usage: gpu::USAGE_RENDER_TARGET,
+            cube: false,
+            components: vk::ComponentMapping::default(),
+        })
+        .expect("display image")
+    };
+    use vk::Format as F;
+    let texel = [166, 118, 86, 128];
+    let extent = vk::Extent3D {
+        width: 4,
+        height: 4,
+        depth: 1,
+    };
+    let upload = gpu.create_buffer(64).expect("source texel buffer");
+    let (pixels, _) =
+        unsafe { std::slice::from_raw_parts_mut(upload.contents, 64) }.as_chunks_mut::<4>();
+    for pixel in pixels {
+        *pixel = texel;
+    }
+    let from = [vk::Offset3D::default(), vk::Offset3D { x: 4, y: 4, z: 1 }];
+    let to = [
+        vk::Offset3D { x: 2, y: 4, z: 0 },
+        vk::Offset3D { x: 14, y: 18, z: 1 },
+    ];
+    for (source_format, target_format, expected) in [
+        (F::B8G8R8A8_SRGB, F::B8G8R8A8_UNORM, texel),
+        (F::B8G8R8A8_SRGB, F::R8G8B8A8_UNORM, [86, 118, 166, 128]),
+        (F::B8G8R8A8_UNORM, F::B8G8R8A8_SRGB, texel),
+        (F::B8G8R8A8_UNORM, F::B8G8R8A8_UNORM, texel),
+    ] {
+        let source = image(source_format, extent.width, extent.height);
+        let target = image(target_format, state.extent.width, state.extent.height);
+        let scratch = state
+            .display_blit_scratch(source_format, target_format)
+            .expect("display blit scratch");
+        gpu.one_shot(|device, cb| unsafe {
+            let layout = vk::ImageLayout::GENERAL;
+            device.cmd_copy_buffer_to_image(
+                cb,
+                upload.buffer,
+                source.image,
+                layout,
+                &[vk::BufferImageCopy::default()
+                    .image_subresource(whole_color())
+                    .image_extent(extent)],
+            );
+            barrier(
+                device,
+                cb,
+                source.image,
+                layout,
+                layout,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
+            );
+            copy_or_blit(
+                device,
+                cb,
+                (source.image, source_format),
+                from,
+                (target.image, target_format),
+                layout,
+                to,
+                scratch,
+            );
+        })
+        .expect("scaled presentation blit");
+        let actual = read_scene_pixel(gpu, target.image, target.width, target.height, 8, 10);
+        for (component, expected) in actual.iter().zip(expected) {
+            assert!(
+                component.abs_diff(expected) <= 1,
+                "{source_format:?} to {target_format:?} changed {actual:?}",
+            );
+        }
+        gpu.destroy_image(target);
+        gpu.destroy_image(source);
+    }
+    gpu.destroy_buffer(upload);
+    gpu.destroy_image(fixture_image);
+    drop(state);
+    sdl3::video::destroy_window(window);
+}
+
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn single_layer_composite_keeps_srgb_midtone_bytes() {
+    if isolate_vulkan_graphical_test("single_layer_composite_keeps_srgb_midtone_bytes") {
+        return;
+    }
+    let Some((window, gpu, mut state, fixture_image, frame)) = v10_fifo_fixture() else {
+        return;
+    };
+    let source = gpu
+        .create_image(&ImageDescription {
+            image_type: vk::ImageType::TYPE_2D,
+            view_type: vk::ImageViewType::TYPE_2D,
+            format: vk::Format::B8G8R8A8_SRGB,
+            width: frame.width,
+            height: frame.height,
+            depth: 1,
+            levels: 1,
+            layers: 1,
+            samples: 1,
+            usage: gpu::USAGE_RENDER_TARGET,
+            cube: false,
+            components: vk::ComponentMapping::default(),
+        })
+        .expect("sRGB drawable");
+    gpu.one_shot(|device, cb| unsafe {
+        cmd_test_clear_color(device, cb, source.image, [0.1, 0.2, 0.4, 1.0]);
+    })
+    .expect("clear sRGB drawable");
+    let source_bgra = read_scene_pixel(gpu, source.image, frame.width, frame.height, 80, 60);
+    assert_eq!(
+        state.stage_composite_layer(1, &frame, &source, None, &mut SourceOwner(None), false),
+        Ok(Some(true))
+    );
+    assert!(
+        state.scene_layers.is_empty(),
+        "fixture must use the single-layer transfer"
+    );
+    state.idle();
+    let composite = state.composite.as_ref().expect("single-layer composite");
+    let actual = read_scene_pixel(
+        gpu,
+        composite.image,
+        composite.width,
+        composite.height,
+        80,
+        60,
+    );
+    let expected = [
+        source_bgra[2],
+        source_bgra[1],
+        source_bgra[0],
+        source_bgra[3],
+    ];
+    assert!(actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1));
+    drop(state);
+    gpu.destroy_image(source);
+    gpu.destroy_image(fixture_image);
     sdl3::video::destroy_window(window);
 }
 

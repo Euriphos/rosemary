@@ -851,6 +851,7 @@ dependencies = [
  "corefoundation",
  "darwin",
  "exports",
+ "iosurface",
  "libc",
  "objc",
  "sdl3",
@@ -2041,8 +2042,11 @@ name = "iosurface"
 version = "0.5.0"
 dependencies = [
  "corefoundation",
+ "darwin",
  "exports",
+ "libc",
  "objc",
+ "starnix",
 ]
 
 [[package]]

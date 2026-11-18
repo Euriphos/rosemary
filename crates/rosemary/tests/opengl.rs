@@ -71,6 +71,23 @@ int main(int argc, char **argv) {
     CHECK(dlsym(system, "CGLChoosePixelFormat") == NULL);
     CHECK(dlsym(system, "glGetString") == NULL);
     GLint zero = 0, one = 1;
+    GLint screen = -1, value = -1;
+    CHECK(CGLGetVirtualScreen(first_handle, &screen) == kCGLNoError && screen == 0);
+    CHECK(CGLSetVirtualScreen(first_handle, 0) == kCGLNoError);
+    CHECK(CGLSetVirtualScreen(first_handle, 1) == kCGLBadValue);
+    CHECK(CGLDescribePixelFormat(
+              [format CGLPixelFormatObj], 0, kCGLPFAVirtualScreenCount, &value) == kCGLNoError);
+    CHECK(value == 1);
+    CHECK(CGLDescribePixelFormat(
+              [format CGLPixelFormatObj], 0, kCGLPFADepthSize, &value) == kCGLNoError);
+    CHECK(value == 0);
+    CHECK(CGLGetParameter(first_handle, kCGLCPSurfaceOpacity, &value) == kCGLNoError);
+    CHECK(value == 1);
+    CHECK(CGLGetParameter(first_handle, kCGLCPHasDrawable, &value) == kCGLNoError);
+    CHECK(value == 0);
+    CHECK(CGLIsEnabled(first_handle, kCGLCERasterization, &value) == kCGLNoError);
+    CHECK(value == 1);
+    CHECK(CGLUpdateContext(first_handle) == kCGLBadDrawable);
     CHECK(CGLSetParameter(first_handle, kCGLCPSwapInterval, &zero) == kCGLNoError);
     CHECK(CGLSetParameter(second_handle, kCGLCPSwapInterval, &one) == kCGLNoError);
     CHECK(CGLGetCurrentContext() == NULL);
@@ -78,6 +95,9 @@ int main(int argc, char **argv) {
         initWithContentRect:NSMakeRect(0, 0, 64, 64) styleMask:0 backing:2 defer:NO];
     [first setView:[window contentView]];
     [first makeCurrentContext];
+    CHECK(CGLUpdateContext(first_handle) == kCGLNoError);
+    CHECK(CGLGetParameter(first_handle, kCGLCPHasDrawable, &value) == kCGLNoError);
+    CHECK(value == 1);
     CHECK(CGLGetCurrentContext() == first_handle);
     CHECK([NSOpenGLContext currentContext] == first);
     // Native fixtures can inspect SDL directly without adding guest API imports.
@@ -172,6 +192,40 @@ int main(int argc, char **argv) {
     CHECK(CGLSetCurrentContext(NULL) == kCGLNoError);
     CHECK(CGLClearDrawable(first_handle) == kCGLNoError);
     CHECK([first view] == nil);
+
+    // A native single buffer keeps its pixels after glFlush. SDL presents by
+    // swapping, so verify the replacement back buffer is seeded with that frame
+    // before incremental drawing continues.
+    NSOpenGLPixelFormatAttribute single_attributes[] = {
+        NSOpenGLPFAColorSize, 24, 0
+    };
+    NSOpenGLPixelFormat *single_format = [[NSOpenGLPixelFormat alloc]
+        initWithAttributes:single_attributes];
+    NSOpenGLContext *single = [[NSOpenGLContext alloc]
+        initWithFormat:single_format shareContext:nil];
+    NSWindow *single_window = [[NSWindow alloc]
+        initWithContentRect:NSMakeRect(0, 0, 32, 32) styleMask:0 backing:2 defer:NO];
+    [single setView:[single_window contentView]];
+    [single makeCurrentContext];
+    glDisable(GL_SCISSOR_TEST);
+    glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glFlush();
+    unsigned char retained[4] = {0};
+    glReadPixels(16, 16, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, retained);
+    CHECK(retained[0] >= 254 && retained[1] == 0 && retained[2] == 0);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 1, 1);
+    glClearColor(0.0f, 1.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+    glFlush();
+    unsigned char changed[4] = {0};
+    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, changed);
+    glReadPixels(16, 16, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, retained);
+    CHECK(changed[0] == 0 && changed[1] >= 254 && changed[2] == 0);
+    CHECK(retained[0] >= 254 && retained[1] == 0 && retained[2] == 0);
+    [NSOpenGLContext clearCurrentContext];
     puts(core ? "core GL verified" : "legacy GL verified");
     return 0;
 }

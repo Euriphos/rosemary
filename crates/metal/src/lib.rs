@@ -41,8 +41,8 @@ use library::*;
 use object::methods;
 
 pub use exports::{
-    CGDirectDisplayCopyCurrentMetalDevice, MTLCopyAllDevices, MTLCreateSystemDefaultDevice,
-    data_symbols, names, provide, symbol,
+    CGDirectDisplayCopyCurrentMetalDevice, MTLCopyAllDevices, MTLCopyAllDevicesWithObserver,
+    MTLCreateSystemDefaultDevice, MTLRemoveDeviceObserver, data_symbols, names, provide, symbol,
 };
 
 struct Device {
@@ -331,6 +331,7 @@ pub fn bootstrap() {
                 c"v48@0:8r^v16Q24{_NSRange=QQ}32";
         });
 
+        exports::install();
         resource::install();
         encoder::install();
         pipeline::install();

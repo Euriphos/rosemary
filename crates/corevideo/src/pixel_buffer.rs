@@ -141,6 +141,24 @@ enum Memory {
         base: *mut u8,
         _release: Option<Release>,
     },
+    Surface(SurfaceMemory),
+}
+
+struct SurfaceMemory {
+    surface: CFTypeRef,
+    increments_use_count: bool,
+}
+
+impl Drop for SurfaceMemory {
+    fn drop(&mut self) {
+        // SAFETY: creation retained the surface and recorded any use-count increment.
+        unsafe {
+            if self.increments_use_count {
+                iosurface::IOSurfaceDecrementUseCount(self.surface);
+            }
+            corefoundation::api::CFRelease(self.surface);
+        }
+    }
 }
 
 impl Memory {
@@ -148,6 +166,17 @@ impl Memory {
         match self {
             Memory::Owned(storage) => storage.ptr.as_ptr(),
             Memory::Lent { base, .. } => *base,
+            Memory::Surface(memory) => {
+                // SAFETY: the retained surface lives as long as this state.
+                unsafe { iosurface::IOSurfaceGetBaseAddress(memory.surface).cast() }
+            }
+        }
+    }
+
+    fn surface(&self) -> Option<CFTypeRef> {
+        match self {
+            Memory::Surface(memory) => Some(memory.surface),
+            Memory::Owned(_) | Memory::Lent { .. } => None,
         }
     }
 }
@@ -325,10 +354,9 @@ fn alignment_attribute(attrs: CFTypeRef, name: &str) -> Result<usize, i32> {
 }
 
 fn requires_unsupported_backing(attrs: CFTypeRef) -> Result<bool, i32> {
-    // IOSurface and GPU-compatibility requests are met by the same CPU
-    // memory: every consumer of these buffers here reaches the pixels
-    // through the base-address API. The IOSurface properties must still be
-    // a dictionary, as CoreVideo validates them.
+    // IOSurface properties must be a dictionary, as CoreVideo validates them.
+    // GPU compatibility hints do not require a different allocation: this
+    // runtime's IOSurfaces are page-aligned CPU-visible storage.
     let iosurface = attribute(attrs, "IOSurfaceProperties");
     if !iosurface.is_null()
         && unsafe { corefoundation::collections::dictionary(iosurface) }.is_none()
@@ -454,6 +482,303 @@ fn layout(
     Ok((planes, row_bytes, size, address_alignment))
 }
 
+fn numeric_dictionary(entries: &[(&str, usize)]) -> CFTypeRef {
+    let pairs: Vec<_> = entries
+        .iter()
+        .map(|(name, value)| {
+            (
+                key(name),
+                corefoundation::collections::new_number(
+                    corefoundation::collections::Number::Integer(*value as i64),
+                ),
+            )
+        })
+        .collect();
+    let dictionary = corefoundation::collections::new_dictionary(
+        &pairs,
+        corefoundation::callbacks::Policy::from_key_callbacks(),
+        corefoundation::callbacks::Policy::from_type_callbacks(),
+        true,
+    );
+    for (_, value) in pairs {
+        // SAFETY: the dictionary retained each freshly created number.
+        unsafe { corefoundation::api::CFRelease(value) };
+    }
+    dictionary
+}
+
+fn iosurface_for_layout(
+    width: usize,
+    height: usize,
+    format: u32,
+    planes: &[Plane],
+    size: usize,
+    requested: CFTypeRef,
+) -> CFTypeRef {
+    let top_element = if format == BGRA { 4 } else { 1 };
+    let options = numeric_dictionary(&[
+        ("IOSurfaceWidth", width),
+        ("IOSurfaceHeight", height),
+        ("IOSurfaceBytesPerElement", top_element),
+        ("IOSurfaceBytesPerRow", planes[0].row_bytes),
+        ("IOSurfaceAllocSize", size),
+        ("IOSurfacePixelFormat", format as usize),
+    ]);
+    // Preserve caller-supplied IOSurface metadata, but the pixel buffer's
+    // validated layout remains authoritative for storage fields.
+    if let Some(dictionary) = unsafe { corefoundation::collections::dictionary(requested) } {
+        let protected = [
+            "IOSurfaceWidth",
+            "IOSurfaceHeight",
+            "IOSurfaceBytesPerElement",
+            "IOSurfaceBytesPerRow",
+            "IOSurfaceAllocSize",
+            "IOSurfacePixelFormat",
+            "IOSurfacePlaneInfo",
+        ];
+        let target = unsafe { corefoundation::collections::dictionary(options) }
+            .expect("numeric dictionary");
+        for &(property, value) in dictionary.entries() {
+            let is_layout = protected.iter().any(|name| {
+                // SAFETY: live CF keys.
+                unsafe { corefoundation::api::CFEqual(property, key(name)) != 0 }
+            });
+            if !is_layout {
+                target.set(property, value);
+            }
+        }
+    }
+    if planes.len() > 1 {
+        let descriptions: Vec<_> = planes
+            .iter()
+            .enumerate()
+            .map(|(index, plane)| {
+                let bytes_per_element = match format {
+                    NV12_VIDEO | NV12_FULL if index == 1 => 2,
+                    _ => 1,
+                };
+                numeric_dictionary(&[
+                    ("IOSurfacePlaneWidth", plane.width),
+                    ("IOSurfacePlaneHeight", plane.height),
+                    ("IOSurfacePlaneBytesPerElement", bytes_per_element),
+                    ("IOSurfacePlaneBytesPerRow", plane.row_bytes),
+                    ("IOSurfacePlaneOffset", plane.offset),
+                    (
+                        "IOSurfacePlaneSize",
+                        plane
+                            .row_bytes
+                            .checked_mul(plane.height)
+                            .expect("checked pixel-buffer plane"),
+                    ),
+                ])
+            })
+            .collect();
+        let list = corefoundation::collections::new_array(
+            &descriptions,
+            corefoundation::callbacks::Policy::from_type_callbacks(),
+            false,
+        );
+        // SAFETY: a mutable dictionary this helper made.
+        unsafe { corefoundation::collections::dictionary(options) }
+            .expect("numeric dictionary")
+            .set(key("IOSurfacePlaneInfo"), list);
+        // The array owns the dictionaries, and the options own the array.
+        unsafe { corefoundation::api::CFRelease(list) };
+        for description in descriptions {
+            // SAFETY: the array retained each dictionary.
+            unsafe { corefoundation::api::CFRelease(description) };
+        }
+    }
+    // SAFETY: complete checked image-layout properties.
+    let surface = unsafe { iosurface::IOSurfaceCreate(options) };
+    // SAFETY: the create call has returned and does not borrow the dictionary.
+    unsafe { corefoundation::api::CFRelease(options) };
+    surface
+}
+
+fn rows_match_exact_attribute(attrs: CFTypeRef, planes: &[Plane]) -> bool {
+    let value = attribute(attrs, "ExactBytesPerRow");
+    // SAFETY: the creation attribute dictionary keeps its values alive.
+    unsafe {
+        if !value.is_null()
+            && corefoundation::api::CFGetTypeID(value) == corefoundation::api::CFNumberGetTypeID()
+        {
+            return corefoundation::collections::number(value)
+                .and_then(|number| usize::try_from(number.as_i64()).ok())
+                == Some(planes[0].row_bytes);
+        }
+        if let Some(rows) = corefoundation::collections::array(value) {
+            return planes.iter().zip(&rows.values).all(|(plane, &value)| {
+                corefoundation::collections::number(value).is_none_or(|number| {
+                    let requested = number.as_i64();
+                    requested == 0 || usize::try_from(requested).ok() == Some(plane.row_bytes)
+                })
+            });
+        }
+    }
+    true
+}
+
+fn state_from_iosurface(surface: CFTypeRef, attrs: CFTypeRef) -> Result<State, i32> {
+    if !iosurface::is_surface(surface) {
+        return Err(INVALID_ARGUMENT);
+    }
+    // SAFETY: checked as an IOSurface owned by this runtime.
+    let (width, height, format, count, data_size, base) = unsafe {
+        (
+            iosurface::IOSurfaceGetWidth(surface),
+            iosurface::IOSurfaceGetHeight(surface),
+            iosurface::IOSurfaceGetPixelFormat(surface),
+            iosurface::IOSurfaceGetPlaneCount(surface),
+            iosurface::IOSurfaceGetAllocSize(surface),
+            iosurface::IOSurfaceGetBaseAddress(surface).cast::<u8>(),
+        )
+    };
+    if width == 0 || height == 0 || base.is_null() {
+        return Err(INVALID_SIZE);
+    }
+    let expected = match format {
+        BGRA if count <= 1 => count,
+        BGRA => return Err(INVALID_ARGUMENT),
+        NV12_VIDEO | NV12_FULL => 2,
+        I420_VIDEO | I420_FULL => 3,
+        _ => return Err(INVALID_PIXEL_FORMAT),
+    };
+    if count != expected {
+        return Err(INVALID_ARGUMENT);
+    }
+    let top_offset = iosurface::allocation_offset(surface).ok_or(INVALID_ARGUMENT)?;
+    let allocation_start = (base as usize)
+        .checked_sub(top_offset)
+        .ok_or(INVALID_ARGUMENT)?;
+    let mut planes = Vec::with_capacity(count.max(1));
+    if format == BGRA {
+        // SAFETY: checked live surface.
+        let (row_bytes, bytes_per_element) = unsafe {
+            (
+                iosurface::IOSurfaceGetBytesPerRow(surface),
+                iosurface::IOSurfaceGetBytesPerElement(surface),
+            )
+        };
+        if bytes_per_element != 4
+            || width
+                .checked_mul(bytes_per_element)
+                .is_none_or(|minimum| row_bytes < minimum)
+            || row_bytes
+                .checked_mul(height)
+                .and_then(|length| length.checked_add(top_offset))
+                .is_none_or(|end| end > data_size)
+        {
+            return Err(INVALID_ARGUMENT);
+        }
+        planes.push(Plane {
+            offset: 0,
+            address: base,
+            width,
+            height,
+            row_bytes,
+        });
+    } else {
+        for index in 0..count {
+            // SAFETY: checked live surface and bounded index.
+            let (plane_width, plane_height, row_bytes, bytes_per_element, address, offset) = unsafe {
+                (
+                    iosurface::IOSurfaceGetWidthOfPlane(surface, index),
+                    iosurface::IOSurfaceGetHeightOfPlane(surface, index),
+                    iosurface::IOSurfaceGetBytesPerRowOfPlane(surface, index),
+                    iosurface::IOSurfaceGetBytesPerElementOfPlane(surface, index),
+                    iosurface::IOSurfaceGetBaseAddressOfPlane(surface, index).cast::<u8>(),
+                    iosurface::IOSurfaceGetOffsetOfPlane(surface, index),
+                )
+            };
+            let (expected_width, expected_height, expected_element) = match format {
+                NV12_VIDEO | NV12_FULL if index == 0 => (width, height, 1),
+                NV12_VIDEO | NV12_FULL => (width.div_ceil(2), height.div_ceil(2), 2),
+                I420_VIDEO | I420_FULL if index == 0 => (width, height, 1),
+                I420_VIDEO | I420_FULL => (width.div_ceil(2), height.div_ceil(2), 1),
+                _ => unreachable!("only planar formats have planes"),
+            };
+            let end = offset
+                .checked_add(row_bytes.checked_mul(plane_height).ok_or(INVALID_SIZE)?)
+                .ok_or(INVALID_SIZE)?;
+            if address.is_null()
+                || plane_width != expected_width
+                || plane_height != expected_height
+                || bytes_per_element != expected_element
+                || plane_width
+                    .checked_mul(bytes_per_element)
+                    .is_none_or(|minimum| row_bytes < minimum)
+                || allocation_start.checked_add(offset) != Some(address as usize)
+                || end > data_size
+            {
+                return Err(INVALID_ARGUMENT);
+            }
+            planes.push(Plane {
+                offset,
+                address,
+                width: plane_width,
+                height: plane_height,
+                row_bytes,
+            });
+        }
+    }
+    let row_alignment = numeric_attribute(attrs, "BytesPerRowAlignment", true)?;
+    let plane_alignment = numeric_attribute(attrs, "PlaneAlignment", true)?;
+    if (row_alignment != 0
+        && planes
+            .iter()
+            .any(|plane| !plane.row_bytes.is_multiple_of(row_alignment)))
+        || (plane_alignment != 0
+            && planes
+                .iter()
+                .any(|plane| !(plane.address as usize).is_multiple_of(plane_alignment)))
+        || !rows_match_exact_attribute(attrs, &planes)
+    {
+        return Err(INVALID_ARGUMENT);
+    }
+    let increments_use_count = attribute(attrs, "IOSurfaceDoNotIncrementUseCount")
+        != corefoundation::collections::boolean(true);
+    // SAFETY: the surface is live and owned by SurfaceMemory on success.
+    unsafe {
+        corefoundation::api::CFRetain(surface);
+        if increments_use_count {
+            iosurface::IOSurfaceIncrementUseCount(surface);
+        }
+    }
+    Ok(State {
+        width,
+        height,
+        format,
+        row_bytes: unsafe { iosurface::IOSurfaceGetBytesPerRow(surface) },
+        planes,
+        memory: Memory::Surface(SurfaceMemory {
+            surface,
+            increments_use_count,
+        }),
+        data_size,
+        locks: AtomicUsize::new(0),
+        attachments: Default::default(),
+    })
+}
+
+/// CVReturn CVPixelBufferCreateWithIOSurface(CFAllocatorRef, IOSurfaceRef,
+/// CFDictionaryRef, CVPixelBufferRef *).
+pub unsafe extern "C" fn CVPixelBufferCreateWithIOSurface(
+    allocator: CFTypeRef,
+    surface: CFTypeRef,
+    attrs: CFTypeRef,
+    out: *mut CFTypeRef,
+) -> i32 {
+    match unsafe { check_create(allocator, attrs, out) } {
+        SUCCESS => {}
+        error => return error,
+    }
+    match state_from_iosurface(surface, attrs) {
+        Ok(state) => unsafe { publish(state, out) },
+        Err(error) => error,
+    }
+}
+
 /// CVReturn CVPixelBufferCreate(CFAllocatorRef, size_t, size_t, OSType,
 /// CFDictionaryRef, CVPixelBufferRef *).
 ///
@@ -475,6 +800,20 @@ pub unsafe extern "C" fn CVPixelBufferCreate(
         Ok(layout) => layout,
         Err(error) => return error,
     };
+    let surface_properties = attribute(attrs, "IOSurfaceProperties");
+    if !surface_properties.is_null() {
+        let surface =
+            iosurface_for_layout(width, height, format, &planes, size, surface_properties);
+        if surface.is_null() {
+            return ALLOCATION_FAILED;
+        }
+        // SAFETY: the surface and arguments are live; the pixel buffer retains
+        // the surface on success.
+        let result = unsafe { CVPixelBufferCreateWithIOSurface(allocator, surface, attrs, out) };
+        // SAFETY: release the create-rule reference after the wrapper retained it.
+        unsafe { corefoundation::api::CFRelease(surface) };
+        return result;
+    }
     let data = match Storage::new(size, storage_alignment) {
         Ok(data) => data,
         Err(error) => return error,
@@ -779,11 +1118,55 @@ pub unsafe extern "C" fn CVImageBufferGetEncodedSize(buffer: CFTypeRef) -> CGSiz
     })
 }
 
+fn attachment_dictionary(buffer: CFTypeRef, name: &str) -> Option<CFTypeRef> {
+    // SAFETY: an interned key and a live buffer from the caller.
+    let value = unsafe { CVBufferGetAttachment(buffer, key(name), std::ptr::null_mut()) };
+    // SAFETY: null or a live attachment value.
+    unsafe { corefoundation::collections::dictionary(value) }.map(|_| value)
+}
+
+fn dictionary_number(dictionary: CFTypeRef, name: &str) -> Option<f64> {
+    // SAFETY: a checked dictionary and interned key.
+    let value = unsafe { corefoundation::api::CFDictionaryGetValue(dictionary, key(name)) };
+    if value.is_null()
+        || unsafe { corefoundation::api::CFGetTypeID(value) }
+            != unsafe { corefoundation::api::CFNumberGetTypeID() }
+    {
+        return None;
+    }
+    // SAFETY: null or a live dictionary value.
+    unsafe { corefoundation::collections::number(value) }.map(|number| number.as_f64())
+}
+
+fn clean_aperture_size(buffer: CFTypeRef, encoded: CGSize) -> CGSize {
+    let Some(modern) = attachment_dictionary(buffer, "CVCleanAperture") else {
+        return encoded;
+    };
+    let complete = |dictionary: CFTypeRef, x: &str, y: &str| {
+        Some((
+            dictionary_number(dictionary, "Width")?,
+            dictionary_number(dictionary, "Height")?,
+            dictionary_number(dictionary, x)?,
+            dictionary_number(dictionary, y)?,
+        ))
+    };
+    let values = complete(modern, "HorizontalOffset", "VerticalOffset").or_else(|| {
+        complete(
+            attachment_dictionary(buffer, "CleanAperture")?,
+            "OffsetX",
+            "OffsetY",
+        )
+    });
+    match values {
+        Some((width, height, _, _)) => CGSize {
+            width: f64::from(width as f32),
+            height: f64::from(height as f32),
+        },
+        None => encoded,
+    }
+}
+
 /// CGSize CVImageBufferGetDisplaySize(CVImageBufferRef).
-///
-/// FIXME (ACCURACY): Apple's answer is the clean aperture scaled by the pixel
-/// aspect ratio attachments; this is the encoded size, which it equals for a
-/// buffer with neither.
 pub unsafe extern "C" fn CVImageBufferGetDisplaySize(buffer: CFTypeRef) -> CGSize {
     forward_foreign!(
         c"CVImageBufferGetDisplaySize",
@@ -791,7 +1174,32 @@ pub unsafe extern "C" fn CVImageBufferGetDisplaySize(buffer: CFTypeRef) -> CGSiz
         fn(CFTypeRef) -> CGSize,
         (buffer)
     );
-    unsafe { CVImageBufferGetEncodedSize(buffer) }
+    if let Some(dimensions) = attachment_dictionary(buffer, "CVDisplayDimensions") {
+        return match (
+            dictionary_number(dimensions, "Width"),
+            dictionary_number(dimensions, "Height"),
+        ) {
+            (Some(width), Some(height)) => CGSize {
+                width: f64::from(width as f32),
+                height: f64::from(height as f32),
+            },
+            _ => CGSize::default(),
+        };
+    }
+    let encoded = unsafe { CVImageBufferGetEncodedSize(buffer) };
+    let mut display = clean_aperture_size(buffer, encoded);
+    if let Some(aspect) = attachment_dictionary(buffer, "CVPixelAspectRatio")
+        && let (Some(vertical), Some(horizontal)) = (
+            dictionary_number(aspect, "VerticalSpacing"),
+            dictionary_number(aspect, "HorizontalSpacing"),
+        )
+        && vertical > 0.0
+        && horizontal > 0.0
+        && horizontal != vertical
+    {
+        display.width *= horizontal / vertical;
+    }
+    display
 }
 
 /// CFTypeRef CVBufferRetain(CVBufferRef). Shares CoreFoundation ownership.
@@ -987,13 +1395,29 @@ pub unsafe extern "C" fn CVPixelBufferLockBaseAddress(buffer: CFTypeRef, flags: 
     let Some(state) = state(buffer) else {
         return INVALID_ARGUMENT;
     };
+    if let Some(surface) = state.memory.surface() {
+        // SAFETY: the state retains the IOSurface.
+        if unsafe { iosurface::IOSurfaceLock(surface, flags as u32, std::ptr::null_mut()) }
+            != SUCCESS
+        {
+            return ERROR;
+        }
+    }
     // An overflowing count is refused rather than wrapped back to unlocked.
     match state
         .locks
         .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
     {
         Ok(_) => SUCCESS,
-        Err(_) => ERROR,
+        Err(_) => {
+            if let Some(surface) = state.memory.surface() {
+                // SAFETY: undo the surface lock this call took.
+                unsafe {
+                    iosurface::IOSurfaceUnlock(surface, flags as u32, std::ptr::null_mut());
+                }
+            }
+            ERROR
+        }
     }
 }
 
@@ -1007,20 +1431,24 @@ pub unsafe extern "C" fn CVPixelBufferUnlockBaseAddress(buffer: CFTypeRef, flags
     let Some(state) = state(buffer) else {
         return INVALID_ARGUMENT;
     };
-    match state
+    let result = match state
         .locks
         .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
     {
         Ok(_) => SUCCESS,
         Err(_) => ERROR,
+    };
+    if result == SUCCESS
+        && let Some(surface) = state.memory.surface()
+        // SAFETY: this call removes one successful surface lock.
+        && unsafe { iosurface::IOSurfaceUnlock(surface, flags as u32, std::ptr::null_mut()) }
+            != SUCCESS
+    {
+        return ERROR;
     }
+    result
 }
 
-/// A CPU-allocated CVPixelBuffer has no IOSurface backing.
-///
-/// FIXME (ACCURACY): a buffer created with kCVPixelBufferIOSurfacePropertiesKey
-/// is IOSurface-backed on macOS; here it is CPU memory and this answers NULL,
-/// which callers must already handle for buffers made without that key.
 pub unsafe extern "C" fn CVPixelBufferGetIOSurface(buffer: CFTypeRef) -> CFTypeRef {
     forward_foreign!(
         c"CVPixelBufferGetIOSurface",
@@ -1028,7 +1456,9 @@ pub unsafe extern "C" fn CVPixelBufferGetIOSurface(buffer: CFTypeRef) -> CFTypeR
         fn(CFTypeRef) -> CFTypeRef,
         (buffer)
     );
-    std::ptr::null()
+    state(buffer)
+        .and_then(|state| state.memory.surface())
+        .unwrap_or(std::ptr::null())
 }
 
 /// A copy of this runtime's `buffer` made by the host CoreVideo, for a host
@@ -1116,6 +1546,7 @@ pub fn host_copy(_buffer: CFTypeRef) -> Option<CFTypeRef> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use corefoundation::callbacks::Policy;
 
     fn create(w: usize, h: usize, format: u32) -> CFTypeRef {
         let mut out = std::ptr::null();
@@ -1127,6 +1558,280 @@ mod tests {
         );
         assert!(!out.is_null());
         out
+    }
+
+    fn dictionary(pairs: &[(&str, CFTypeRef)]) -> CFTypeRef {
+        let pairs: Vec<_> = pairs
+            .iter()
+            .map(|(name, value)| (key(name), *value))
+            .collect();
+        corefoundation::collections::new_dictionary(
+            &pairs,
+            Policy::from_key_callbacks(),
+            Policy::from_type_callbacks(),
+            false,
+        )
+    }
+
+    fn float_dictionary(pairs: &[(&str, f64)]) -> CFTypeRef {
+        let values: Vec<_> = pairs
+            .iter()
+            .map(|(_, value)| {
+                corefoundation::collections::new_number(corefoundation::collections::Number::Float(
+                    *value,
+                ))
+            })
+            .collect();
+        let entries: Vec<_> = pairs
+            .iter()
+            .zip(&values)
+            .map(|((name, _), value)| (*name, *value))
+            .collect();
+        let result = dictionary(&entries);
+        for value in values {
+            // SAFETY: the dictionary retained each number.
+            unsafe { corefoundation::api::CFRelease(value) };
+        }
+        result
+    }
+
+    #[test]
+    fn an_iosurface_is_the_pixel_buffer_backing_and_lives_with_it() {
+        let options = numeric_dictionary(&[
+            ("IOSurfaceWidth", 7),
+            ("IOSurfaceHeight", 5),
+            ("IOSurfaceBytesPerElement", 4),
+            ("IOSurfaceBytesPerRow", 64),
+            ("IOSurfaceAllocSize", 320),
+            ("IOSurfacePixelFormat", BGRA as usize),
+        ]);
+        // SAFETY: complete packed properties.
+        let surface = unsafe { iosurface::IOSurfaceCreate(options) };
+        assert!(!surface.is_null());
+        let mut buffer = std::ptr::null();
+        // SAFETY: live objects and writable output.
+        unsafe {
+            assert_eq!(
+                CVPixelBufferCreateWithIOSurface(
+                    std::ptr::null(),
+                    surface,
+                    std::ptr::null(),
+                    &mut buffer,
+                ),
+                SUCCESS
+            );
+            assert_eq!(CVPixelBufferGetIOSurface(buffer), surface);
+            assert_eq!(iosurface::IOSurfaceGetUseCount(surface), 1);
+            assert_eq!(CVPixelBufferGetWidth(buffer), 7);
+            assert_eq!(CVPixelBufferGetHeight(buffer), 5);
+            assert_eq!(CVPixelBufferGetPixelFormatType(buffer), BGRA);
+            assert_eq!(CVPixelBufferLockBaseAddress(buffer, 0), SUCCESS);
+            assert_eq!(
+                CVPixelBufferGetBaseAddress(buffer),
+                iosurface::IOSurfaceGetBaseAddress(surface)
+            );
+            assert_eq!(CVPixelBufferUnlockBaseAddress(buffer, 0), SUCCESS);
+            CVPixelBufferRelease(buffer);
+            assert_eq!(iosurface::IOSurfaceGetUseCount(surface), 0);
+
+            let exact_stride = corefoundation::collections::new_number(
+                corefoundation::collections::Number::Integer(64),
+            );
+            let attrs = dictionary(&[
+                (
+                    "IOSurfaceDoNotIncrementUseCount",
+                    corefoundation::collections::boolean(true),
+                ),
+                ("ExactBytesPerRow", exact_stride),
+            ]);
+            corefoundation::api::CFRelease(exact_stride);
+            iosurface::IOSurfaceIncrementUseCount(surface);
+            assert_eq!(
+                CVPixelBufferCreateWithIOSurface(std::ptr::null(), surface, attrs, &mut buffer),
+                SUCCESS
+            );
+            assert_eq!(CVPixelBufferGetIOSurface(buffer), surface);
+            assert_eq!(iosurface::IOSurfaceGetUseCount(surface), 1);
+            CVPixelBufferRelease(buffer);
+            assert_eq!(iosurface::IOSurfaceGetUseCount(surface), 1);
+            iosurface::IOSurfaceDecrementUseCount(surface);
+            corefoundation::api::CFRelease(attrs);
+
+            let wrong_stride = numeric_dictionary(&[("ExactBytesPerRow", 128)]);
+            assert_eq!(
+                CVPixelBufferCreateWithIOSurface(
+                    std::ptr::null(),
+                    surface,
+                    wrong_stride,
+                    &mut buffer
+                ),
+                INVALID_ARGUMENT
+            );
+            assert!(buffer.is_null());
+            assert_eq!(iosurface::IOSurfaceGetUseCount(surface), 0);
+            corefoundation::api::CFRelease(wrong_stride);
+            corefoundation::api::CFRelease(surface);
+            corefoundation::api::CFRelease(options);
+        }
+    }
+
+    #[test]
+    fn a_single_surface_plane_is_still_a_packed_pixel_buffer() {
+        let description = numeric_dictionary(&[
+            ("IOSurfacePlaneWidth", 7),
+            ("IOSurfacePlaneHeight", 5),
+            ("IOSurfacePlaneBytesPerElement", 4),
+            ("IOSurfacePlaneBytesPerRow", 64),
+            ("IOSurfacePlaneOffset", 0),
+            ("IOSurfacePlaneSize", 320),
+        ]);
+        let list = corefoundation::collections::new_array(
+            &[description],
+            Policy::from_type_callbacks(),
+            false,
+        );
+        let options = numeric_dictionary(&[
+            ("IOSurfaceWidth", 7),
+            ("IOSurfaceHeight", 5),
+            ("IOSurfaceBytesPerElement", 4),
+            ("IOSurfaceBytesPerRow", 64),
+            ("IOSurfaceAllocSize", 320),
+            ("IOSurfacePixelFormat", BGRA as usize),
+        ]);
+        unsafe { corefoundation::collections::dictionary(options) }
+            .expect("options")
+            .set(key("IOSurfacePlaneInfo"), list);
+        // SAFETY: complete surface properties and writable output.
+        unsafe {
+            let surface = iosurface::IOSurfaceCreate(options);
+            assert_eq!(iosurface::IOSurfaceGetPlaneCount(surface), 1);
+            let mut buffer = std::ptr::null();
+            assert_eq!(
+                CVPixelBufferCreateWithIOSurface(
+                    std::ptr::null(),
+                    surface,
+                    std::ptr::null(),
+                    &mut buffer,
+                ),
+                SUCCESS
+            );
+            assert_eq!(CVPixelBufferGetPlaneCount(buffer), 0);
+            assert_eq!(CVPixelBufferGetWidthOfPlane(buffer, 0), 7);
+            CVPixelBufferRelease(buffer);
+            corefoundation::api::CFRelease(surface);
+            corefoundation::api::CFRelease(options);
+            corefoundation::api::CFRelease(list);
+            corefoundation::api::CFRelease(description);
+        }
+    }
+
+    #[test]
+    fn iosurface_properties_make_packed_and_planar_backings() {
+        let empty = dictionary(&[]);
+        let attrs = dictionary(&[("IOSurfaceProperties", empty)]);
+        for (format, plane_count) in [(BGRA, 0), (NV12_VIDEO, 2), (I420_VIDEO, 3)] {
+            let mut buffer = std::ptr::null();
+            // SAFETY: live attributes and writable output.
+            unsafe {
+                assert_eq!(
+                    CVPixelBufferCreate(std::ptr::null(), 7, 5, format, attrs, &mut buffer),
+                    SUCCESS
+                );
+                let surface = CVPixelBufferGetIOSurface(buffer);
+                assert!(!surface.is_null());
+                assert_eq!(iosurface::IOSurfaceGetPlaneCount(surface), plane_count);
+                assert_eq!(iosurface::IOSurfaceGetUseCount(surface), 1);
+                assert_eq!(CVPixelBufferLockBaseAddress(buffer, 0), SUCCESS);
+                if plane_count == 0 {
+                    assert_eq!(
+                        CVPixelBufferGetBaseAddressOfPlane(buffer, 0),
+                        iosurface::IOSurfaceGetBaseAddress(surface)
+                    );
+                } else {
+                    for index in 0..plane_count {
+                        assert_eq!(
+                            CVPixelBufferGetBaseAddressOfPlane(buffer, index),
+                            iosurface::IOSurfaceGetBaseAddressOfPlane(surface, index)
+                        );
+                    }
+                }
+                assert_eq!(CVPixelBufferUnlockBaseAddress(buffer, 0), SUCCESS);
+                CVPixelBufferRelease(buffer);
+            }
+        }
+        // SAFETY: owned test dictionaries.
+        unsafe {
+            corefoundation::api::CFRelease(attrs);
+            corefoundation::api::CFRelease(empty);
+        }
+    }
+
+    #[test]
+    fn display_size_uses_dimensions_then_aperture_and_pixel_aspect() {
+        let buffer = create(16, 9, BGRA);
+        let clean = float_dictionary(&[
+            ("Width", 12.5),
+            ("Height", 8.5),
+            ("HorizontalOffset", 0.25),
+            ("VerticalOffset", -0.25),
+        ]);
+        let aspect = float_dictionary(&[("HorizontalSpacing", 4.0), ("VerticalSpacing", 3.0)]);
+        // SAFETY: live buffer, attachment keys and dictionaries.
+        unsafe {
+            CVBufferSetAttachment(buffer, key("CVCleanAperture"), clean, 0);
+            CVBufferSetAttachment(buffer, key("CVPixelAspectRatio"), aspect, 0);
+            assert_eq!(
+                CVImageBufferGetDisplaySize(buffer),
+                CGSize {
+                    width: f64::from(12.5f32) * (4.0 / 3.0),
+                    height: f64::from(8.5f32),
+                }
+            );
+
+            let dimensions = float_dictionary(&[("Width", 6.25), ("Height", 3.5)]);
+            CVBufferSetAttachment(buffer, key("CVDisplayDimensions"), dimensions, 0);
+            assert_eq!(
+                CVImageBufferGetDisplaySize(buffer),
+                CGSize {
+                    width: f64::from(6.25f32),
+                    height: f64::from(3.5f32),
+                }
+            );
+            let incomplete_dimensions = float_dictionary(&[("Width", 6.25)]);
+            CVBufferSetAttachment(buffer, key("CVDisplayDimensions"), incomplete_dimensions, 0);
+            assert_eq!(CVImageBufferGetDisplaySize(buffer), CGSize::default());
+            let width = corefoundation::collections::new_number(
+                corefoundation::collections::Number::Float(6.25),
+            );
+            let invalid_dimensions = dictionary(&[
+                ("Width", width),
+                ("Height", corefoundation::collections::boolean(true)),
+            ]);
+            corefoundation::api::CFRelease(width);
+            CVBufferSetAttachment(buffer, key("CVDisplayDimensions"), invalid_dimensions, 0);
+            assert_eq!(CVImageBufferGetDisplaySize(buffer), CGSize::default());
+            CVBufferRemoveAttachment(buffer, key("CVDisplayDimensions"));
+            let incomplete = float_dictionary(&[("Width", 2.0), ("Height", 2.0)]);
+            CVBufferSetAttachment(buffer, key("CVCleanAperture"), incomplete, 0);
+            assert_eq!(
+                CVImageBufferGetDisplaySize(buffer),
+                CGSize {
+                    width: 16.0 * (4.0 / 3.0),
+                    height: 9.0,
+                }
+            );
+            for object in [
+                clean,
+                aspect,
+                dimensions,
+                incomplete_dimensions,
+                invalid_dimensions,
+                incomplete,
+            ] {
+                corefoundation::api::CFRelease(object);
+            }
+            CVPixelBufferRelease(buffer);
+        }
     }
 
     #[test]

@@ -4,11 +4,9 @@ use super::*;
 
 /// A surface format to present in.
 ///
-/// `B8G8R8A8_UNORM` first, because that is `MTLPixelFormatBGRA8Unorm` - what
-/// a `CAMetalLayer` defaults to and what a guest almost always renders - so
-/// the blit is a copy rather than a conversion. Anything else the surface
-/// offers still works: `vkCmdBlitImage` converts, which is the whole reason
-/// presentation is a blit and not a copy.
+/// Prefer the UNORM format of display-encoded AppKit backing stores.
+/// Metal drawables can use either transfer function, so the presentation
+/// copy preserves the encoding independently of the chosen surface format.
 pub(super) fn choose_format(formats: &[vk::SurfaceFormatKHR]) -> Option<vk::SurfaceFormatKHR> {
     let wanted = |format: vk::Format| {
         formats.iter().copied().find(|candidate| {
@@ -227,8 +225,20 @@ pub(super) fn whole_color() -> vk::ImageSubresourceLayers {
     }
 }
 
-/// Image copies preserve texels without filtering. Scaled, flipped and
-/// format-converting transfers still need the blitter.
+/// Copy unscaled, aligned display bytes in the same channel order.
+pub(super) fn same_display_channels(source: vk::Format, target: vk::Format) -> bool {
+    use vk::Format as F;
+    source == target
+        || matches!(
+            (source, target),
+            (F::B8G8R8A8_UNORM, F::B8G8R8A8_SRGB)
+                | (F::B8G8R8A8_SRGB, F::B8G8R8A8_UNORM)
+                | (F::R8G8B8A8_UNORM, F::R8G8B8A8_SRGB)
+                | (F::R8G8B8A8_SRGB, F::R8G8B8A8_UNORM)
+        )
+}
+
+/// Scaled, flipped and channel-converting transfers need the blitter.
 pub(super) fn copy_extent(
     source_format: vk::Format,
     from: [vk::Offset3D; 2],
@@ -243,7 +253,7 @@ pub(super) fn copy_extent(
         ))
     };
     let (width, height, depth) = dimensions(from)?;
-    if source_format != target_format
+    if !same_display_channels(source_format, target_format)
         || dimensions(to) != Some((width, height, depth))
         || width <= 0
         || height <= 0
@@ -271,6 +281,7 @@ pub(super) unsafe fn copy_or_blit(
     target: (vk::Image, vk::Format),
     target_layout: vk::ImageLayout,
     to: [vk::Offset3D; 2],
+    scratch: Option<vk::Image>,
 ) {
     if let Some(extent) = copy_extent(source.1, from, target.1, to) {
         let region = vk::ImageCopy::default()
@@ -292,14 +303,14 @@ pub(super) unsafe fn copy_or_blit(
         crate::stats::count(crate::stats::Counter::PresentImageCopies);
     } else {
         unsafe {
-            blit(
+            blit_for_display(
                 device,
                 command_buffer,
                 source.0,
                 from,
-                target.0,
-                target_layout,
+                (target.0, target_layout),
                 to,
+                scratch,
             )
         };
     }
@@ -338,6 +349,131 @@ pub(super) unsafe fn blit(
             vk::Filter::LINEAR,
         )
     };
+}
+
+impl Swapchain {
+    /// Cache at most one image per encoding and channel order at window size.
+    /// Rebuild and teardown wait for its last transfer before freeing it.
+    pub(super) fn display_blit_scratch(
+        &mut self,
+        source: vk::Format,
+        target: vk::Format,
+    ) -> Result<Option<vk::Image>, String> {
+        use vk::Format as F;
+        let display_format = |format| {
+            matches!(
+                format,
+                F::B8G8R8A8_UNORM | F::R8G8B8A8_UNORM | F::B8G8R8A8_SRGB | F::R8G8B8A8_SRGB
+            )
+        };
+        if !display_format(source)
+            || !display_format(target)
+            || gpu::is_srgb(source) == gpu::is_srgb(target)
+        {
+            return Ok(None);
+        }
+        let format = gpu::srgb_twin(target).expect("display format has an sRGB twin");
+        if let Some(existing) = self
+            .display_blit_images
+            .iter()
+            .find(|lease| lease.image.format == format)
+        {
+            return Ok(Some(existing.image.image));
+        }
+        let lease = BackingImageLease::create_for_window(
+            self.gpu,
+            self.window,
+            &ImageDescription {
+                image_type: vk::ImageType::TYPE_2D,
+                view_type: vk::ImageViewType::TYPE_2D,
+                format,
+                width: self.extent.width,
+                height: self.extent.height,
+                depth: 1,
+                levels: 1,
+                layers: 1,
+                samples: 1,
+                usage: gpu::USAGE_SHADER_READ,
+                cube: false,
+                components: vk::ComponentMapping::default(),
+            },
+        )?;
+        let image = lease.image.image;
+        self.display_blit_images.push(lease);
+        Ok(Some(image))
+    }
+}
+
+/// Scale and swizzle in the source's encoding, then carry those bytes to the
+/// display image. A plain blit between sRGB and UNORM would change the RGB
+/// values even though both presentation paths carry display-encoded pixels.
+///
+/// # Safety
+///
+/// All images belong to the device. The scratch is in GENERAL, has the
+/// destination extent and channel order, and uses the source's encoding.
+/// The destination offsets describe a nonempty, non-inverted 2D rectangle.
+unsafe fn blit_for_display(
+    device: &ash::Device,
+    command_buffer: vk::CommandBuffer,
+    source: vk::Image,
+    from: [vk::Offset3D; 2],
+    (target, target_layout): (vk::Image, vk::ImageLayout),
+    to: [vk::Offset3D; 2],
+    scratch: Option<vk::Image>,
+) {
+    unsafe {
+        let Some(scratch) = scratch else {
+            blit(
+                device,
+                command_buffer,
+                source,
+                from,
+                target,
+                target_layout,
+                to,
+            );
+            return;
+        };
+        let layout = vk::ImageLayout::GENERAL;
+        barrier(
+            device,
+            command_buffer,
+            scratch,
+            layout,
+            layout,
+            vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::TRANSFER_WRITE,
+        );
+        blit(device, command_buffer, source, from, scratch, layout, to);
+        barrier(
+            device,
+            command_buffer,
+            scratch,
+            layout,
+            layout,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::TRANSFER_READ,
+        );
+        let region = vk::ImageCopy::default()
+            .src_subresource(whole_color())
+            .src_offset(to[0])
+            .dst_subresource(whole_color())
+            .dst_offset(to[0])
+            .extent(vk::Extent3D {
+                width: (to[1].x - to[0].x) as u32,
+                height: (to[1].y - to[0].y) as u32,
+                depth: 1,
+            });
+        device.cmd_copy_image(
+            command_buffer,
+            scratch,
+            layout,
+            target,
+            target_layout,
+            &[region],
+        );
+    }
 }
 
 /// # Safety

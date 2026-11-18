@@ -749,6 +749,11 @@ const CV_CONSTANTS: &[(&str, &str)] = &[
         "_kCVPixelBufferBytesPerRowAlignmentKey",
         "BytesPerRowAlignment",
     ),
+    ("_kCVPixelBufferExactBytesPerRowKey", "ExactBytesPerRow"),
+    (
+        "_kCVPixelBufferDoNotIncrementUseCountKey",
+        "IOSurfaceDoNotIncrementUseCount",
+    ),
     ("_kCVPixelBufferPlaneAlignmentKey", "PlaneAlignment"),
     (
         "_kCVPixelBufferIOSurfacePropertiesKey",
@@ -822,7 +827,20 @@ const CV_CONSTANTS: &[(&str, &str)] = &[
         "_kCVImageBufferCGColorSpaceKey",
         "CVImageBufferCGColorSpace",
     ),
+    ("_kCVImageBufferDisplayDimensionsKey", "CVDisplayDimensions"),
+    ("_kCVImageBufferDisplayWidthKey", "Width"),
+    ("_kCVImageBufferDisplayHeightKey", "Height"),
     ("_kCVImageBufferCleanApertureKey", "CVCleanAperture"),
+    ("_kCVImageBufferCleanApertureWidthKey", "Width"),
+    ("_kCVImageBufferCleanApertureHeightKey", "Height"),
+    (
+        "_kCVImageBufferCleanApertureHorizontalOffsetKey",
+        "HorizontalOffset",
+    ),
+    (
+        "_kCVImageBufferCleanApertureVerticalOffsetKey",
+        "VerticalOffset",
+    ),
     ("_kCVImageBufferPixelAspectRatioKey", "CVPixelAspectRatio"),
     (
         "_kCVImageBufferPixelAspectRatioHorizontalSpacingKey",

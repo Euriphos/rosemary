@@ -308,6 +308,14 @@ pub unsafe extern "C" fn CVDisplayLinkIsRunning(handle: *mut c_void) -> u8 {
     }) as u8
 }
 
+/// `CVTimeStampFlags` reported by macOS 15 `CVXTime::getCurrentTime` (`27`).
+const VIDEO_TIME_VALID: u64 = 1 << 0;
+const HOST_TIME_VALID: u64 = 1 << 1;
+const VIDEO_REFRESH_PERIOD_VALID: u64 = 1 << 3;
+const RATE_SCALAR_VALID: u64 = 1 << 4;
+const DISPLAY_LINK_TIMESTAMP_FLAGS: u64 =
+    VIDEO_TIME_VALID | HOST_TIME_VALID | VIDEO_REFRESH_PERIOD_VALID | RATE_SCALAR_VALID;
+
 /// One turn of the link: build the two timestamps and call the guest.
 ///
 /// `info` is the link's handle, which is how one function serves them all.
@@ -323,20 +331,23 @@ unsafe extern "C" fn fire(_timer: *const c_void, info: *mut c_void) {
         guard.frame += 1;
         let scale = 1_000_000_000i32;
         let elapsed = guard.started.elapsed().as_secs_f64();
+        let host_now = darwin::mach::host_time();
+        let refresh_period = (guard.period * scale as f64) as i64;
         let now = TimeStamp {
             version: 0,
             video_time_scale: scale,
             video_time: (elapsed * scale as f64) as i64,
-            host_time: elapsed.to_bits(),
+            host_time: host_now,
             rate_scalar: 1.0,
-            video_refresh_period: (guard.period * scale as f64) as i64,
+            video_refresh_period: refresh_period,
             smpte_time: [0; 24],
-            flags: 0,
+            flags: DISPLAY_LINK_TIMESTAMP_FLAGS,
             reserved: 0,
         };
         // The frame after this one, which is what "output time" means.
         let output = TimeStamp {
-            video_time: now.video_time + now.video_refresh_period,
+            video_time: now.video_time + refresh_period,
+            host_time: host_now.saturating_add(refresh_period.max(0) as u64),
             ..now
         };
         (callback, guard.context, now, output)
@@ -366,6 +377,7 @@ exports::exports! {
         "CVBufferRetain" => pixel_buffer::CVBufferRetain,
         "CVBufferRelease" => pixel_buffer::CVBufferRelease,
         "CVPixelBufferCreate" => pixel_buffer::CVPixelBufferCreate,
+        "CVPixelBufferCreateWithIOSurface" => pixel_buffer::CVPixelBufferCreateWithIOSurface,
         "CVPixelBufferRetain" => pixel_buffer::CVPixelBufferRetain,
         "CVPixelBufferRelease" => pixel_buffer::CVPixelBufferRelease,
         "CVPixelBufferGetTypeID" => pixel_buffer::CVPixelBufferGetTypeID,
@@ -431,6 +443,13 @@ mod tests {
         // SAFETY: two timestamps the caller built on its own frame.
         unsafe {
             assert!((*output).video_time > (*now).video_time, "output is later");
+            assert!(
+                (*output).host_time > (*now).host_time,
+                "output host_time is later"
+            );
+            assert_eq!((*now).flags, DISPLAY_LINK_TIMESTAMP_FLAGS);
+            assert_eq!((*output).flags, DISPLAY_LINK_TIMESTAMP_FLAGS);
+            assert!((*now).host_time <= darwin::mach::host_time());
         }
         SUCCESS
     }

@@ -241,6 +241,7 @@ struct Swapchain {
     /// Where layers accumulate when the window has more than one. `None`
     /// while a single layer covers the window, which needs no accumulator.
     composite: Option<Arc<CompositeImage>>,
+    display_blit_images: Vec<Arc<BackingImageLease>>,
     /// The latest full-window opaque drawable, retained until a later direct
     /// frame replaces it or a second layer needs it as a GPU snapshot.
     direct: Option<DirectLayer>,
@@ -432,6 +433,8 @@ struct PreparedPresent {
     acquired: vk::Semaphore,
     done: vk::Fence,
     composite: Option<vk::Image>,
+    layer_blit_scratch: Option<vk::Image>,
+    window_blit_scratch: Option<vk::Image>,
 }
 
 #[derive(Clone)]
@@ -4337,6 +4340,16 @@ impl Swapchain {
             ScenePrepared::Deferred => return Ok(None),
             ScenePrepared::Ready(work) => Some(work),
         };
+        let composite_format = self
+            .composite
+            .as_ref()
+            .expect("window layer accumulator")
+            .format;
+        let display_blit_scratch = if scene_work.is_none() {
+            self.display_blit_scratch(source.format, composite_format)?
+        } else {
+            None
+        };
 
         let device = &self.gpu.device;
         let begin = vk::CommandBufferBeginInfo::default()
@@ -4400,28 +4413,30 @@ impl Swapchain {
                                     ..*frame
                                 };
                                 if let Some(into) = clamp(&part, self.extent) {
-                                    blit(
+                                    copy_or_blit(
                                         device,
                                         command_buffer,
-                                        source.image,
+                                        (source.image, source.format),
                                         source_of(into, frame, (source.width, source.height)),
-                                        composite,
+                                        (composite, composite_format),
                                         vk::ImageLayout::GENERAL,
                                         into,
+                                        display_blit_scratch,
                                     );
                                 }
                             }
                         }
                         None => {
                             if let Some(into) = clamp(frame, self.extent) {
-                                blit(
+                                copy_or_blit(
                                     device,
                                     command_buffer,
-                                    source.image,
+                                    (source.image, source.format),
                                     source_of(into, frame, (source.width, source.height)),
-                                    composite,
+                                    (composite, composite_format),
                                     vk::ImageLayout::GENERAL,
                                     into,
+                                    display_blit_scratch,
                                 );
                             }
                         }
@@ -4485,7 +4500,7 @@ impl Swapchain {
             )
         };
         let (prepared, request) = self
-            .prepare_present(if direct { None } else { Some(&[]) }, false)?
+            .prepare_present(source.format, if direct { None } else { Some(&[]) }, false)?
             .ok_or("layer compositor failed to reserve present frame")?;
         Ok(PreparedComposite {
             frame,
@@ -4865,6 +4880,7 @@ impl Swapchain {
             blitted: Vec::new(),
             presented: Vec::new(),
             composite: None,
+            display_blit_images: Vec::new(),
             direct: None,
             layers: Vec::new(),
             scene_layers: Vec::new(),
@@ -5189,6 +5205,9 @@ impl Swapchain {
         self.composite_shape = None;
         self.composite_dirty_since = (keep_fifo || keep_direct).then(Instant::now);
         self.format = chosen.format;
+        if self.extent != extent {
+            self.display_blit_images.clear();
+        }
         self.extent = extent;
         self.images = images;
         if !keep_fifo {
@@ -5398,6 +5417,7 @@ impl Swapchain {
     /// state lock for the blocking image acquisition.
     fn prepare_present(
         &mut self,
+        source_format: vk::Format,
         regions: Option<&[Region]>,
         nonblocking: bool,
     ) -> Result<Option<(PreparedPresent, AcquireRequest)>, String> {
@@ -5407,13 +5427,24 @@ impl Swapchain {
         // The corners pass reads the composite, so a window with it always
         // has one.
         let direct = self.direct.is_some() && regions.is_none() && self.corners.is_none();
-        let composite = match direct {
-            true => None,
-            false => Some(self.composite()?),
+        let composite = if direct {
+            None
+        } else {
+            self.composite()?;
+            Some(PresentSource::from(
+                self.composite.as_ref().expect("window layer accumulator"),
+            ))
         };
         if let Some(corners) = self.corners.as_mut() {
             corners.prepare(self.extent.width, self.extent.height)?;
         }
+        let layer_format = composite.map_or(self.format, |image| image.format);
+        let layer_blit_scratch = self.display_blit_scratch(source_format, layer_format)?;
+        let window_blit_scratch = if let Some(composite) = composite {
+            self.display_blit_scratch(composite.format, self.format)?
+        } else {
+            None
+        };
 
         let in_flight = frame_slots(self.present_mode);
         let slot = self.frame % in_flight;
@@ -5456,7 +5487,9 @@ impl Swapchain {
                 command_buffer,
                 acquired,
                 done,
-                composite,
+                composite: composite.map(|image| image.image),
+                layer_blit_scratch,
+                window_blit_scratch,
             },
             AcquireRequest {
                 handle: self.handle,
@@ -5496,6 +5529,8 @@ impl Swapchain {
             acquired,
             done,
             composite,
+            layer_blit_scratch,
+            window_blit_scratch,
         } = prepared;
         self.frames[slot].acquire_pending = true;
         // Until a successful queue submission consumes the acquired
@@ -5606,6 +5641,7 @@ impl Swapchain {
                 // The layer's own rectangle of the accumulator, then the
                 // whole accumulator into the image being presented.
                 Some(composite) => {
+                    let composite_format = self.composite.as_ref().expect("made above").format;
                     // A layer wholly off the edge of its window contributes
                     // nothing; what the composite already holds is still
                     // what the window shows, so it is presented unchanged.
@@ -5620,28 +5656,30 @@ impl Swapchain {
                                     ..*frame
                                 };
                                 if let Some(into) = clamp(&part, self.extent) {
-                                    blit(
+                                    copy_or_blit(
                                         device,
                                         command_buffer,
-                                        source.image,
+                                        (source.image, source.format),
                                         source_of(into, frame, (source.width, source.height)),
-                                        composite,
+                                        (composite, composite_format),
                                         vk::ImageLayout::GENERAL,
                                         into,
+                                        layer_blit_scratch,
                                     );
                                 }
                             }
                         }
                         None => {
                             if let Some(into) = clamp(frame, self.extent) {
-                                blit(
+                                copy_or_blit(
                                     device,
                                     command_buffer,
-                                    source.image,
+                                    (source.image, source.format),
                                     source_of(into, frame, (source.width, source.height)),
-                                    composite,
+                                    (composite, composite_format),
                                     vk::ImageLayout::GENERAL,
                                     into,
+                                    layer_blit_scratch,
                                 );
                             }
                         }
@@ -5685,6 +5723,7 @@ impl Swapchain {
                             (target, self.format),
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                             clipped,
+                            window_blit_scratch,
                         );
                     }
                 }
@@ -5703,6 +5742,7 @@ impl Swapchain {
                             (target, self.format),
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                             into,
+                            layer_blit_scratch,
                         );
                     }
                 }
