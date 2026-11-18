@@ -15,6 +15,9 @@ pub struct Loader {
     /// framework the runtime provides lives there - `/System/Library/Frameworks`
     /// and each `X.framework` in it.
     pub virtual_directory: fn(&str) -> bool,
+    /// Whether a guest path names an image supplied by the runtime rather than
+    /// a file in the prefix.
+    pub virtual_file: fn(&str) -> bool,
     /// `dlopen` of a guest path, or of the main program for `None`, as a handle.
     pub open: fn(Option<&str>) -> Option<u64>,
     /// `dlsym` on a handle [`Loader::open`] returned, as a guest-callable
@@ -57,6 +60,13 @@ pub fn virtual_directory(path: &str) -> bool {
     LOADER
         .get()
         .is_some_and(|loader| (loader.virtual_directory)(path))
+}
+
+/// Whether `path` is an image supplied by the runtime rather than the prefix.
+pub fn virtual_file(path: &str) -> bool {
+    LOADER
+        .get()
+        .is_some_and(|loader| (loader.virtual_file)(path))
 }
 
 /// Load the image at the guest path `path`, or name the main program for

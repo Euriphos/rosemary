@@ -1,5 +1,6 @@
 use objc::object::Id;
 use objc::sel::Sel;
+use std::ffi::{CStr, CString, c_char, c_void};
 
 use crate::define::{class_methods, methods};
 
@@ -39,6 +40,14 @@ fn country() -> String {
 /// the place rather than reading a preference.
 pub(crate) fn country_code() -> String {
     country()
+}
+
+/// The ISO 3166 country a specific `NSLocale` instance names.
+pub(crate) fn country_of(object: Id) -> String {
+    unsafe { locale_of(object) }
+        .country
+        .clone()
+        .unwrap_or_default()
 }
 
 /// Whether this locale's language is English.
@@ -210,6 +219,259 @@ unsafe extern "C" fn current_locale(_class: Id, _sel: Sel) -> Id {
 unsafe extern "C" fn preferred_languages(_class: Id, _sel: Sel) -> Id {
     // SAFETY: a fresh object this call owns.
     unsafe { corefoundation::api::CFAutorelease(preferred_languages_array()) as Id }
+}
+
+type GetIsoLanguages = unsafe extern "C" fn() -> *const *const c_char;
+type GetCharacterOrientation = unsafe extern "C" fn(*const c_char, *mut i32) -> i32;
+
+/// Look up a C entry point in the bundled or host `libicuuc`.
+///
+/// ICU renames exported C symbols with its major version on Linux.  Rosemary's
+/// bundle carries a versioned `libicuuc`, so both the soname and symbol suffix
+/// are discovered once instead of baking the current package's major into the
+/// Foundation API.
+fn icu_symbol(symbol_base: &str) -> Option<usize> {
+    static HANDLE: std::sync::OnceLock<Option<(usize, Option<u32>)>> = std::sync::OnceLock::new();
+    let &(handle, suffix) = HANDLE
+        .get_or_init(|| {
+            let mut sonames = vec!["libicuuc.so".to_string()];
+            sonames.extend((40..=160).rev().map(|major| format!("libicuuc.so.{major}")));
+            for soname in sonames {
+                let Ok(soname) = CString::new(soname) else {
+                    continue;
+                };
+                // SAFETY: a NUL-terminated soname, and successful handles are kept
+                // open for the process because cached functions point into it.
+                let handle =
+                    unsafe { libc::dlopen(soname.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+                if handle.is_null() {
+                    continue;
+                }
+                let unversioned = c"uloc_getISOLanguages";
+                // SAFETY: a live library handle and a NUL-terminated symbol.
+                if !unsafe { libc::dlsym(handle, unversioned.as_ptr()) }.is_null() {
+                    return Some((handle as usize, None));
+                }
+                for major in (40..=160).rev() {
+                    let Ok(name) = CString::new(format!("uloc_getISOLanguages_{major}")) else {
+                        continue;
+                    };
+                    // SAFETY: as above.
+                    if !unsafe { libc::dlsym(handle, name.as_ptr()) }.is_null() {
+                        return Some((handle as usize, Some(major)));
+                    }
+                }
+                // SAFETY: no cached address points into this unsuccessful handle.
+                unsafe { libc::dlclose(handle) };
+            }
+            None
+        })
+        .as_ref()?;
+    let name = match suffix {
+        Some(major) => CString::new(format!("{symbol_base}_{major}")).ok()?,
+        None => CString::new(symbol_base).ok()?,
+    };
+    // SAFETY: `handle` stays open for the lifetime of the process.
+    let found = unsafe { libc::dlsym(handle as *mut c_void, name.as_ptr()) };
+    (!found.is_null()).then_some(found as usize)
+}
+
+/// The host ICU entry Apple Foundation uses for this same list.
+fn iso_language_entry() -> Option<GetIsoLanguages> {
+    static ENTRY: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let address = *ENTRY.get_or_init(|| icu_symbol("uloc_getISOLanguages"));
+    // SAFETY: the resolver only stores this function's exact ICU entry.
+    address.map(|address| unsafe {
+        std::mem::transmute::<*mut c_void, GetIsoLanguages>(address as *mut c_void)
+    })
+}
+
+fn character_orientation_entry() -> Option<GetCharacterOrientation> {
+    static ENTRY: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let address = *ENTRY.get_or_init(|| icu_symbol("uloc_getCharacterOrientation"));
+    // SAFETY: the resolver only stores `uloc_getCharacterOrientation`.
+    address.map(|address| unsafe {
+        std::mem::transmute::<*mut c_void, GetCharacterOrientation>(address as *mut c_void)
+    })
+}
+
+/// `NSLocaleLanguageDirection` / `CFLocaleLanguageDirection`.
+mod language_direction {
+    pub const UNKNOWN: usize = 0;
+    pub const LEFT_TO_RIGHT: usize = 1;
+    pub const RIGHT_TO_LEFT: usize = 2;
+    /// Maximum ICU `ULayoutType` value mapped to `1..=4` in Foundation
+    /// (`Locale.Language.characterDirection.getter`: `ULOC_LAYOUT_BTT == 3`).
+    pub const MAX_ICU_LAYOUT: u32 = 3;
+}
+
+/// Canonicalize a locale or language string to BCP 47 form, matching
+/// `CFLocaleCreateCanonicalLanguageIdentifierFromString`.
+fn canonical_language_identifier(raw: &str) -> String {
+    let (before_at, keyword_part) = match raw.split_once('@') {
+        Some((head, tail)) => (head, Some(tail.replace(' ', ""))),
+        None => (raw, None),
+    };
+    let base = before_at.split('.').next().unwrap_or_default().trim();
+    if base.is_empty() {
+        return String::new();
+    }
+    let normalized = match base {
+        "aa_SAAHO" => "ssy".to_string(),
+        "no_BOKMAL" => "nb".to_string(),
+        "no_NYNORSK" => "nn".to_string(),
+        _ => {
+            let parts: Vec<&str> = base
+                .split(['_', '-'])
+                .filter(|part| !part.is_empty())
+                .collect();
+            let mut out = String::new();
+            for (index, part) in parts.iter().enumerate() {
+                if index > 0 {
+                    out.push('-');
+                }
+                if index == 0 {
+                    out.push_str(&part.to_ascii_lowercase());
+                } else if part.len() == 4 && part.chars().all(|c| c.is_ascii_alphabetic()) {
+                    let mut chars = part.chars();
+                    if let Some(first) = chars.next() {
+                        out.push(first.to_ascii_uppercase());
+                        out.push_str(&chars.as_str().to_ascii_lowercase());
+                    }
+                } else if (part.len() == 2 && part.chars().all(|c| c.is_ascii_alphabetic()))
+                    || (part.len() == 3 && part.chars().all(|c| c.is_ascii_digit()))
+                {
+                    out.push_str(&part.to_ascii_uppercase());
+                } else {
+                    out.push_str(part);
+                }
+            }
+            out
+        }
+    };
+    match keyword_part {
+        Some(kw) if !kw.is_empty() => format!("{normalized}@{kw}"),
+        _ => normalized,
+    }
+}
+
+/// Character direction for `iso_lang_code`, matching Apple Foundation's
+/// `uloc_getCharacterOrientation` + 1 mapping (`0x2677a0`).
+fn character_direction_for_language(iso_lang_code: &str) -> usize {
+    let trimmed = iso_lang_code.trim();
+    if trimmed.is_empty() {
+        return language_direction::UNKNOWN;
+    }
+    if let Some(entry) = character_orientation_entry()
+        && let Ok(c_str) = CString::new(trimmed.replace('-', "_"))
+    {
+        let mut status: i32 = 0;
+        // SAFETY: `c_str` is a NUL-terminated locale ID and `status` is writable.
+        let layout = unsafe { entry(c_str.as_ptr(), &mut status) };
+        if status <= 0 && layout >= 0 && (layout as u32) <= language_direction::MAX_ICU_LAYOUT {
+            return (layout as usize) + 1;
+        }
+        return language_direction::UNKNOWN;
+    }
+    const RTL_LANGUAGES: &[&str] = &[
+        "ar", "arc", "ckb", "dv", "fa", "he", "iw", "khw", "ks", "nqo", "ps", "sd", "syc", "syr",
+        "ug", "ur", "yi", "ji",
+    ];
+    let primary = trimmed
+        .split(['_', '-', '.', '@'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match RTL_LANGUAGES.contains(&primary.as_str()) {
+        true => language_direction::RIGHT_TO_LEFT,
+        false => language_direction::LEFT_TO_RIGHT,
+    }
+}
+
+unsafe extern "C" fn canonical_language_identifier_from_string(
+    _class: Id,
+    _sel: Sel,
+    string: Id,
+) -> Id {
+    if string.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `string` is a live `NSString`.
+    let raw = String::from_utf8_lossy(&unsafe { crate::string::bytes(string) }).into_owned();
+    autoreleased(&canonical_language_identifier(&raw))
+}
+
+unsafe extern "C" fn character_direction_for_language_objc(
+    _class: Id,
+    _sel: Sel,
+    iso_lang: Id,
+) -> usize {
+    if iso_lang.is_null() {
+        return language_direction::UNKNOWN;
+    }
+    // SAFETY: `iso_lang` is a live `NSString`.
+    let raw = String::from_utf8_lossy(&unsafe { crate::string::bytes(iso_lang) }).into_owned();
+    character_direction_for_language(&raw)
+}
+
+fn iso_language_strings() -> Option<Vec<String>> {
+    let entry = iso_language_entry()?;
+    // SAFETY: the ICU function takes no arguments and returns a static,
+    // null-terminated table of static C strings.
+    let table = unsafe { entry() };
+    if table.is_null() {
+        return None;
+    }
+    let mut languages = Vec::new();
+    for index in 0..4096 {
+        // SAFETY: ICU promises a null-terminated pointer table.  The generous
+        // bound keeps a corrupted provider from walking arbitrary memory.
+        let language = unsafe { *table.add(index) };
+        if language.is_null() {
+            return Some(languages);
+        }
+        // SAFETY: each table entry is a NUL-terminated ICU language code.
+        languages.push(
+            unsafe { CStr::from_ptr(language) }
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    None
+}
+
+/// The cached NSArray built from ICU's null-terminated ISO language table.
+///
+/// Apple implements `+[NSLocale ISOLanguageCodes]` by forwarding to the
+/// Foundation `_isoLanguageCodes` cache, whose initializer performs this same
+/// ICU walk.  The array is immortal because this is a borrowed class-method
+/// result rather than a Create/Copy result.
+fn iso_language_codes_array() -> Id {
+    static CODES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CODES.get_or_init(|| {
+        let languages = iso_language_strings().unwrap_or_else(|| {
+            objc::fail!("+[NSLocale ISOLanguageCodes]: bundled ICU has no uloc_getISOLanguages")
+        });
+        let strings: Vec<corefoundation::base::CFTypeRef> = languages
+            .iter()
+            .map(|language| crate::string::from_str(language) as corefoundation::base::CFTypeRef)
+            .collect();
+        let array = corefoundation::collections::new_array(
+            &strings,
+            corefoundation::callbacks::Policy::from_type_callbacks(),
+            false,
+        );
+        for string in strings {
+            // SAFETY: fresh strings now retained by the array.
+            unsafe { corefoundation::api::CFRelease(string) };
+        }
+        objc::arc::make_immortal(array as Id);
+        array as usize
+    }) as Id
+}
+
+unsafe extern "C" fn iso_language_codes(_class: Id, _sel: Sel) -> Id {
+    iso_language_codes_array()
 }
 
 /// The array [`preferred_languages`] answers, with one reference the caller owns.
@@ -506,6 +768,32 @@ pub mod cf {
         array as Id
     }
 
+    /// `CFLocaleIdentifier CFLocaleCreateCanonicalLanguageIdentifierFromString(
+    /// CFAllocatorRef, CFStringRef)`
+    unsafe extern "C" fn CFLocaleCreateCanonicalLanguageIdentifierFromString(
+        _allocator: Id,
+        locale_identifier: Id,
+    ) -> Id {
+        if locale_identifier.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: `locale_identifier` is a live `CFString`.
+        let raw = String::from_utf8_lossy(&unsafe { crate::string::bytes(locale_identifier) })
+            .into_owned();
+        crate::string::from_str(&super::canonical_language_identifier(&raw))
+    }
+
+    /// `CFLocaleLanguageDirection CFLocaleGetLanguageCharacterDirection(CFStringRef)`
+    unsafe extern "C" fn CFLocaleGetLanguageCharacterDirection(iso_lang_code: Id) -> usize {
+        if iso_lang_code.is_null() {
+            return super::language_direction::UNKNOWN;
+        }
+        // SAFETY: `iso_lang_code` is a live `CFString`.
+        let raw =
+            String::from_utf8_lossy(&unsafe { crate::string::bytes(iso_lang_code) }).into_owned();
+        super::character_direction_for_language(&raw)
+    }
+
     exports::exports! {
         functions {
             "CFLocaleCopyAvailableLocaleIdentifiers" => CFLocaleCopyAvailableLocaleIdentifiers,
@@ -515,6 +803,8 @@ pub mod cf {
             "CFLocaleCopyCurrent" => CFLocaleCopyCurrent,
             "CFLocaleGetIdentifier" => CFLocaleGetIdentifier,
             "CFLocaleGetValue" => CFLocaleGetValue,
+            "CFLocaleCreateCanonicalLanguageIdentifierFromString" => CFLocaleCreateCanonicalLanguageIdentifierFromString,
+            "CFLocaleGetLanguageCharacterDirection" => CFLocaleGetLanguageCharacterDirection,
         }
     }
 }
@@ -527,6 +817,12 @@ pub(crate) fn install() {
         "autoupdatingCurrentLocale" => current_locale, c"@16@0:8";
         "systemLocale" => current_locale, c"@16@0:8";
         "preferredLanguages" => preferred_languages, c"@16@0:8";
+        "ISOLanguageCodes" => iso_language_codes, c"@16@0:8";
+        "_isoLanguageCodes" => iso_language_codes, c"@16@0:8";
+        "canonicalLanguageIdentifierFromString:" => canonical_language_identifier_from_string, c"@24@0:8@16";
+        "_canonicalLanguageIdentifierFromString:" => canonical_language_identifier_from_string, c"@24@0:8@16";
+        "characterDirectionForLanguage:" => character_direction_for_language_objc, c"Q24@0:8@16";
+        "_characterDirectionForLanguage:" => character_direction_for_language_objc, c"Q24@0:8@16";
     });
     methods!(class, {
         "initWithLocaleIdentifier:" => init_with_identifier, c"@24@0:8@16";
@@ -567,6 +863,40 @@ mod tests {
             shared(),
             "and it is the locale every other call gets"
         );
+    }
+
+    #[test]
+    fn an_identifier_factory_makes_a_distinct_locale_with_its_components() {
+        crate::bootstrap();
+        let identifier = crate::string::from_str("fr_CA");
+        let object = new_named(identifier);
+        unsafe { corefoundation::api::CFRelease(identifier as _) };
+        assert!(!object.is_null());
+        assert_ne!(object, shared());
+        assert_eq!(
+            unsafe { crate::string::bytes(locale_identifier(object, std::ptr::null())) },
+            b"fr_CA"
+        );
+
+        let ask = |key: &str| {
+            let key = crate::string::from_str(key);
+            let value = unsafe { object_for_key(object, std::ptr::null(), key) };
+            unsafe { corefoundation::api::CFRelease(key as _) };
+            value
+        };
+        assert_eq!(
+            unsafe { crate::string::bytes(ask("kCFLocaleLanguageCode")) },
+            b"fr"
+        );
+        assert_eq!(
+            unsafe { crate::string::bytes(ask("kCFLocaleCountryCode")) },
+            b"CA"
+        );
+        assert_eq!(
+            ask("kCFLocaleUsesMetricSystem"),
+            corefoundation::collections::boolean(true) as Id
+        );
+        unsafe { corefoundation::api::CFRelease(object as _) };
     }
 
     /// The components a caller reads through the CoreFoundation spelling are
@@ -637,5 +967,59 @@ mod tests {
         assert_eq!(split("en_GB@euro"), ("en".into(), "GB".into()));
         assert_eq!(split("de"), ("de".into(), "US".into()));
         assert_eq!(split(""), ("en".into(), "US".into()));
+    }
+
+    #[test]
+    fn iso_language_codes_come_from_icus_null_terminated_table() {
+        let expected = iso_language_strings().expect("the bundled ICU exports its ISO languages");
+        assert!(expected.len() > 500);
+        assert!(expected.iter().all(|language| language.is_ascii()));
+        assert_eq!(
+            expected.len(),
+            expected
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+        );
+
+        crate::bootstrap();
+        let array = iso_language_codes_array();
+        assert_eq!(
+            unsafe { corefoundation::api::CFArrayGetCount(array as _) },
+            expected.len() as isize
+        );
+        for (index, expected) in expected.iter().enumerate() {
+            let value =
+                unsafe { corefoundation::api::CFArrayGetValueAtIndex(array as _, index as isize) }
+                    as Id;
+            assert_eq!(unsafe { crate::string::bytes(value) }, expected.as_bytes());
+        }
+        assert_eq!(
+            array,
+            iso_language_codes_array(),
+            "the Foundation cache is stable"
+        );
+    }
+
+    #[test]
+    fn canonical_language_and_character_direction_follow_icu_orientation() {
+        assert_eq!(canonical_language_identifier("en_GB.UTF-8"), "en-GB");
+        assert_eq!(canonical_language_identifier("zh_Hans_CN"), "zh-Hans-CN");
+        assert_eq!(
+            character_direction_for_language("en-GB"),
+            language_direction::LEFT_TO_RIGHT
+        );
+        assert_eq!(
+            character_direction_for_language("ar"),
+            language_direction::RIGHT_TO_LEFT
+        );
+        assert_eq!(
+            character_direction_for_language("he"),
+            language_direction::RIGHT_TO_LEFT
+        );
+        assert_eq!(
+            character_direction_for_language(""),
+            language_direction::UNKNOWN
+        );
     }
 }

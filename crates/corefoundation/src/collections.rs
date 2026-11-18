@@ -686,6 +686,13 @@ pub unsafe fn data<'a>(object: CFTypeRef) -> Option<&'a mut Vec<u8>> {
     unsafe { contents(object, data_class()) }
 }
 
+/// # Safety
+///
+/// The data remains live and is not mutated while its bytes are borrowed.
+pub unsafe fn data_bytes<'a>(object: CFTypeRef) -> Option<&'a [u8]> {
+    unsafe { crate::boxed::contents_ref::<Vec<u8>>(object, data_class()) }.map(Vec::as_slice)
+}
+
 /// A `CFIndex` clamped into a slice index, or `None` for out of range.
 pub fn at(index: CFIndex, len: usize) -> Option<usize> {
     (index >= 0 && (index as usize) < len).then_some(index as usize)

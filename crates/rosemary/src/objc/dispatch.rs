@@ -1007,6 +1007,7 @@ fn call_runtime(
         classes: entry.classes,
         class_return: entry.class_return,
         callbacks: entry.callbacks,
+        comparison_function: false,
         blocks: entry.blocks,
         objects: &[],
         object_return: false,
@@ -1061,6 +1062,23 @@ fn packed(members: &[T]) -> Aggregate {
     }
 }
 
+fn comparison_function(sel: u64) -> bool {
+    static SELECTORS: std::sync::OnceLock<[u64; 3]> = std::sync::OnceLock::new();
+    SELECTORS
+        .get_or_init(|| {
+            [
+                c"sortSubviewsUsingFunction:context:",
+                c"sortUsingFunction:context:",
+                c"sortedArrayUsingFunction:context:",
+            ]
+            .map(|name| {
+                // SAFETY: static strings become runtime-owned unique selectors.
+                unsafe { host::sel_registerName(name.as_ptr()) as u64 }
+            })
+        })
+        .contains(&sel)
+}
+
 /// Class pointers, translated by parameter index.
 struct Classes<'a> {
     vm: &'a Vm,
@@ -1069,6 +1087,8 @@ struct Classes<'a> {
     /// See [`Runtime::callbacks`]. Empty for a message send, where the `IMP` on
     /// the far side is the host's own and nothing of the guest's is installed.
     callbacks: &'a [u8],
+    /// Comparison APIs encode their function as `^?`, without its prototype.
+    comparison_function: bool,
     /// Parameter indices holding a block, from the method's own encoding.
     blocks: &'a [u8],
     /// Parameter indices holding a plain `id`, from the method's own encoding.
@@ -1084,6 +1104,14 @@ impl Convert for Classes<'_> {
     fn argument(&self, symbol: &str, index: usize, raw: u64) -> Result<u64> {
         if self.callbacks.contains(&(index as u8)) {
             return crate::abi::Callbacks::substitute(self.vm, symbol, raw);
+        }
+        if self.comparison_function && index == 2 {
+            let signature = crate::thunk::ThunkSignature::new(
+                vec![Shape::Scalar(T::Pointer); 3],
+                Some(Shape::Scalar(T::SignedDoubleword)),
+            )
+            .expect("NSComparisonResult (id, id, void *)");
+            return crate::abi::Callbacks::substitute_typed(self.vm, symbol, raw, signature);
         }
         if self.blocks.contains(&(index as u8)) {
             // A block is edited where it lies and travels unchanged, which is
@@ -1204,7 +1232,18 @@ fn send(
         });
     }
 
-    let plan = plan_for(symbol, vm, class, sel)?;
+    let plan = match plan_for(symbol, vm, class, sel) {
+        Ok(plan) => plan,
+        Err(err) => {
+            if search.is_none()
+                && host::backend() == host::Backend::Builtin
+                && try_builtin_forward(symbol, send, host_receiver, sel, ctx, mem)?
+            {
+                return Ok(());
+            }
+            return Err(err);
+        }
+    };
 
     // `ROSEMARY_TRACE_MSG` reports this send, if it names its selector.
     let watching = traced(sel);
@@ -1295,6 +1334,11 @@ fn send(
         classes: &signature.classes,
         class_return: signature.class_return,
         callbacks: &[],
+        comparison_function: comparison_function(sel)
+            && signature.arity() == 4
+            && signature.shapes[1..]
+                .iter()
+                .all(|shape| shape.scalar() == Some(T::Pointer)),
         blocks: &signature.blocks,
         objects: &signature.objects,
         object_return: signature.object_return,
@@ -1827,6 +1871,71 @@ fn selector_bytes(sel: u64) -> Option<&'static [u8]> {
 /// A uniqued selector as its name, for a diagnostic.
 fn selector_name(sel: u64) -> Option<String> {
     selector_bytes(sel).map(|b| String::from_utf8_lossy(b).into_owned())
+}
+
+/// Forward an unimplemented direct send under the `builtin` runtime via
+/// `-methodSignatureForSelector:` and `-forwardInvocation:`.
+fn try_builtin_forward(
+    symbol: &str,
+    send: Send,
+    host_receiver: u64,
+    sel: u64,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<bool> {
+    let mut ints = [ctx.rdi, ctx.rsi, ctx.rdx, ctx.rcx, ctx.r8, ctx.r9];
+    if send.stret {
+        ints[1] = host_receiver;
+        ints[2] = sel;
+    } else {
+        ints[0] = host_receiver;
+        ints[1] = sel;
+    }
+    let stack_base = if crate::thread::current().is_some_and(|s| s.entered_by_jump()) {
+        ctx.rsp.wrapping_add(8)
+    } else {
+        ctx.rsp
+    };
+    // SAFETY: `host_receiver` was validated as a live host object or adopted
+    // class by `send`, and `sel` is a uniqued selector.
+    let forwarded = unsafe {
+        foundation::invocation::forward_guest_send(
+            host_receiver as ::objc::object::Id,
+            sel as ::objc::sel::Sel,
+            &ints,
+            &ctx.xmm[..8].try_into().expect("8 XMM argument registers"),
+            send.stret,
+            |idx| {
+                let at = stack_base.wrapping_add((idx as u64) * 8);
+                (mem as &dyn GuestMemory)
+                    .read_u64(at, symbol)
+                    .map_err(|_| idx)
+            },
+        )
+    }
+    .map_err(|idx| AbiError::Memory {
+        symbol: symbol.to_string(),
+        addr: stack_base.wrapping_add((idx as u64) * 8),
+    })?;
+    let Some((int_out, float_out, mem_bytes)) = forwarded else {
+        return Ok(false);
+    };
+    if let Some(bytes) = mem_bytes {
+        let sret = ctx.rdi;
+        if sret != 0 && !bytes.is_empty() {
+            mem.write(sret, &bytes).map_err(|_| AbiError::Memory {
+                symbol: symbol.to_string(),
+                addr: sret,
+            })?;
+        }
+        ctx.rax = sret;
+    } else {
+        ctx.rax = int_out[0];
+        ctx.rdx = int_out[1];
+        ctx.xmm[0] = [float_out[0], 0];
+        ctx.xmm[1] = [float_out[1], 0];
+    }
+    Ok(true)
 }
 
 /// "This class does not implement that selector", with both names in it.

@@ -544,10 +544,15 @@ use local::*;
 
 /// `CFDictionaryRef SCDynamicStoreCopyProxies(SCDynamicStoreRef)`
 ///
-/// NULL, which is what Apple's returns when there is no proxy configuration to
-/// report - and there is none here.
+/// The owned empty dictionary native code returns for an absent store value.
 pub unsafe extern "C" fn SCDynamicStoreCopyProxies(_store: CFTypeRef) -> CFTypeRef {
-    std::ptr::null()
+    // FIXME (ACCURACY): Configured proxies, managed preferences and normalization remain.
+    crate::collections::new_dictionary(
+        &[],
+        Policy::from_key_callbacks(),
+        Policy::from_type_callbacks(),
+        false,
+    )
 }
 
 /// An `SCDynamicStoreRef`.
@@ -585,6 +590,11 @@ pub unsafe extern "C" fn SCDynamicStoreCreate(
     // SAFETY: `Store` begins with `isa` and is the layout `store_class` was
     // registered with.
     let store: *mut Store = unsafe { crate::base::allocate(store_class()) };
+    set_sc_error(if store.is_null() {
+        SC_STATUS_FAILED
+    } else {
+        SC_STATUS_OK
+    });
     store as CFTypeRef
 }
 
@@ -668,6 +678,52 @@ pub unsafe extern "C" fn SCDynamicStoreKeyCreateProxies(_allocator: CFTypeRef) -
     crate::string::from_bytes(b"State:/Network/Global/Proxies", false)
 }
 
+const SC_STATUS_OK: i32 = 0;
+const SC_STATUS_FAILED: i32 = 1001;
+const SC_STATUS_INVALID_ARGUMENT: i32 = 1002;
+const SC_STATUS_ACCESS_ERROR: i32 = 1003;
+const SC_STATUS_NO_KEY: i32 = 1004;
+
+std::thread_local! {
+    static SC_ERROR: std::cell::Cell<i32> = const { std::cell::Cell::new(SC_STATUS_OK) };
+}
+
+fn set_sc_error(status: i32) {
+    SC_ERROR.with(|cell| cell.set(status));
+}
+
+/// `int SCError(void)`.
+pub unsafe extern "C" fn SCError() -> i32 {
+    SC_ERROR.with(std::cell::Cell::get)
+}
+
+/// `const char *SCErrorString(int status)`.
+pub unsafe extern "C" fn SCErrorString(status: i32) -> *const std::ffi::c_char {
+    match status {
+        0 => c"Success!".as_ptr(),
+        1001 => c"Failed!".as_ptr(),
+        1002 => c"Invalid argument".as_ptr(),
+        1003 => c"Permission denied".as_ptr(),
+        1004 => c"No such key".as_ptr(),
+        1005 => c"Key already defined".as_ptr(),
+        1006 => c"Lock already held".as_ptr(),
+        1007 => c"Lock required for this operation".as_ptr(),
+        2001 => c"Configuration daemon session not active".as_ptr(),
+        2002 => c"Configuration daemon not (no longer) available".as_ptr(),
+        2003 => c"Notifier is currently active".as_ptr(),
+        3001 => c"Preference session not active".as_ptr(),
+        3002 => c"Preferences update currently in progress".as_ptr(),
+        3003 => c"Configuration file not found".as_ptr(),
+        3004 => c"No such link".as_ptr(),
+        3005 => c"Write attempted on stale version of object".as_ptr(),
+        3006 => c"Maximum link count exceeded".as_ptr(),
+        4001 => c"Network reachability cannot be determined".as_ptr(),
+        5001 => c"Network service for connection not available".as_ptr(),
+        5002 => c"Network connection information not available at this time".as_ptr(),
+        _ => unsafe { libc::strerror(status) },
+    }
+}
+
 /// `Boolean SCDynamicStoreSetNotificationKeys(SCDynamicStoreRef, CFArrayRef, CFArrayRef)`
 ///
 /// Accepted and never delivered on: the values above do not change while the
@@ -677,7 +733,13 @@ pub unsafe extern "C" fn SCDynamicStoreSetNotificationKeys(
     _keys: CFTypeRef,
     _patterns: CFTypeRef,
 ) -> u8 {
-    u8::from(!store.is_null())
+    if store.is_null() {
+        set_sc_error(SC_STATUS_INVALID_ARGUMENT);
+        0
+    } else {
+        set_sc_error(SC_STATUS_OK);
+        1
+    }
 }
 
 /// `CFRunLoopSourceRef SCDynamicStoreCreateRunLoopSource(CFAllocatorRef, SCDynamicStoreRef, CFIndex)`
@@ -691,6 +753,7 @@ pub unsafe extern "C" fn SCDynamicStoreCreateRunLoopSource(
     order: isize,
 ) -> CFTypeRef {
     if store.is_null() {
+        set_sc_error(SC_STATUS_INVALID_ARGUMENT);
         return std::ptr::null();
     }
     let context = crate::api::CFRunLoopSourceContext {
@@ -706,7 +769,13 @@ pub unsafe extern "C" fn SCDynamicStoreCreateRunLoopSource(
         perform: None,
     };
     // SAFETY: a version-0 context that lives across the call.
-    unsafe { crate::api::CFRunLoopSourceCreate(allocator.cast(), order, &context) }
+    let source = unsafe { crate::api::CFRunLoopSourceCreate(allocator.cast(), order, &context) };
+    set_sc_error(if source.is_null() {
+        SC_STATUS_FAILED
+    } else {
+        SC_STATUS_OK
+    });
+    source
 }
 
 /// `CFPropertyListRef SCDynamicStoreCopyValue(SCDynamicStoreRef, CFStringRef key)`
@@ -716,12 +785,15 @@ pub unsafe extern "C" fn SCDynamicStoreCreateRunLoopSource(
 /// which is what Apple's returns for a key the store does not hold.
 pub unsafe extern "C" fn SCDynamicStoreCopyValue(_store: CFTypeRef, key: CFTypeRef) -> CFTypeRef {
     let Some(key) = (unsafe { text_of(key) }) else {
+        set_sc_error(SC_STATUS_INVALID_ARGUMENT);
         return std::ptr::null();
     };
     if key != b"State:/Network/Global/IPv4" {
+        set_sc_error(SC_STATUS_NO_KEY);
         return std::ptr::null();
     }
     let Some(interface) = primary_interface() else {
+        set_sc_error(SC_STATUS_NO_KEY);
         return std::ptr::null();
     };
     let name = crate::string::from_bytes(interface.as_bytes(), false);
@@ -737,6 +809,7 @@ pub unsafe extern "C" fn SCDynamicStoreCopyValue(_store: CFTypeRef, key: CFTypeR
     // The dictionary retained it; this call's own reference is spent.
     // SAFETY: a string this call just made.
     unsafe { crate::api::CFRelease(name) };
+    set_sc_error(SC_STATUS_OK);
     value
 }
 
@@ -750,6 +823,7 @@ pub unsafe extern "C" fn SCPreferencesCreate(
     _name: CFTypeRef,
     _prefs_id: CFTypeRef,
 ) -> CFTypeRef {
+    set_sc_error(SC_STATUS_ACCESS_ERROR);
     std::ptr::null()
 }
 
@@ -840,6 +914,10 @@ const KEY_STRINGS: &[(&str, &str)] = &[
     ("_kSCPropNetProxiesGopherEnable", "GopherEnable"),
     ("_kSCPropNetProxiesGopherPort", "GopherPort"),
     ("_kSCPropNetProxiesGopherProxy", "GopherProxy"),
+    (
+        "_kSCPropNetProxiesProxyAutoDiscoveryEnable",
+        "ProxyAutoDiscoveryEnable",
+    ),
     ("_kSCPropNetProxiesFTPEnable", "FTPEnable"),
     ("_kSCPropNetProxiesFTPPort", "FTPPort"),
     ("_kSCPropNetProxiesFTPProxy", "FTPProxy"),
@@ -881,6 +959,8 @@ pub fn data_symbols() -> Vec<(String, u64)> {
 
 exports::exports! {
     functions {
+        "SCError" => SCError,
+        "SCErrorString" => SCErrorString,
         "SCNetworkReachabilityCreateWithAddress" => SCNetworkReachabilityCreateWithAddress,
         "SCNetworkReachabilityCreateWithName" => SCNetworkReachabilityCreateWithName,
         "SCNetworkReachabilityCreateWithAddressPair" => SCNetworkReachabilityCreateWithAddressPair,
@@ -909,6 +989,22 @@ exports::exports! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absent_proxy_configuration_returns_a_releasable_empty_dictionary() {
+        crate::bootstrap();
+        let value = unsafe { SCDynamicStoreCopyProxies(std::ptr::null()) };
+        assert!(!value.is_null());
+        assert_eq!(unsafe { crate::api::CFGetTypeID(value) }, unsafe {
+            crate::api::CFDictionaryGetTypeID()
+        });
+        assert_eq!(unsafe { crate::api::CFDictionaryGetCount(value) }, 0);
+        unsafe {
+            crate::api::CFRetain(value);
+            crate::api::CFRelease(value);
+            crate::api::CFRelease(value);
+        }
+    }
 
     /// A null argument is the one case that still answers NULL, on both hosts.
     #[test]

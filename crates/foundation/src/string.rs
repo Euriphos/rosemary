@@ -1,4 +1,4 @@
-use std::ffi::{CStr, c_char};
+use std::ffi::{CStr, c_char, c_void};
 
 use corefoundation::api;
 use corefoundation::base::CFTypeRef;
@@ -328,10 +328,13 @@ unsafe extern "C" fn description(receiver: Id, _sel: Sel) -> Id {
     receiver
 }
 
-unsafe extern "C" fn copy(receiver: Id, _sel: Sel) -> Id {
-    // A copy of an immutable string is the string, which is what Apple's does
-    // and why `-copy` on one is free.
-    objc::arc::retain(receiver)
+unsafe extern "C" fn copy(receiver: Id, _sel: Sel, _zone: *mut c_void) -> Id {
+    // A mutable receiver must stop sharing storage with its immutable copy.
+    if unsafe { corefoundation::string::is_mutable(receiver.cast()) } {
+        unsafe { api::CFStringCreateCopy(std::ptr::null(), receiver.cast()) }.cast_mut()
+    } else {
+        objc::arc::retain(receiver)
+    }
 }
 
 unsafe extern "C" fn string_with_utf8(_class: Id, _sel: Sel, cstr: *const c_char) -> Id {
@@ -927,13 +930,16 @@ unsafe extern "C" fn init_mutable_with_capacity(receiver: Id, _sel: Sel, _capaci
 }
 
 /// `-mutableCopy`, which is a mutable string with the same characters.
-unsafe extern "C" fn mutable_copy(receiver: Id, _sel: Sel) -> Id {
-    // SAFETY: an `NSString`.
-    let bytes = unsafe { bytes(receiver) };
-    let copy = corefoundation::string::new_mutable();
-    // SAFETY: a mutable string this call just made.
-    unsafe { corefoundation::string::set_bytes(copy, &bytes) };
-    copy as Id
+unsafe extern "C" fn mutable_copy(receiver: Id, _sel: Sel, _zone: *mut c_void) -> Id {
+    if unsafe { corefoundation::string::as_string(receiver.cast()) }.is_some() {
+        // Preserve UTF-16 units, including unpaired surrogates, across the copy.
+        unsafe { api::CFStringCreateMutableCopy(std::ptr::null(), 0, receiver.cast()) }.cast_mut()
+    } else {
+        let bytes = unsafe { bytes(receiver) };
+        let copy = corefoundation::string::new_mutable();
+        unsafe { corefoundation::string::set_bytes(copy, &bytes) };
+        copy as Id
+    }
 }
 
 /// `NSNotFound`, which is `NSIntegerMax`.
@@ -1977,9 +1983,7 @@ pub(crate) fn install() {
             => get_bytes_in_range, c"B80@0:8^v16Q24^Q32Q40Q48{_NSRange=QQ}56^{_NSRange=QQ}72";
         "isNSString__" => is_ns_string, c"c16@0:8";
         "description" => description, c"@16@0:8";
-        "copy" => copy, c"@16@0:8";
         "copyWithZone:" => copy, c"@24@0:8^v16";
-        "mutableCopy" => mutable_copy, c"@16@0:8";
         "rangeOfString:" => range_of_string, c"{_NSRange=QQ}24@0:8@16";
         "rangeOfCharacterFromSet:" => range_of_character, c"{_NSRange=QQ}24@0:8@16";
         "rangeOfCharacterFromSet:options:" => range_of_character_options, c"{_NSRange=QQ}32@0:8@16Q24";
@@ -2115,6 +2119,47 @@ mod tests {
         assert_eq!(compare("file 10", "File 9"), 1);
         assert_eq!(compare("Alpha", "beta"), -1);
         assert_eq!(compare("abc", "abc"), 0);
+    }
+
+    #[test]
+    fn mutable_string_copies_are_immutable_snapshots_of_all_utf16_units() {
+        crate::bootstrap();
+        let units = [0xd800, b'a' as u16];
+        let original = corefoundation::string::from_utf16(&units) as Id;
+        let mutable = unsafe {
+            let send: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+            darwin::call_as_darwin!(send(original, objc::sel::get("mutableCopy")))
+        };
+        assert!(unsafe { corefoundation::string::is_mutable(mutable.cast()) });
+        let copied = unsafe {
+            let send: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+            darwin::call_as_darwin!(send(mutable, objc::sel::get("copy")))
+        };
+        assert_ne!(copied, mutable);
+        assert!(!unsafe { corefoundation::string::is_mutable(copied.cast()) });
+        unsafe { corefoundation::string::set_utf16(mutable.cast(), &[b'x' as u16]) };
+        let value = unsafe { corefoundation::string::as_string(copied.cast()) }.unwrap();
+        assert_eq!(value.utf16(), units);
+        for object in [original, mutable, copied] {
+            objc::arc::release(object);
+        }
+    }
+
+    #[test]
+    fn immutable_string_copy_keeps_the_owned_receiver() {
+        crate::bootstrap();
+        let original = from_str("immutable");
+        let copied = unsafe {
+            copy(
+                original,
+                objc::sel::get("copyWithZone:"),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(copied, original);
+        objc::arc::release(original);
+        assert_eq!(unsafe { bytes(copied) }, b"immutable");
+        objc::arc::release(copied);
     }
 
     /// `-isLike:` matches case exactly, as `-isCaseSensitiveLike:` does;
@@ -2418,5 +2463,38 @@ mod tests {
         };
         // SAFETY: an NSString this call created.
         assert_eq!(unsafe { bytes(encoded) }, b"/login/a%20b%3Fnext=x");
+    }
+
+    #[test]
+    fn init_with_characters_no_copy_copies_utf16_and_honors_free_when_done() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSString").expect("NSString");
+        let sel = objc::sel::get("initWithCharactersNoCopy:length:freeWhenDone:");
+
+        let mut stack_units: Vec<u16> = "Basemark GPU".encode_utf16().collect();
+        let shell = objc::object::create_instance(class, 0);
+        let borrowed = unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, *mut u16, usize, u8) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            f(shell, sel, stack_units.as_mut_ptr(), stack_units.len(), 0)
+        };
+        assert!(!borrowed.is_null());
+        assert_eq!(unsafe { bytes(borrowed) }, b"Basemark GPU");
+        objc::arc::release(borrowed);
+
+        let heap_units: Vec<u16> = "Metal 1.2.3".encode_utf16().collect();
+        let byte_len = heap_units.len() * size_of::<u16>();
+        let buf = unsafe { objc::allocator::guest_malloc(byte_len) } as *mut u16;
+        assert!(!buf.is_null());
+        unsafe { std::ptr::copy_nonoverlapping(heap_units.as_ptr(), buf, heap_units.len()) };
+        let shell2 = objc::object::create_instance(class, 0);
+        let owned = unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, *mut u16, usize, u8) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            f(shell2, sel, buf, heap_units.len(), 1)
+        };
+        assert!(!owned.is_null());
+        assert_eq!(unsafe { bytes(owned) }, b"Metal 1.2.3");
+        objc::arc::release(owned);
     }
 }

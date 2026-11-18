@@ -541,20 +541,19 @@ unsafe extern "C" fn remove_last_object(receiver: Id, sel: Sel) {
     }
 }
 
-/// An `NSComparisonResult (*)(id, id, void *)`, called directly: a native
-/// image's function is this process's code, as `qsort`'s comparator is.
+/// An `NSComparisonResult (*)(id, id, void *)`.
 type Comparator = unsafe extern "C" fn(Id, Id, *mut std::ffi::c_void) -> isize;
 
 /// `values` ordered by `compare`, stably, as Apple's merge sort is.
 fn sort_by_function(values: &mut [CFTypeRef], compare: Comparator, context: *mut std::ffi::c_void) {
     // SAFETY: the guest's comparator, given two of the array's objects.
-    values.sort_by(
-        |a, b| match unsafe { compare(*a as Id, *b as Id, context) } {
+    values.sort_by(|a, b| {
+        match unsafe { darwin::call_as_darwin!(compare(*a as Id, *b as Id, context)) } {
             ..0 => std::cmp::Ordering::Less,
             0 => std::cmp::Ordering::Equal,
             _ => std::cmp::Ordering::Greater,
-        },
-    );
+        }
+    });
 }
 
 unsafe extern "C" fn sorted_array_using_function(
@@ -1125,11 +1124,11 @@ unsafe extern "C" fn dictionary_set_value_for_key(receiver: Id, sel: Sel, value:
 /// call to `-countByEnumeratingWithState:objects:count:` and then a walk of
 /// `items_ptr`, so a field at the wrong offset is a loop over the wrong memory.
 #[repr(C)]
-struct FastEnumerationState {
-    state: usize,
-    items: *mut Id,
-    mutations: *mut usize,
-    extra: [usize; 5],
+pub(crate) struct FastEnumerationState {
+    pub state: usize,
+    pub items: *mut Id,
+    pub mutations: *mut usize,
+    pub extra: [usize; 5],
 }
 
 /// A word every collection points `mutations` at.

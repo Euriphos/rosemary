@@ -427,7 +427,7 @@ pub unsafe extern "C" fn CMVideoFormatDescriptionCreate(
             corefoundation::propertylist::CFPropertyListCreateDeepCopy(
                 std::ptr::null(),
                 extensions,
-                IMMUTABLE,
+                IMMUTABLE as usize,
             )
         } {
             copy if copy.is_null() => return INVALID_PARAMETER,

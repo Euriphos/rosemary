@@ -994,8 +994,7 @@ fn schedule(object: Id, thread: &Thread) {
 
 /// Whether the calling thread is the one `info`, a thread object, stands for.
 ///
-/// `NSRunLoop` here runs the main thread's loop from whichever thread asks, so
-/// the main thread's source can be reached from another thread.
+/// Keep thread performs on their owner even if host code pumps another loop.
 fn on_own_thread(info: usize) -> bool {
     current() == info as Id
 }
@@ -1540,8 +1539,7 @@ mod tests {
         ON_MAIN.store(true, Ordering::SeqCst);
     }
 
-    /// The main loop can be run from another thread here, by `NSRunLoop`; a
-    /// main-thread perform still waits for the main thread.
+    /// A main-thread perform waits for its owner even during a foreign host pump.
     #[test]
     fn a_main_thread_perform_does_not_run_on_another_thread() {
         let receiver = instance_of(

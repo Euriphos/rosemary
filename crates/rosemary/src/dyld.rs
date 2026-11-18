@@ -1070,6 +1070,7 @@ pub fn link_without_running(path: &str) -> std::result::Result<&'static Image, S
 pub fn install_image_hooks() {
     darwin::images::install(darwin::images::Loader {
         virtual_directory,
+        virtual_file: |path| synthetic::find(path).is_some(),
         open: |path| match path {
             None => Some(global_handle()),
             // `dlopen`'s order: this loader, then the host's.
@@ -1085,18 +1086,7 @@ fn image_path(addr: u64) -> Option<String> {
     if addr == 0 {
         return None;
     }
-    if let Some(path) = find(|i| region_of(i, addr).map(|_| i.path.clone())) {
-        return Some(path);
-    }
-    let vm = crate::thunk::current()?;
-    if !vm.program.is_guest_address(addr) {
-        return None;
-    }
-    EXECUTABLE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|(path, _)| path.clone())
+    with_guest_image_at(addr, |_, _, path| path.to_owned())
 }
 
 /// The directory a guest reaches a provided framework through:
@@ -1115,12 +1105,14 @@ fn virtual_directory(path: &str) -> bool {
     else {
         return false;
     };
-    let Some(leaf) = bundle.strip_suffix(".framework") else {
+    let Some(leaf) = bundle
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.strip_suffix(".framework"))
+    else {
         return false;
     };
-    !leaf.is_empty()
-        && !leaf.contains('/')
-        && synthetic::find(&format!("{FRAMEWORKS}/{bundle}/{leaf}")).is_some()
+    !leaf.is_empty() && synthetic::find(&format!("{path}/{leaf}")).is_some()
 }
 
 /// Load one image using the architecture and executable-memory policy of the
@@ -3849,6 +3841,19 @@ mod tests {
             |_| None,
             Links::default(),
         );
+        synthetic::register(
+            &[
+                "/System/Library/Frameworks/RosemaryProbe.framework/Versions/A/Frameworks/Nested.framework/Nested",
+            ],
+            |_| None,
+            Links::default(),
+        );
+        assert!(virtual_directory(
+            "/System/Library/Frameworks/RosemaryProbe.framework/Versions/A/Frameworks/Nested.framework"
+        ));
+        assert!(!virtual_directory(
+            "/System/Library/Frameworks/RosemaryProbe.framework/Versions/A/Frameworks/Missing.framework"
+        ));
         assert!(virtual_directory("/System/Library/Frameworks"));
         assert!(virtual_directory("/System/Library/Frameworks/"));
         assert!(virtual_directory(

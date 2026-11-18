@@ -169,11 +169,8 @@ unsafe extern "C" fn yes(_receiver: Id, _sel: Sel) -> bool {
 /// `NSProxy`, Foundation's other root class: an object that stands in for
 /// another and forwards what it does not answer itself. Declared here rather
 /// than in Foundation because a root class's memory management is the
-/// runtime's.
-///
-/// FIXME (ACCURACY): forwarding reaches a target through
-/// `-forwardingTargetForSelector:` only; `-forwardInvocation:` needs
-/// `NSInvocation`, which this runtime does not have.
+/// runtime's; Foundation installs `-methodSignatureForSelector:` and
+/// `-forwardInvocation:`.
 fn install_proxy() {
     let Some(class) = crate::class::allocate_pair(None, c"NSProxy", 0) else {
         return;

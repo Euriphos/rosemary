@@ -8,6 +8,7 @@
 )]
 
 pub mod api;
+pub mod bag;
 pub mod base;
 pub mod boxed;
 pub mod calendar;
@@ -30,6 +31,7 @@ pub mod stream;
 pub mod string;
 pub mod sysconfig;
 pub mod timezone;
+mod tsd;
 pub mod tzif;
 pub mod url;
 pub mod urlresource;
@@ -84,7 +86,15 @@ exports::exports! {
         "CFStringHasPrefix" => api::CFStringHasPrefix,
         "CFStringHasSuffix" => api::CFStringHasSuffix,
         "CFNullGetTypeID" => api::CFNullGetTypeID,
-        "CFBagGetTypeID" => api::CFBagGetTypeID,
+        "CFBagGetTypeID" => bag::CFBagGetTypeID,
+        "CFBagCreateMutable" => bag::CFBagCreateMutable,
+        "CFBagAddValue" => bag::CFBagAddValue,
+        "CFBagRemoveValue" => bag::CFBagRemoveValue,
+        "CFBagRemoveAllValues" => bag::CFBagRemoveAllValues,
+        "CFBagGetCount" => bag::CFBagGetCount,
+        "CFBagGetCountOfValue" => bag::CFBagGetCountOfValue,
+        "CFBagGetValue" => bag::CFBagGetValue,
+        "CFBagGetValues" => bag::CFBagGetValues,
         "CFCopyTypeIDDescription" => api::CFCopyTypeIDDescription,
         "CFStringCompareWithOptions" => api::CFStringCompareWithOptions,
         "CFStringFindWithOptions" => api::CFStringFindWithOptions,
@@ -191,6 +201,9 @@ exports::exports! {
         "CFURLGetFileSystemRepresentation" => api::CFURLGetFileSystemRepresentation,
         "CFRunLoopGetCurrent" => api::CFRunLoopGetCurrent,
         "CFRunLoopGetMain" => api::CFRunLoopGetMain,
+        "_CFRunLoopGet2" => api::_CFRunLoopGet2,
+        "_CFRunLoopIsCurrent" => api::_CFRunLoopIsCurrent,
+        "_CFRunLoopFinished" => api::_CFRunLoopFinished,
         "CFRunLoopRunInMode" => api::CFRunLoopRunInMode,
         "CFRunLoopRun" => api::CFRunLoopRun,
         "CFRunLoopStop" => api::CFRunLoopStop,
@@ -204,6 +217,7 @@ exports::exports! {
         "CFRunLoopAddSource" => api::CFRunLoopAddSource,
         "CFRunLoopObserverCreate" => api::CFRunLoopObserverCreate,
         "CFRunLoopObserverCreateWithHandler" => api::CFRunLoopObserverCreateWithHandler,
+        "CFRunLoopObserverGetContext" => api::CFRunLoopObserverGetContext,
         "CFRunLoopObserverInvalidate" => api::CFRunLoopObserverInvalidate,
         "CFRunLoopObserverIsValid" => api::CFRunLoopObserverIsValid,
         "CFRunLoopObserverGetOrder" => api::CFRunLoopObserverGetOrder,
@@ -316,6 +330,10 @@ pub fn data_symbols() -> Vec<(String, u64)> {
             "_kCFTypeDictionaryKeyCallBacks".to_string(),
             &callbacks::TYPE_KEY_CALLBACKS as *const _ as usize as u64,
         ),
+        (
+            "_kCFTypeBagCallBacks".to_string(),
+            &callbacks::TYPE_KEY_CALLBACKS as *const _ as usize as u64,
+        ),
         // `CFSetCallBacks` has the dictionary key callbacks' layout: retain,
         // release, description, equality and hash.
         (
@@ -378,9 +396,14 @@ pub fn data_symbols() -> Vec<(String, u64)> {
         // same set for the same reason.
         ("_NSRunLoopCommonModes", runloop::COMMON_MODES),
     ] {
+        let cell = match name {
+            "_NSDefaultRunLoopMode" => "_kCFRunLoopDefaultMode",
+            "_NSRunLoopCommonModes" => "_kCFRunLoopCommonModes",
+            _ => name,
+        };
         out.push((
             name.to_string(),
-            base::global_cell(name, base::interned_name(mode)),
+            base::global_cell(cell, base::interned_name(mode)),
         ));
     }
     for (symbol, text) in [
@@ -427,6 +450,16 @@ pub fn data_symbols() -> Vec<(String, u64)> {
         "_kCFNull".to_string(),
         base::global_cell("_kCFNull", null_object()),
     ));
+    let time_zone_notification = base::global_cell(
+        "_kCFTimeZoneSystemTimeZoneDidChangeNotification",
+        base::interned_name("kCFTimeZoneSystemTimeZoneDidChangeNotification"),
+    );
+    for name in [
+        "_kCFTimeZoneSystemTimeZoneDidChangeNotification",
+        "_NSSystemTimeZoneDidChangeNotification",
+    ] {
+        out.push((name.to_string(), time_zone_notification));
+    }
     // A `double` variable, not a pointer: the guest loads the symbol's address
     // and reads a floating-point number out of it. 1600 is the Big Sur value,
     // which is the floor every version test in a program of this vintage asks
@@ -519,6 +552,21 @@ mod tests {
     // `c_char` is signed on Darwin and unsigned on aarch64 Linux; a buffer
     // spelled `[i8; N]` compiles on one host and not the other.
     use std::ffi::c_char;
+
+    #[test]
+    fn system_time_zone_notification_aliases_share_apples_cf_name() {
+        let symbols = data_symbols();
+        let cell = |name: &str| symbols.iter().find(|(symbol, _)| symbol == name).unwrap().1;
+        let cf = cell("_kCFTimeZoneSystemTimeZoneDidChangeNotification");
+        let ns = cell("_NSSystemTimeZoneDidChangeNotification");
+        assert_eq!(cf, ns);
+        let object = unsafe { *(cf as *const objc::object::Id) };
+        let value = unsafe { &*(object as *const string::CFString) };
+        assert_eq!(
+            value.utf8(),
+            b"kCFTimeZoneSystemTimeZoneDidChangeNotification"
+        );
+    }
 
     #[test]
     fn exported_standard_allocators_keep_distinct_identities() {

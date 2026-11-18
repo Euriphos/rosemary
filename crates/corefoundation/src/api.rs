@@ -260,6 +260,9 @@ unsafe fn forwarded(_name: &std::ffi::CStr, object: CFTypeRef) -> bool {
 }
 
 pub unsafe extern "C" fn CFRetain(object: CFTypeRef) -> CFTypeRef {
+    if unsafe { crate::runloop::retain_handle(object) } {
+        return object;
+    }
     if unsafe { forwarded(c"CFRetain", object) } {
         return object;
     }
@@ -267,6 +270,9 @@ pub unsafe extern "C" fn CFRetain(object: CFTypeRef) -> CFTypeRef {
 }
 
 pub unsafe extern "C" fn CFRelease(object: CFTypeRef) {
+    if unsafe { crate::runloop::release_handle(object) } {
+        return;
+    }
     if unsafe { forwarded(c"CFRelease", object) } {
         return;
     }
@@ -274,6 +280,12 @@ pub unsafe extern "C" fn CFRelease(object: CFTypeRef) {
 }
 
 pub unsafe extern "C" fn CFAutorelease(object: CFTypeRef) -> CFTypeRef {
+    if unsafe { crate::runloop::handle_count(object) }.is_some() {
+        fn release(object: Id) {
+            unsafe { CFRelease(object.cast()) };
+        }
+        return objc::arc::autorelease_with(object.cast_mut(), release).cast();
+    }
     if unsafe { forwarded(c"CFAutorelease", object) } {
         return object;
     }
@@ -289,6 +301,9 @@ pub unsafe extern "C" fn CFMakeCollectable(object: CFTypeRef) -> CFTypeRef {
 }
 
 pub unsafe extern "C" fn CFGetRetainCount(object: CFTypeRef) -> CFIndex {
+    if let Some(count) = unsafe { crate::runloop::handle_count(object) } {
+        return count as CFIndex;
+    }
     if crate::base::is_opaque(object) {
         return 1;
     }
@@ -2224,7 +2239,7 @@ pub unsafe extern "C" fn CFDataCreateCopy(allocator: CFAllocatorRef, data: CFTyp
 }
 
 pub unsafe extern "C" fn CFDataGetLength(data: CFTypeRef) -> CFIndex {
-    unsafe { collections::data(data) }.map_or(0, |d| d.len() as CFIndex)
+    unsafe { collections::data_bytes(data) }.map_or(0, |d| d.len() as CFIndex)
 }
 
 /// The bytes, and for an empty `CFData` a readable byte rather than Rust's.
@@ -2498,7 +2513,7 @@ pub unsafe extern "C" fn CFArrayAppendArray(
 
 pub unsafe extern "C" fn CFDataGetBytePtr(data: CFTypeRef) -> *const u8 {
     static EMPTY: u8 = 0;
-    unsafe { collections::data(data) }.map_or(std::ptr::null(), |d| match d.is_empty() {
+    unsafe { collections::data_bytes(data) }.map_or(std::ptr::null(), |d| match d.is_empty() {
         true => &raw const EMPTY,
         false => d.as_ptr(),
     })
@@ -3234,12 +3249,7 @@ pub struct CFRunLoopTimerContext {
     pub copy_description: *const c_void,
 }
 
-/// A leaked `Arc`, as the C world holds one.
-///
-/// Never reclaimed. A `CFRunLoopSourceRef` is owned by the loop it was added to
-/// as much as by the guest that made it, and freeing one on the guest's last
-/// release would take the loop's out from under it - which is a use-after-free
-/// where the leak is a few dozen bytes.
+/// Transfer one Arc reference to the caller; the loop holds its own references.
 fn leak<T>(value: Arc<T>) -> CFTypeRef {
     Arc::into_raw(value) as CFTypeRef
 }
@@ -3279,6 +3289,34 @@ pub unsafe extern "C" fn CFRunLoopGetCurrent() -> CFTypeRef {
 
 pub unsafe extern "C" fn CFRunLoopGetMain() -> CFTypeRef {
     Arc::as_ptr(&runloop::main()) as CFTypeRef
+}
+
+pub unsafe extern "C" fn _CFRunLoopGet2(loop_: CFTypeRef) -> Id {
+    let Some(loop_) = (unsafe { borrow::<RunLoop>(loop_) }) else {
+        return std::ptr::null_mut();
+    };
+    loop_.counterpart(|| {
+        let class = objc::class::lookup(c"NSRunLoop").expect("NSRunLoop must be installed");
+        let new: unsafe extern "C" fn(Id, objc::sel::Sel, CFTypeRef) -> Id =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let object = unsafe {
+            darwin::call_as_darwin!(new(
+                objc::class::ptr(class).cast(),
+                objc::sel::get("_new:"),
+                Arc::as_ptr(&loop_).cast()
+            ))
+        };
+        objc::arc::retain(object) as usize
+    }) as Id
+}
+
+pub unsafe extern "C" fn _CFRunLoopIsCurrent(loop_: CFTypeRef) -> Boolean {
+    runloop::is_current(loop_) as Boolean
+}
+
+pub unsafe extern "C" fn _CFRunLoopFinished(loop_: CFTypeRef, mode: CFTypeRef) -> Boolean {
+    unsafe { borrow::<RunLoop>(loop_) }
+        .is_none_or(|loop_| loop_.is_finished(&unsafe { mode_name(mode) })) as Boolean
 }
 
 /// The mode name a guest passed, as a Rust string.
@@ -3383,32 +3421,32 @@ pub unsafe extern "C" fn CFRunLoopSourceCreate(
 /// CFOptionFlags activities, Boolean repeats, CFIndex order,
 /// CFRunLoopObserverCallBack, CFRunLoopObserverContext *)`
 ///
-/// The context's `info` is what the callback is handed back; its retain and release
-/// callbacks are not called, as they are not for a source here either - the
-/// observer lives until the caller invalidates it.
-///
 /// # Safety
 ///
 /// `context` is null or a live `CFRunLoopObserverContext`.
 pub unsafe extern "C" fn CFRunLoopObserverCreate(
     _allocator: CFAllocatorRef,
-    activities: u32,
+    activities: u64,
     repeats: Boolean,
     order: CFIndex,
     callback: Option<runloop::ObserverCallback>,
     context: *const CFRunLoopObserverContext,
 ) -> CFTypeRef {
-    let info = match context.is_null() {
-        true => 0,
-        // SAFETY: the caller states it is a live context.
-        false => (unsafe { (*context).info }) as usize,
+    let context = match unsafe { context.as_ref() } {
+        None => runloop::ObserverContext::borrowed(0),
+        Some(context) => runloop::ObserverContext {
+            info: context.info as usize,
+            retain: context.retain,
+            release: context.release,
+            description: context.copy_description,
+        },
     };
-    leak(runloop::new_observer(
+    leak(runloop::new_observer_with_context(
         activities,
         repeats != 0,
-        order as i32,
+        order,
         callback,
-        info,
+        context,
     ))
 }
 
@@ -3417,7 +3455,7 @@ pub unsafe extern "C" fn CFRunLoopObserverCreate(
 /// void (^)(CFRunLoopObserverRef, CFRunLoopActivity))`
 pub unsafe extern "C" fn CFRunLoopObserverCreateWithHandler(
     _allocator: CFAllocatorRef,
-    activities: u32,
+    activities: u64,
     repeats: Boolean,
     order: CFIndex,
     block: CFTypeRef,
@@ -3426,7 +3464,7 @@ pub unsafe extern "C" fn CFRunLoopObserverCreateWithHandler(
     leak(runloop::new_observer_owning(
         activities,
         repeats != 0,
-        order as i32,
+        order,
         (block != 0).then_some(observer_handler as runloop::ObserverCallback),
         block,
         runloop::OwnedBlock::new(block),
@@ -3434,7 +3472,7 @@ pub unsafe extern "C" fn CFRunLoopObserverCreateWithHandler(
 }
 
 /// Run the block a `...WithHandler` observer was made with, which is its `info`.
-unsafe extern "C" fn observer_handler(observer: CFTypeRef, activity: u32, block: *mut c_void) {
+unsafe extern "C" fn observer_handler(observer: CFTypeRef, activity: u64, block: *mut c_void) {
     let block = block as objc::object::Id;
     // SAFETY: a `void (^)(CFRunLoopObserverRef, CFRunLoopActivity)` the observer
     // owns, whose `invoke` takes the block and then the block's arguments.
@@ -3459,7 +3497,26 @@ pub struct CFRunLoopObserverContext {
 
 pub unsafe extern "C" fn CFRunLoopObserverInvalidate(observer: CFTypeRef) {
     if let Some(o) = unsafe { borrow::<runloop::Observer>(observer) } {
+        let o = Arc::clone(&o);
         o.invalidate();
+    }
+}
+
+pub unsafe extern "C" fn CFRunLoopObserverGetContext(
+    observer: CFTypeRef,
+    output: *mut CFRunLoopObserverContext,
+) {
+    if let Some(observer) = unsafe { borrow::<runloop::Observer>(observer) } {
+        let context = observer.context();
+        unsafe {
+            output.write(CFRunLoopObserverContext {
+                version: 0,
+                info: context.info as *mut c_void,
+                retain: context.retain,
+                release: context.release,
+                copy_description: context.description,
+            })
+        };
     }
 }
 
@@ -3612,12 +3669,9 @@ pub unsafe extern "C" fn CFRunLoopTimerCreate(
     let info = unsafe { context.as_ref() }.map_or(0, |c| c.info as usize);
     // An interval of zero or less is a one-shot, which is what Apple's does.
     let repeat = (interval > 0.0).then(|| Duration::from_secs_f64(interval.min(1e9)));
-    leak(runloop::new_timer(
-        delay_until(fire_date),
-        repeat,
-        callback,
-        info,
-    ))
+    let timer = runloop::new_timer(delay_until(fire_date), repeat, callback, info);
+    timer.initialize_interval(interval);
+    leak(timer)
 }
 
 /// `CFRunLoopTimerRef CFRunLoopTimerCreateWithHandler(CFAllocatorRef,
@@ -3633,13 +3687,15 @@ pub unsafe extern "C" fn CFRunLoopTimerCreateWithHandler(
 ) -> CFTypeRef {
     let block = objc::block::copy(block as objc::object::Id) as usize;
     let repeat = (interval > 0.0).then(|| Duration::from_secs_f64(interval.min(1e9)));
-    leak(runloop::new_timer_owning(
+    let timer = runloop::new_timer_owning(
         delay_until(fire_date),
         repeat,
         (block != 0).then_some(timer_handler as runloop::TimerCallback),
         block,
         runloop::OwnedBlock::new(block),
-    ))
+    );
+    timer.initialize_interval(interval);
+    leak(timer)
 }
 
 /// Run the block a `...WithHandler` timer was made with, which is its `info`.
@@ -3651,16 +3707,6 @@ unsafe extern "C" fn timer_handler(timer: CFTypeRef, block: *mut c_void) {
             let f: unsafe extern "C" fn(objc::object::Id, CFTypeRef) = std::mem::transmute(invoke);
             f(block, timer);
         }
-    }
-}
-
-pub unsafe extern "C" fn CFRunLoopTimerGetTolerance(timer: CFTypeRef) -> CFTimeInterval {
-    unsafe { borrow::<Timer>(timer) }.map_or(0.0, |t| t.tolerance())
-}
-
-pub unsafe extern "C" fn CFRunLoopTimerSetTolerance(timer: CFTypeRef, tolerance: CFTimeInterval) {
-    if let Some(t) = unsafe { borrow::<Timer>(timer) } {
-        t.set_tolerance(tolerance);
     }
 }
 
@@ -3707,7 +3753,48 @@ pub unsafe extern "C" fn CFRunLoopTimerGetContext(
 
 /// `CFTimeInterval CFRunLoopTimerGetInterval(CFRunLoopTimerRef)`
 pub unsafe extern "C" fn CFRunLoopTimerGetInterval(timer: CFTypeRef) -> f64 {
-    unsafe { borrow::<Timer>(timer) }.map_or(0.0, |t| t.interval_seconds())
+    if let Some(timer) = unsafe { borrow::<Timer>(timer) } {
+        return timer.interval_seconds();
+    }
+    // SAFETY: a bridged NSTimer answers with an NSTimeInterval.
+    unsafe {
+        let send: unsafe extern "C" fn(Id, objc::sel::Sel) -> f64 =
+            std::mem::transmute(objc::msg::entry());
+        darwin::call_as_darwin!(send(timer as Id, objc::sel::get("timeInterval")))
+    }
+}
+
+/// # Safety
+/// `timer` is a live CFRunLoopTimer or toll-free bridged NSTimer.
+pub unsafe extern "C" fn CFRunLoopTimerGetTolerance(timer: CFTypeRef) -> f64 {
+    if let Some(timer) = unsafe { borrow::<Timer>(timer) } {
+        return timer.tolerance();
+    }
+    // SAFETY: Native CF forwards non-CF timers to their Objective-C implementation.
+    unsafe {
+        let send: unsafe extern "C" fn(Id, objc::sel::Sel) -> f64 =
+            std::mem::transmute(objc::msg::entry());
+        darwin::call_as_darwin!(send(timer as Id, objc::sel::get("tolerance")))
+    }
+}
+
+/// # Safety
+/// `timer` is a live CFRunLoopTimer or toll-free bridged NSTimer.
+pub unsafe extern "C" fn CFRunLoopTimerSetTolerance(timer: CFTypeRef, tolerance: f64) {
+    if let Some(timer) = unsafe { borrow::<Timer>(timer) } {
+        timer.set_tolerance(tolerance);
+        return;
+    }
+    // SAFETY: the native NSTimer setter's declared Objective-C prototype.
+    unsafe {
+        let send: unsafe extern "C" fn(Id, objc::sel::Sel, f64) =
+            std::mem::transmute(objc::msg::entry());
+        darwin::call_as_darwin!(send(
+            timer as Id,
+            objc::sel::get("setTolerance:"),
+            tolerance
+        ));
+    }
 }
 
 /// `void CFRunLoopTimerSetNextFireDate(CFRunLoopTimerRef, CFAbsoluteTime)`
@@ -4200,12 +4287,6 @@ pub unsafe extern "C" fn CFNullGetTypeID() -> CFTypeID {
     objc::class::lookup(c"NSNull").map_or(0, crate::base::type_id_of)
 }
 
-/// `CFTypeID CFBagGetTypeID(void)`. No bag is ever made here, so the answer
-/// only has to be an ID no object reports: not zero, and not a class address.
-pub unsafe extern "C" fn CFBagGetTypeID() -> CFTypeID {
-    1
-}
-
 /// `CFStringRef CFCopyTypeIDDescription(CFTypeID)`: the type's name, spelled
 /// as Apple's (`CFString`, not `__NSCFString`).
 pub unsafe extern "C" fn CFCopyTypeIDDescription(id: CFTypeID) -> CFTypeRef {
@@ -4261,6 +4342,112 @@ mod path_style_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timer_tolerance_matches_native_single_and_repeating_value_rules() {
+        // SAFETY: timers created here stay owned for every API call.
+        unsafe {
+            for (interval, input, expected) in [
+                (0.0, -2.0, 0.0),
+                (0.0, -0.0, -0.0),
+                (0.0, f64::NAN, f64::NAN),
+                (2.0, 9.0, 1.0),
+                (2.0, -2.0, -2.0),
+                (2.0, f64::NAN, 1.0),
+            ] {
+                let timer = CFRunLoopTimerCreate(
+                    std::ptr::null(),
+                    0.0,
+                    interval,
+                    0,
+                    0,
+                    None,
+                    std::ptr::null_mut(),
+                );
+                assert_eq!(CFRunLoopTimerGetTolerance(timer), 0.0);
+                CFRunLoopTimerSetTolerance(timer, input);
+                let actual = CFRunLoopTimerGetTolerance(timer);
+                if expected.is_nan() {
+                    assert!(actual.is_nan());
+                } else {
+                    assert_eq!(actual.to_bits(), expected.to_bits());
+                }
+                CFRunLoopTimerInvalidate(timer);
+                CFRunLoopTimerSetTolerance(timer, 0.125);
+                assert_eq!(CFRunLoopTimerGetTolerance(timer), 0.125);
+                CFRelease(timer);
+            }
+        }
+    }
+
+    #[test]
+    fn timer_tolerance_uses_the_original_interval_beyond_host_duration_precision() {
+        // SAFETY: each timer is retained until its assertions finish.
+        unsafe {
+            for interval in [1e-15, 1e20, f64::INFINITY] {
+                let timer = CFRunLoopTimerCreate(
+                    std::ptr::null(),
+                    0.0,
+                    interval,
+                    0,
+                    0,
+                    None,
+                    std::ptr::null_mut(),
+                );
+                assert_eq!(
+                    CFRunLoopTimerGetInterval(timer).to_bits(),
+                    interval.to_bits()
+                );
+                CFRunLoopTimerSetTolerance(timer, f64::INFINITY);
+                assert_eq!(
+                    CFRunLoopTimerGetTolerance(timer).to_bits(),
+                    (interval * 0.5).to_bits()
+                );
+                CFRelease(timer);
+            }
+        }
+    }
+
+    #[test]
+    fn timer_tolerance_forwards_bridged_object_calls_with_the_double_abi() {
+        #[repr(C)]
+        struct Bridged {
+            isa: *const objc::class::Class,
+            value: f64,
+        }
+        unsafe extern "C" fn get(receiver: Id, _sel: objc::sel::Sel) -> f64 {
+            // SAFETY: this test class uses the Bridged layout.
+            unsafe { (*receiver.cast::<Bridged>()).value }
+        }
+        unsafe extern "C" fn set(receiver: Id, _sel: objc::sel::Sel, value: f64) {
+            // SAFETY: this test class uses the Bridged layout.
+            unsafe { (*receiver.cast::<Bridged>()).value = value };
+        }
+        crate::bootstrap();
+        let class = crate::base::register(
+            c"RosemaryCFBridgedToleranceTest",
+            None,
+            size_of::<Bridged>(),
+            false,
+        );
+        class.replace_method(
+            objc::sel::get("tolerance"),
+            get as *const c_void,
+            c"d16@0:8",
+        );
+        class.replace_method(
+            objc::sel::get("setTolerance:"),
+            set as *const c_void,
+            c"v24@0:8d16",
+        );
+        let object = objc::object::create_instance(class, 0);
+        // SAFETY: the live object implements both native bridged selectors.
+        unsafe {
+            CFRunLoopTimerSetTolerance(object as CFTypeRef, -123.5);
+            assert_eq!(CFRunLoopTimerGetTolerance(object as CFTypeRef), -123.5);
+            CFRelease(object as CFTypeRef);
+        }
+    }
 
     #[test]
     fn double_value_reads_the_longest_numeric_prefix() {

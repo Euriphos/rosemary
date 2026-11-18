@@ -30,14 +30,18 @@ fn read_words(symbol: &str, va: u64, words: usize, mem: &dyn GuestMemory) -> Res
         .collect()
 }
 
-/// A structure this runtime built for the host to read, kept alive forever.
-///
-/// Leaked deliberately. `CFRunLoopSourceCreate` copies what it is given, but a
-/// caller cannot know that of every entry point that takes a context, and a
-/// structure freed while something still holds it is the one failure here that
-/// would not be traceable to this file.
-fn leak(words: Vec<u64>) -> u64 {
-    Box::leak(words.into_boxed_slice()).as_ptr() as usize as u64
+fn wrap_callbacks(
+    symbol: &str,
+    words: &mut [u64],
+    indices: &[usize],
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    for &index in indices {
+        if words[index] != 0 {
+            words[index] = callbacks.substitute(symbol, words[index])?;
+        }
+    }
+    Ok(())
 }
 
 /// `CFRunLoopSourceRef CFRunLoopSourceCreate(CFAllocatorRef, CFIndex, CFRunLoopSourceContext *)`
@@ -60,8 +64,9 @@ pub fn run_loop_source_create(
             reason: "a version-1 run loop source is a mach port, which this host has no Mach for",
         });
     }
-    words[PERFORM] = callbacks.substitute(symbol, words[PERFORM])?;
-    let host_context = leak(words);
+    wrap_callbacks(symbol, &mut words, &[PERFORM], callbacks)?;
+    // Builtin constructors copy their contexts during this call.
+    let host_context = words.as_ptr() as usize as u64;
     forward(symbol, ctx, &[ctx.rdi, ctx.rsi, host_context])
 }
 
@@ -86,8 +91,8 @@ pub fn run_loop_timer_create(
     let (allocator, flags, order) = (ctx.rdi, ctx.rsi, ctx.rdx);
     let callback = callbacks.substitute(symbol, ctx.rcx)?;
     let context_va = ctx.r8;
-    let host_context = match context_va {
-        0 => 0,
+    let context = match context_va {
+        0 => None,
         va => {
             let mut words = read_words(symbol, va, TIMER_CONTEXT_WORDS, &*mem)?;
             // The retain, release and description slots are guest code this
@@ -96,9 +101,12 @@ pub fn run_loop_timer_create(
             for word in words.iter_mut().skip(2) {
                 *word = 0;
             }
-            leak(words)
+            Some(words)
         }
     };
+    let host_context = context
+        .as_ref()
+        .map_or(0, |words| words.as_ptr() as usize as u64);
     let fire_date = f64::from_bits(ctx.xmm[0][0]);
     let interval = f64::from_bits(ctx.xmm[1][0]);
     let host = crate::frameworks::symbol(crate::darwin_name(symbol)).ok_or(
@@ -150,6 +158,89 @@ pub fn allocator_create(
     forward(symbol, ctx, &[ctx.rdi, host_context_va, 0])
 }
 
+/// CFRunLoopObserverCreate has six integer arguments; its context has five words.
+pub fn run_loop_observer_create(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let mut context = if ctx.r9 == 0 {
+        None
+    } else {
+        Some(read_words(symbol, ctx.r9, 5, &*mem)?)
+    };
+    if let Some(words) = &mut context {
+        wrap_callbacks(symbol, words, &[2, 3, 4], callbacks)?;
+    }
+    let pointer = context
+        .as_ref()
+        .map_or(0, |words| words.as_ptr() as usize as u64);
+    let callout = callbacks.substitute(symbol, ctx.r8)?;
+    let host = crate::frameworks::symbol(crate::darwin_name(symbol)).ok_or(
+        crate::abi::AbiError::Unsatisfied {
+            symbol: symbol.into(),
+        },
+    )?;
+    let create: unsafe extern "C" fn(u64, u64, u8, i64, u64, u64) -> u64 =
+        unsafe { core::mem::transmute(host as usize) };
+    ctx.rax = unsafe {
+        create(
+            ctx.rdi,
+            ctx.rsi,
+            ctx.rdx as u8,
+            ctx.rcx as i64,
+            callout,
+            pointer,
+        )
+    };
+    Ok(())
+}
+
+pub fn run_loop_observer_get_context(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let host = crate::frameworks::symbol(crate::darwin_name(symbol)).ok_or(
+        crate::abi::AbiError::Unsatisfied {
+            symbol: symbol.into(),
+        },
+    )?;
+    let get: unsafe extern "C" fn(u64, *mut u64) = unsafe { core::mem::transmute(host as usize) };
+    let mut context = [0u64; 5];
+    unsafe { get(ctx.rdi, context.as_mut_ptr()) };
+    for value in context.iter_mut().skip(2) {
+        *value = callbacks.unsubstitute(*value);
+    }
+    for (index, value) in context.into_iter().enumerate() {
+        mem.write_u64(ctx.rsi + index as u64 * 8, value, symbol)?;
+    }
+    ctx.rax = 0;
+    Ok(())
+}
+
+pub fn bag_create_mutable(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let mut context = if ctx.rdx == 0 {
+        None
+    } else {
+        Some(read_words(symbol, ctx.rdx, 6, &*mem)?)
+    };
+    if let Some(words) = &mut context {
+        wrap_callbacks(symbol, words, &[1, 2, 3, 4, 5], callbacks)?;
+    }
+    let pointer = context
+        .as_ref()
+        .map_or(0, |words| words.as_ptr() as usize as u64);
+    forward(symbol, ctx, &[ctx.rdi, ctx.rsi, pointer])
+}
+
 /// Call this tree's own implementation with the three integer arguments given.
 fn forward(symbol: &str, ctx: &mut RegisterContext, args: &[u64; 3]) -> Result<()> {
     let host = crate::frameworks::symbol(crate::darwin_name(symbol)).ok_or(
@@ -189,6 +280,13 @@ pub fn shim_for(name: &str) -> Option<CallbackShim> {
         "CFRunLoopTimerCreate" => {
             Some(bind!(callback "CFRunLoopTimerCreate" => run_loop_timer_create))
         }
+        "CFRunLoopObserverCreate" => {
+            Some(bind!(callback "CFRunLoopObserverCreate" => run_loop_observer_create))
+        }
+        "CFRunLoopObserverGetContext" => {
+            Some(bind!(callback "CFRunLoopObserverGetContext" => run_loop_observer_get_context))
+        }
+        "CFBagCreateMutable" => Some(bind!(callback "CFBagCreateMutable" => bag_create_mutable)),
         _ => None,
     }
 }
@@ -196,6 +294,94 @@ pub fn shim_for(name: &str) -> Option<CallbackShim> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Writable;
+
+    impl GuestMemory for Writable {
+        fn read(&self, va: u64, out: &mut [u8]) -> core::result::Result<(), machish::Error> {
+            Identity.read(va, out)
+        }
+        fn write(&mut self, va: u64, data: &[u8]) -> core::result::Result<(), machish::Error> {
+            unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), va as *mut u8, data.len()) };
+            Ok(())
+        }
+    }
+
+    static RELEASED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    unsafe extern "C" fn retain_info(info: *const c_void) -> *const c_void {
+        info.wrapping_byte_add(8)
+    }
+    unsafe extern "C" fn release_info(_info: *const c_void) {
+        RELEASED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    unsafe extern "C" fn description(_info: *const c_void) -> *const c_void {
+        core::ptr::null()
+    }
+    unsafe extern "C" fn observe(_observer: *const c_void, _activity: u64, _info: *mut c_void) {}
+
+    struct ObserverCallbacks;
+
+    impl Callbacks for ObserverCallbacks {
+        fn substitute(&self, symbol: &str, va: u64) -> Result<u64> {
+            match va {
+                0 => Ok(0),
+                0x1110 => Ok(retain_info as *const () as u64),
+                0x1120 => Ok(release_info as *const () as u64),
+                0x1130 => Ok(description as *const () as u64),
+                0x1140 => Ok(observe as *const () as u64),
+                _ => Err(crate::abi::AbiError::Refused {
+                    symbol: symbol.into(),
+                    reason: "unexpected callback field",
+                }),
+            }
+        }
+        fn unsubstitute(&self, va: u64) -> u64 {
+            for original in [0x1110, 0x1120, 0x1130, 0x1140] {
+                if self.substitute("test", original).unwrap() == va {
+                    return original;
+                }
+            }
+            va
+        }
+    }
+
+    #[test]
+    fn observer_context_callbacks_round_trip_and_release_the_retained_info() {
+        if !crate::frameworks::using_builtin() {
+            return;
+        }
+        RELEASED.store(0, std::sync::atomic::Ordering::SeqCst);
+        let context = [0u64, 0x2000, 0x1110, 0x1120, 0x1130];
+        let mut registers = RegisterContext::new();
+        registers.rsi = 2;
+        registers.rcx = 1 << 40;
+        registers.r8 = 0x1140;
+        registers.r9 = context.as_ptr() as u64;
+        run_loop_observer_create(
+            "_CFRunLoopObserverCreate",
+            &mut registers,
+            &mut Identity,
+            &ObserverCallbacks,
+        )
+        .unwrap();
+        let observer = registers.rax;
+        let mut output = [u64::MAX; 5];
+        registers.rdi = observer;
+        registers.rsi = output.as_mut_ptr() as u64;
+        run_loop_observer_get_context(
+            "_CFRunLoopObserverGetContext",
+            &mut registers,
+            &mut Writable,
+            &ObserverCallbacks,
+        )
+        .unwrap();
+        assert_eq!(output, [0, 0x2008, 0x1110, 0x1120, 0x1130]);
+        unsafe {
+            corefoundation::api::CFRunLoopObserverInvalidate(observer as *const c_void);
+            corefoundation::api::CFRelease(observer as *const c_void);
+        }
+        assert_eq!(RELEASED.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 
     struct Recording(std::cell::RefCell<Vec<u64>>);
 

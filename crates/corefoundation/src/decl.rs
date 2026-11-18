@@ -178,6 +178,11 @@ exports::c_functions! {
             options: CFOptionFlags,
             error: Ptr<CFErrorRef>,
         ) -> CFDataRef = propertylist::CFPropertyListCreateData;
+        fn CFPropertyListCreateDeepCopy(
+            allocator: CFAllocatorRef,
+            propertyList: CFPropertyListRef,
+            options: CFOptionFlags,
+        ) -> CFPropertyListRef = propertylist::CFPropertyListCreateDeepCopy;
     }
 }
 

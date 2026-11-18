@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 use crate::plist::{self, Value};
 
@@ -16,6 +16,14 @@ use crate::plist::{self, Value};
 /// nil that `NSBundle` already answers for a resource that is not there.
 fn spelled(path: &Path) -> Option<PathBuf> {
     prefix::ns::to_guest(path)
+}
+
+fn executable_exists(path: &Path) -> bool {
+    path.exists()
+        || spelled(path)
+            .as_deref()
+            .and_then(Path::to_str)
+            .is_some_and(darwin::images::virtual_file)
 }
 
 /// A path a guest named, as this crate must open it.
@@ -59,12 +67,12 @@ fn cpu_types(path: &Path) -> Option<Vec<i32>> {
     }
 }
 
-/// A `.app` on disk, and what its `Info.plist` says.
+/// A bundle on disk, and what its `Info.plist` says.
 #[derive(Debug)]
 pub struct Layout {
     /// `.../DELTARUNE.app`
     pub root: PathBuf,
-    /// `.../DELTARUNE.app/Contents`
+    /// An application's `Contents`, or a framework's root.
     pub contents: PathBuf,
     pub resources: PathBuf,
     pub frameworks: PathBuf,
@@ -73,6 +81,19 @@ pub struct Layout {
     pub plugins: PathBuf,
     pub executable: PathBuf,
     pub info: Value,
+    queries: Mutex<std::collections::HashMap<ResourceQueryKey, ResourceQuery>>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ResourceQueryKey {
+    root: PathBuf,
+    directory: String,
+}
+
+#[derive(Debug)]
+struct ResourceQuery {
+    by_name: std::collections::HashMap<String, PathBuf>,
+    all_files: Vec<PathBuf>,
 }
 
 /// The built-in plug-ins directory of the bundle at `contents`.
@@ -131,6 +152,10 @@ const APPLE_IDENTIFIERS: &[(&str, &str)] = &[
     ("Foundation", "com.apple.Foundation"),
     ("GameController", "com.apple.GameController"),
     ("IOKit", "com.apple.framework.IOKit"),
+    (
+        "Carbon.framework/Versions/A/Frameworks/HIToolbox",
+        "com.apple.HIToolbox",
+    ),
     ("Metal", "com.apple.Metal"),
     ("OpenGL", "com.apple.opengl"),
     ("QuartzCore", "com.apple.QuartzCore"),
@@ -141,7 +166,7 @@ const APPLE_IDENTIFIERS: &[(&str, &str)] = &[
 fn apple_identifier(leaf: &str) -> Option<&'static str> {
     APPLE_IDENTIFIERS
         .iter()
-        .find(|(name, _)| *name == leaf)
+        .find(|(name, _)| name.rsplit('/').next() == Some(leaf))
         .map(|(_, identifier)| *identifier)
 }
 
@@ -152,6 +177,123 @@ fn apple_framework(identifier: &str) -> Option<String> {
         .iter()
         .find(|(_, known)| known.eq_ignore_ascii_case(identifier))
         .map(|(name, _)| format!("/System/Library/Frameworks/{name}.framework"))
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum VariantName {
+    Candidate { key: String, rank: u8 },
+    Unmatched,
+}
+
+fn active_product() -> Option<&'static str> {
+    static PRODUCT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    PRODUCT
+        .get_or_init(|| {
+            let suffix = std::env::var("CLASSIC_SUFFIX").ok()?;
+            if suffix.starts_with("iphone") {
+                Some("iphone".to_owned())
+            } else if suffix.starts_with("ipad") {
+                Some("ipad".to_owned())
+            } else {
+                None
+            }
+        })
+        .as_deref()
+}
+
+fn variant_name(name: &str, product: Option<&str>) -> VariantName {
+    let dot = name.rfind('.').unwrap_or(name.len());
+    let mut modifier_start = dot;
+    let mut rank = 1;
+    let mut platform_end = dot;
+
+    if let (Some(product), Some(at)) = (product, name[..dot].rfind('~')) {
+        let suffix = &name[at..dot];
+        let expected = format!("~{product}");
+        if suffix == expected {
+            modifier_start = at;
+            platform_end = at;
+            rank = 2;
+        } else if suffix == "~ipad" {
+            return VariantName::Unmatched;
+        }
+    }
+
+    if let Some(at) = name[..platform_end].rfind('-') {
+        let suffix = &name[at..platform_end];
+        if suffix == "-macos" {
+            modifier_start = modifier_start.min(at);
+            rank = if rank == 2 { 4 } else { 3 };
+        } else if suffix.starts_with("-macos") {
+            return VariantName::Unmatched;
+        }
+    }
+
+    let key = match rank {
+        1 => name.to_owned(),
+        _ => format!("{}{}", &name[..modifier_start], &name[dot..]),
+    };
+    VariantName::Candidate { key, rank }
+}
+
+fn build_resource_query(root: &Path, directory: &str) -> ResourceQuery {
+    let path = root.join(directory.trim_start_matches('/'));
+    let mut entries = std::fs::read_dir(path)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            entry
+                .file_name()
+                .into_string()
+                .ok()
+                .map(|name| (name, entry.path()))
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut by_name = std::collections::HashMap::new();
+    let mut selected: std::collections::HashMap<String, (u8, PathBuf)> =
+        std::collections::HashMap::new();
+    let mut all_files = Vec::with_capacity(entries.len());
+    for (name, path) in entries {
+        all_files.push(path.clone());
+        by_name.entry(name.clone()).or_insert_with(|| path.clone());
+        let VariantName::Candidate { key, rank } = variant_name(&name, active_product()) else {
+            continue;
+        };
+        let replace = selected
+            .get(&key)
+            .is_none_or(|(existing, _)| rank > *existing);
+        if replace {
+            selected.insert(key, (rank, path));
+        }
+    }
+    for (key, (_, path)) in selected {
+        by_name.insert(key, path);
+    }
+    ResourceQuery { by_name, all_files }
+}
+
+fn resource_request(name: &str, extension: &str, directory: &str) -> Option<(String, String)> {
+    let leaf = if extension.is_empty() || name.is_empty() {
+        name.to_owned()
+    } else if extension.starts_with('.') {
+        format!("{name}{extension}")
+    } else {
+        format!("{name}.{extension}")
+    };
+    let path = Path::new(leaf.trim_start_matches('/'));
+    let file = path.file_name()?.to_str()?.to_owned();
+    let mut directory = PathBuf::from(directory.trim_start_matches('/'));
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        directory.push(parent);
+    }
+    Some((file, directory.to_string_lossy().into_owned()))
 }
 
 impl Layout {
@@ -186,24 +328,38 @@ impl Layout {
             executable: executable.to_path_buf(),
             contents: contents.to_path_buf(),
             info,
+            queries: Mutex::new(std::collections::HashMap::new()),
         })
     }
 
     /// The bundle *at* `root`, which is how `+bundleWithPath:` asks.
     ///
-    /// The same shape [`Layout::enclosing`] recognises, entered from the other
-    /// end: a directory whose `Contents/Info.plist` is a file. The executable is
-    /// named by `CFBundleExecutable` rather than found by looking, because a
-    /// `.bundle` with a resource beside its binary in `MacOS` has no other way
-    /// to say which one it is.
+    /// Applications keep their metadata under `Contents`; frameworks keep it
+    /// under `Resources`, beside the executable. Public framework symlinks
+    /// select the current version without changing the bundle's root URL.
     pub fn at(root: &Path) -> Option<Layout> {
         let absolute = root.canonicalize().ok();
         let root = absolute.as_deref().unwrap_or(root);
-        let contents = root.join("Contents");
-        if !contents.is_dir() {
-            return Self::framework(root);
-        }
-        let info_path = contents.join("Info.plist");
+        let app_contents = root.join("Contents");
+        let framework_resources = root.join("Resources");
+        // CoreFoundation prefers Resources over Contents for .framework roots.
+        let framework = framework_resources.is_dir()
+            && (root.extension().is_some_and(|ext| ext == "framework") || !app_contents.is_dir());
+        let (contents, resources, info_path, executables) = if framework {
+            (
+                root.to_path_buf(),
+                framework_resources.clone(),
+                framework_resources.join("Info.plist"),
+                root.to_path_buf(),
+            )
+        } else {
+            (
+                app_contents.clone(),
+                app_contents.join("Resources"),
+                app_contents.join("Info.plist"),
+                app_contents.join("MacOS"),
+            )
+        };
         // CFBundle takes a bundle with no `Info.plist` at all, as an empty
         // dictionary: plug-in `.bundle`s built outside Xcode are often only
         // `Contents/MacOS/<name>`, and Unity loads every native plug-in that way.
@@ -220,40 +376,17 @@ impl Layout {
             .find_map(|key| info.get(key)?.as_str().filter(|name| !name.is_empty()))
             .map(std::ffi::OsStr::new)
             .or_else(|| root.file_stem())
-            .map(|name| contents.join("MacOS").join(name))
+            .map(|name| executables.join(name))
             .unwrap_or_default();
         Some(Layout {
             root: root.to_path_buf(),
-            resources: contents.join("Resources"),
+            resources,
             frameworks: contents.join("Frameworks"),
             plugins: plugins_of(&contents),
             executable,
             contents,
             info,
-        })
-    }
-
-    /// A bundle in framework layout: no `Contents`, `Resources/Info.plist` at
-    /// the top level and the executable beside it. A `.framework` is one through
-    /// its `Versions/Current` links, and `Versions/<x>` is one itself.
-    fn framework(root: &Path) -> Option<Layout> {
-        let resources = root.join("Resources");
-        let info = plist::parse(&std::fs::read(resources.join("Info.plist")).ok()?).ok()?;
-        let executable = ["CFBundleExecutable", "NSExecutable"]
-            .iter()
-            .find_map(|key| info.get(key)?.as_str().filter(|name| !name.is_empty()))
-            .map(std::ffi::OsStr::new)
-            .or_else(|| root.file_stem())
-            .map(|name| root.join(name))
-            .unwrap_or_default();
-        Some(Layout {
-            root: root.to_path_buf(),
-            contents: root.to_path_buf(),
-            resources,
-            frameworks: root.join("Frameworks"),
-            plugins: root.join("PlugIns"),
-            executable,
-            info,
+            queries: Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -302,6 +435,7 @@ impl Layout {
             contents: root.clone(),
             root,
             info,
+            queries: Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -385,6 +519,37 @@ impl Layout {
             .collect()
     }
 
+    fn query_resource(&self, root: &Path, directory: &str, name: &str) -> Option<PathBuf> {
+        let key = ResourceQueryKey {
+            root: root.to_path_buf(),
+            directory: directory.to_owned(),
+        };
+        let mut queries = self
+            .queries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let query = queries
+            .entry(key)
+            .or_insert_with(|| build_resource_query(root, directory));
+        query.by_name.get(name).cloned()
+    }
+
+    fn query_files(&self, root: &Path, directory: &str) -> Vec<PathBuf> {
+        let key = ResourceQueryKey {
+            root: root.to_path_buf(),
+            directory: directory.to_owned(),
+        };
+        let mut queries = self
+            .queries
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        queries
+            .entry(key)
+            .or_insert_with(|| build_resource_query(root, directory))
+            .all_files
+            .clone()
+    }
+
     /// `-pathsForResourcesOfType:inDirectory:`: every entry with that extension
     /// (any, for an empty one) in `Resources/directory`, then in the preferred
     /// localization's copy of it.
@@ -396,7 +561,13 @@ impl Layout {
                 .map(|name| self.resources.join(format!("{name}.lproj"))),
         );
         roots
-            .flat_map(|root| entries_of_type(&root.join(directory), extension))
+            .flat_map(|root| self.query_files(&root, directory))
+            .filter(|path| {
+                extension.is_empty()
+                    || path
+                        .extension()
+                        .is_some_and(|found| found.eq_ignore_ascii_case(extension))
+            })
             .collect()
     }
 
@@ -465,14 +636,64 @@ impl Layout {
     /// `-pathForResource:ofType:inDirectory:`, with `directory` relative to
     /// each resource root.
     pub fn resource_in(&self, name: &str, extension: &str, directory: &str) -> Option<PathBuf> {
-        let leaf = match extension.is_empty() {
-            true => name.to_string(),
-            false => format!("{name}.{extension}"),
-        };
+        let (leaf, directory) = resource_request(name, extension, directory)?;
         std::iter::once(self.resources.clone())
             .chain(self.localizations())
-            .map(|root| root.join(directory).join(&leaf))
-            .find(|p| p.exists())
+            .find_map(|root| self.query_resource(&root, &directory, &leaf))
+    }
+
+    /// An explicit localization is literal; absent or empty means unlocalized only.
+    pub fn resource_for_localization(
+        &self,
+        name: &str,
+        extension: &str,
+        directory: &str,
+        localization: &str,
+    ) -> Option<PathBuf> {
+        const MACOS_SIERRA_SDK: u32 = 0x000a_0c00;
+        if darwin::images::program_sdk().is_some_and(|sdk| sdk >= MACOS_SIERRA_SDK) {
+            let mut depth = 0i64;
+            for (index, part) in directory.split('/').enumerate() {
+                if (index == 0 && part.is_empty()) || part == "." {
+                    continue;
+                }
+                depth += if part == ".." { -1 } else { 1 };
+                if depth < 0 {
+                    return None;
+                }
+            }
+        }
+        let request = match name.is_empty() {
+            true => None,
+            false => Some(resource_request(name, extension, directory)?),
+        };
+        let mut bases = vec![self.resources.as_path()];
+        if self.contents == self.root {
+            bases.push(self.root.as_path());
+        }
+        for base in bases {
+            let mut roots = vec![base.to_path_buf()];
+            if !localization.is_empty() {
+                roots.push(base.join(format!("{localization}.lproj")));
+            }
+            for root in roots {
+                if name.is_empty() {
+                    let extension = extension.strip_prefix('.').unwrap_or(extension);
+                    for path in self.query_files(&root, directory.trim_start_matches('/')) {
+                        if extension.is_empty()
+                            || path.extension().is_some_and(|ext| ext == extension)
+                        {
+                            return Some(path);
+                        }
+                    }
+                } else if let Some((leaf, directory)) = &request
+                    && let Some(path) = self.query_resource(&root, directory, leaf)
+                {
+                    return Some(path);
+                }
+            }
+        }
+        None
     }
 
     /// The main nib, if the `Info.plist` names one and it is there.
@@ -496,6 +717,42 @@ impl Layout {
         let name = self.info_string("CFBundleIconFile")?;
         self.resource(name, "icns")
             .or_else(|| self.resource(name, ""))
+    }
+
+    /// An auxiliary executable, searched in the directories CoreFoundation
+    /// derives from this bundle's on-disk version.
+    fn auxiliary_executable(&self, name: &str, image_suffix: Option<&str>) -> Option<PathBuf> {
+        if name.is_empty() {
+            return None;
+        }
+        let mut directories = Vec::new();
+        if let Some(directory) = self.executable.parent() {
+            directories.push(directory);
+        }
+        for directory in [&self.contents, &self.root] {
+            if !directories.contains(&directory.as_path()) {
+                directories.push(directory);
+            }
+        }
+        for directory in directories {
+            if let Some(suffix) = image_suffix {
+                // Native appends the original dylib name before adding another
+                // extension; preserve that observable spelling.
+                let suffixed = match name.ends_with(".dylib") {
+                    true => format!("{name}{suffix}.dylib"),
+                    false => format!("{name}{suffix}"),
+                };
+                let candidate = directory.join(suffixed);
+                if executable_exists(&candidate) {
+                    return Some(candidate);
+                }
+            }
+            let candidate = directory.join(name);
+            if executable_exists(&candidate) {
+                return Some(candidate);
+            }
+        }
+        None
     }
 
     /// `NSPrincipalClass`, which `NSApplicationMain` instantiates instead of
@@ -538,6 +795,9 @@ pub mod cf {
         kind: Id,
         subdirectory: Id,
     ) -> Id {
+        if bundle.is_null() {
+            return std::ptr::null_mut();
+        }
         // SAFETY: each is an `NSString` or nil.
         let (name, kind, subdirectory) = unsafe {
             (
@@ -560,12 +820,67 @@ pub mod cf {
         file_url(&path, false)
     }
 
+    /// # Safety
+    /// `bundle` is a CFBundle and each string is a live CFString or null.
+    pub(super) unsafe extern "C" fn CFBundleCopyResourceURLForLocalization(
+        bundle: Id,
+        name: Id,
+        kind: Id,
+        subdirectory: Id,
+        localization: Id,
+    ) -> Id {
+        if bundle.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the arguments satisfy the CFString contract above.
+        let strings = unsafe {
+            [name, kind, subdirectory, localization].map(|value| crate::string::bytes(value))
+        };
+        let [Ok(name), Ok(kind), Ok(subdirectory), Ok(localization)] =
+            strings.each_ref().map(|bytes| std::str::from_utf8(bytes))
+        else {
+            return std::ptr::null_mut();
+        };
+        let Some(path) = layout(bundle).and_then(|bundle| {
+            bundle.resource_for_localization(name, kind, subdirectory, localization)
+        }) else {
+            return std::ptr::null_mut();
+        };
+        file_url(&path, path.is_dir())
+    }
+
     /// `CFURLRef CFBundleCopyExecutableURL(CFBundleRef)`
     unsafe extern "C" fn CFBundleCopyExecutableURL(bundle: Id) -> Id {
         match layout(bundle) {
             Some(bundle) => file_url(&bundle.executable, false),
             None => std::ptr::null_mut(),
         }
+    }
+
+    /// `CFURLRef CFBundleCopyAuxiliaryExecutableURL(CFBundleRef, CFStringRef)`
+    pub(super) unsafe extern "C" fn CFBundleCopyAuxiliaryExecutableURL(bundle: Id, name: Id) -> Id {
+        if bundle.is_null() || name.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: a live CFString by contract.
+        let name = unsafe { crate::string::bytes(name) };
+        let Ok(name) = std::str::from_utf8(&name) else {
+            return std::ptr::null_mut();
+        };
+        // SAFETY: a literal environment-variable name.
+        let suffix = unsafe { darwin::env::getenv(c"DYLD_IMAGE_SUFFIX".as_ptr()) };
+        let suffix = (!suffix.is_null()).then(|| {
+            // SAFETY: getenv returns a NUL-terminated string owned by the environment.
+            unsafe { std::ffi::CStr::from_ptr(suffix) }
+                .to_string_lossy()
+                .into_owned()
+        });
+        let Some(path) = unsafe { super::class::layout_of(bundle) }
+            .and_then(|bundle| bundle.auxiliary_executable(name, suffix.as_deref()))
+        else {
+            return std::ptr::null_mut();
+        };
+        file_url(&path, false)
     }
 
     /// `CFURLRef CFBundleCopyBundleURL(CFBundleRef)`
@@ -1106,7 +1421,9 @@ pub mod cf {
             "CFBundleCopyLocalizedString" => CFBundleCopyLocalizedString,
             "CFBundleGetMainBundle" => CFBundleGetMainBundle,
             "CFBundleCopyResourceURL" => CFBundleCopyResourceURL,
+            "CFBundleCopyResourceURLForLocalization" => CFBundleCopyResourceURLForLocalization,
             "CFBundleCopyExecutableURL" => CFBundleCopyExecutableURL,
+            "CFBundleCopyAuxiliaryExecutableURL" => CFBundleCopyAuxiliaryExecutableURL,
             "CFBundleCopyBundleURL" => CFBundleCopyBundleURL,
             "CFBundleCopyResourcesDirectoryURL" => CFBundleCopyResourcesDirectoryURL,
             "CFBundleCopyPrivateFrameworksURL" => CFBundleCopyPrivateFrameworksURL,
@@ -1206,6 +1523,342 @@ pub unsafe fn resource_for_object(
 mod tests {
     use super::*;
 
+    #[test]
+    fn resource_variant_parser_matches_macos_platform_and_classic_product_rules() {
+        assert_eq!(
+            variant_name("item-macos.dat", None),
+            VariantName::Candidate {
+                key: "item.dat".to_owned(),
+                rank: 3,
+            }
+        );
+        assert_eq!(
+            variant_name("item-macosx.dat", None),
+            VariantName::Unmatched
+        );
+        assert_eq!(
+            variant_name("dash-name.dat", None),
+            VariantName::Candidate {
+                key: "dash-name.dat".to_owned(),
+                rank: 1,
+            }
+        );
+        assert_eq!(
+            variant_name("item~iphone.dat", None),
+            VariantName::Candidate {
+                key: "item~iphone.dat".to_owned(),
+                rank: 1,
+            }
+        );
+        assert_eq!(
+            variant_name("item-macos~iphone.dat", Some("iphone")),
+            VariantName::Candidate {
+                key: "item.dat".to_owned(),
+                rank: 4,
+            }
+        );
+        assert_eq!(
+            variant_name("item~iphone.dat", Some("iphone")),
+            VariantName::Candidate {
+                key: "item.dat".to_owned(),
+                rank: 2,
+            }
+        );
+        assert_eq!(
+            variant_name("item~ipad.dat", Some("iphone")),
+            VariantName::Unmatched
+        );
+    }
+
+    #[test]
+    fn resource_queries_select_platform_variants_and_live_for_the_layout() {
+        let exe = scratch("resource-query-cache", INFO);
+        let layout = Layout::enclosing(&exe).unwrap();
+        for (name, value) in [
+            ("item.dat", b"base".as_slice()),
+            ("item-macos.dat", b"platform"),
+            ("item-macosx.dat", b"alternate"),
+            ("dash-name.dat", b"ordinary"),
+        ] {
+            std::fs::write(layout.resources.join(name), value).unwrap();
+        }
+        assert_eq!(
+            layout.resource("item", "dat"),
+            Some(layout.resources.join("item-macos.dat"))
+        );
+        assert_eq!(
+            layout.resource("item-macosx", "dat"),
+            Some(layout.resources.join("item-macosx.dat"))
+        );
+        assert_eq!(
+            layout.resource("dash-name", "dat"),
+            Some(layout.resources.join("dash-name.dat"))
+        );
+        assert!(layout.resource("late", "dat").is_none());
+
+        std::fs::write(layout.resources.join("late.dat"), b"late").unwrap();
+        std::fs::remove_file(layout.resources.join("item-macos.dat")).unwrap();
+        assert!(layout.resource("late", "dat").is_none());
+        assert_eq!(
+            layout.resource("item", "dat"),
+            Some(layout.resources.join("item-macos.dat")),
+            "the cached query table outlives later directory changes"
+        );
+
+        let fresh = Layout::enclosing(&exe).unwrap();
+        assert_eq!(
+            fresh.resource("late", "dat"),
+            Some(fresh.resources.join("late.dat"))
+        );
+        assert_eq!(
+            fresh.resource("item", "dat"),
+            Some(fresh.resources.join("item.dat"))
+        );
+    }
+
+    #[test]
+    fn explicit_localization_uses_its_platform_variant() {
+        let exe = scratch("localized-platform-variant", INFO);
+        let layout = Layout::enclosing(&exe).unwrap();
+        let localized = layout.resources.join("de.lproj/data");
+        std::fs::create_dir_all(&localized).unwrap();
+        std::fs::write(localized.join("title.dat"), b"base").unwrap();
+        std::fs::write(localized.join("title-macos.dat"), b"platform").unwrap();
+        assert_eq!(
+            layout.resource_for_localization("title", "dat", "data", "de"),
+            Some(localized.join("title-macos.dat"))
+        );
+    }
+
+    #[test]
+    fn explicit_localization_is_literal_and_global_resources_take_precedence() {
+        let exe = scratch("explicit-localization", INFO);
+        let layout = Layout::enclosing(&exe).unwrap();
+        for name in ["de.lproj", "German.lproj", "Base.lproj", "fr.lproj"] {
+            std::fs::create_dir_all(layout.resources.join(name)).unwrap();
+        }
+        for name in [
+            "shared.dat",
+            "de.lproj/shared.dat",
+            "de.lproj/local.dat",
+            "German.lproj/alias.dat",
+            "Base.lproj/base.dat",
+            "fr.lproj/wrong.dat",
+        ] {
+            std::fs::write(layout.resources.join(name), b"resource").unwrap();
+        }
+        assert_eq!(
+            layout.resource_for_localization("shared", "dat", "", "de"),
+            Some(layout.resources.join("shared.dat"))
+        );
+        assert_eq!(
+            layout.resource_for_localization("local", "dat", "", "de"),
+            Some(layout.resources.join("de.lproj/local.dat"))
+        );
+        assert!(
+            layout
+                .resource_for_localization("local", "dat", "", "")
+                .is_none()
+        );
+        assert!(
+            layout
+                .resource_for_localization("alias", "dat", "", "de")
+                .is_none()
+        );
+        assert!(
+            layout
+                .resource_for_localization("base", "dat", "", "de")
+                .is_none()
+        );
+        assert!(
+            layout
+                .resource_for_localization("wrong", "dat", "", "de")
+                .is_none()
+        );
+        assert_eq!(
+            layout.resource_for_localization("alias", "dat", "", "German"),
+            Some(layout.resources.join("German.lproj/alias.dat"))
+        );
+    }
+
+    #[test]
+    fn localized_resource_lookup_handles_subpaths_extension_spelling_and_framework_fallback() {
+        let exe = scratch("localization-subpaths", INFO);
+        let layout = Layout::enclosing(&exe).unwrap();
+        let directory = layout.resources.join("de.lproj/data/nested");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("item.bin"), b"resource").unwrap();
+        for (name, kind) in [
+            ("nested/item", "bin"),
+            ("nested/item", ".bin"),
+            ("nested/item.bin", ""),
+        ] {
+            assert_eq!(
+                layout.resource_for_localization(name, kind, "data", "de"),
+                Some(directory.join("item.bin"))
+            );
+        }
+        assert_eq!(
+            layout.resource_for_localization("", "bin", "data/nested", "de"),
+            Some(directory.join("item.bin"))
+        );
+        let framework = exe.parent().unwrap().join("Sample.framework");
+        std::fs::create_dir_all(framework.join("Resources")).unwrap();
+        std::fs::write(framework.join("Resources/Info.plist"), INFO).unwrap();
+        std::fs::write(framework.join("legacy.bin"), b"legacy").unwrap();
+        let layout = Layout::at(&framework).unwrap();
+        assert_eq!(
+            layout.resource_for_localization("legacy", "bin", "", "de"),
+            Some(framework.join("legacy.bin"))
+        );
+    }
+
+    #[test]
+    fn localized_c_and_objc_bundle_apis_preserve_result_ownership_and_nil_localization() {
+        crate::bootstrap();
+        let exe = scratch("localization-api", INFO);
+        let layout = Layout::enclosing(&exe).unwrap();
+        let resource = layout.resources.join("de.lproj/data/item.dat");
+        std::fs::create_dir_all(resource.parent().unwrap()).unwrap();
+        std::fs::write(&resource, b"localized").unwrap();
+        let pool = objc::arc::pool_push();
+        let bundle_url = corefoundation::url::new_file_url(
+            &spelled(&layout.root).unwrap().to_string_lossy(),
+            true,
+        );
+        let name = crate::string::from_str("item");
+        let kind = crate::string::from_str("dat");
+        let directory = crate::string::from_str("data");
+        let localization = crate::string::from_str("de");
+        // SAFETY: exported native prototypes and test-owned objects.
+        unsafe {
+            let create: unsafe extern "C" fn(
+                *const std::ffi::c_void,
+                objc::object::Id,
+            ) -> objc::object::Id =
+                std::mem::transmute(cf::symbol("CFBundleCreate").unwrap() as usize);
+            let find: unsafe extern "C" fn(
+                objc::object::Id,
+                objc::object::Id,
+                objc::object::Id,
+                objc::object::Id,
+                objc::object::Id,
+            ) -> objc::object::Id = std::mem::transmute(
+                cf::symbol("CFBundleCopyResourceURLForLocalization").unwrap() as usize,
+            );
+            let bundle = create(std::ptr::null(), bundle_url as _);
+            let owned = find(bundle, name, kind, directory, localization);
+            assert!(!owned.is_null());
+            assert!(find(bundle, name, kind, directory, std::ptr::null_mut()).is_null());
+            let send: unsafe extern "C" fn(
+                objc::object::Id,
+                objc::sel::Sel,
+                objc::object::Id,
+                objc::object::Id,
+                objc::object::Id,
+                objc::object::Id,
+            ) -> objc::object::Id = std::mem::transmute(objc::msg::entry());
+            let path = darwin::call_as_darwin!(send(
+                bundle,
+                objc::sel::get("pathForResource:ofType:inDirectory:forLocalization:"),
+                name,
+                kind,
+                directory,
+                localization
+            ));
+            assert_eq!(
+                crate::string::bytes(path),
+                spelled(&resource).unwrap().to_string_lossy().as_bytes()
+            );
+            assert!(
+                darwin::call_as_darwin!(send(
+                    bundle,
+                    objc::sel::get("URLForResource:withExtension:subdirectory:localization:"),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    directory,
+                    localization
+                ))
+                .is_null()
+            );
+            objc::arc::pool_pop(pool);
+            assert_eq!(
+                corefoundation::url::as_url(owned.cast())
+                    .unwrap()
+                    .file_path(),
+                Some(spelled(&resource).unwrap().to_string_lossy().into_owned())
+            );
+            for object in [
+                owned,
+                bundle,
+                bundle_url as _,
+                name,
+                kind,
+                directory,
+                localization,
+            ] {
+                corefoundation::api::CFRelease(object as _);
+            }
+        }
+    }
+
+    #[test]
+    fn localized_path_method_uses_the_url_override() {
+        use objc::object::Id;
+        use objc::sel::Sel;
+        #[repr(C)]
+        struct Overridden {
+            isa: *const objc::class::Class,
+            layout: *const Layout,
+            url: Id,
+        }
+        unsafe extern "C" fn url(
+            receiver: Id,
+            _sel: Sel,
+            _name: Id,
+            _kind: Id,
+            _directory: Id,
+            _localization: Id,
+        ) -> Id {
+            // SAFETY: the receiver uses this test's registered layout.
+            unsafe { (*receiver.cast::<Overridden>()).url }
+        }
+        crate::bootstrap();
+        let bundle = objc::class::lookup(c"NSBundle").unwrap();
+        let class = corefoundation::base::register(
+            c"RosemaryLocalizedBundleOverride",
+            Some(bundle),
+            size_of::<Overridden>(),
+            false,
+        );
+        class.replace_method(
+            objc::sel::get("URLForResource:withExtension:subdirectory:localization:"),
+            url as *const std::ffi::c_void,
+            c"@48@0:8@16@24@32@40",
+        );
+        let pool = objc::arc::pool_push();
+        let value = corefoundation::url::new_file_url("/overridden/resource.dat", false);
+        // SAFETY: the registered body layout and public method prototype.
+        unsafe {
+            let object = corefoundation::base::allocate::<Overridden>(class);
+            (*object).url = value as Id;
+            let send: unsafe extern "C" fn(Id, Sel, Id, Id, Id, Id) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let path = darwin::call_as_darwin!(send(
+                object as Id,
+                objc::sel::get("pathForResource:ofType:inDirectory:forLocalization:"),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ));
+            assert_eq!(crate::string::bytes(path), b"/overridden/resource.dat");
+            objc::arc::release(object as Id);
+            corefoundation::api::CFRelease(value);
+        }
+        objc::arc::pool_pop(pool);
+    }
+
     /// A framework the loader says exists is a bundle whose executable is
     /// named after it, at the top level as a framework's is; one it does not
     /// know is no bundle at all.
@@ -1215,6 +1868,7 @@ mod tests {
             virtual_directory: |path| {
                 path.trim_end_matches('/') == "/System/Library/Frameworks/RosemaryProbe.framework"
             },
+            virtual_file: |path| path.ends_with("/RosemaryProbe"),
             open: |_| None,
             symbol: |_, _| None,
             image_path: |_| None,
@@ -1222,6 +1876,10 @@ mod tests {
         let layout =
             Layout::provided_framework("/System/Library/Frameworks/RosemaryProbe.framework/")
                 .expect("a provided framework");
+        assert_eq!(
+            layout.auxiliary_executable("RosemaryProbe", None),
+            Some(layout.executable.clone())
+        );
         assert_eq!(
             spelled(&layout.executable).as_deref(),
             Some(Path::new(
@@ -1249,6 +1907,13 @@ mod tests {
             apple_framework("com.apple.OpenGL").as_deref(),
             Some("/System/Library/Frameworks/OpenGL.framework")
         );
+        assert_eq!(apple_identifier("HIToolbox"), Some("com.apple.HIToolbox"));
+        assert_eq!(
+            apple_framework("com.apple.HIToolbox").as_deref(),
+            Some(
+                "/System/Library/Frameworks/Carbon.framework/Versions/A/Frameworks/HIToolbox.framework"
+            )
+        );
         assert_eq!(apple_identifier("RosemaryProbe"), None);
         assert_eq!(apple_framework("com.example.thing"), None);
     }
@@ -1273,6 +1938,43 @@ mod tests {
         app.join("Contents/MacOS/Thing")
     }
 
+    #[test]
+    fn auxiliary_executables_follow_native_directory_and_suffix_order() {
+        let executable = scratch("auxiliary-executable", INFO);
+        let layout = Layout::enclosing(&executable).unwrap();
+        let macos = layout.executable.parent().unwrap();
+        let name = "libvulkan.1.dylib";
+        let plain = macos.join(name);
+        std::fs::write(&plain, b"binary").unwrap();
+        assert_eq!(layout.auxiliary_executable(name, None), Some(plain.clone()));
+
+        let suffixed = macos.join("libvulkan.1.dylib_debug.dylib");
+        std::fs::write(&suffixed, b"binary").unwrap();
+        assert_eq!(
+            layout.auxiliary_executable(name, Some("_debug")),
+            Some(suffixed.clone())
+        );
+        std::fs::remove_file(&suffixed).unwrap();
+        assert_eq!(
+            layout.auxiliary_executable(name, Some("_debug")),
+            Some(plain.clone())
+        );
+
+        std::fs::remove_file(&plain).unwrap();
+        let contents = layout.contents.join(name);
+        std::fs::write(&contents, b"binary").unwrap();
+        assert_eq!(
+            layout.auxiliary_executable(name, None),
+            Some(contents.clone())
+        );
+        std::fs::remove_file(contents).unwrap();
+        let root = layout.root.join(name);
+        std::fs::write(&root, b"binary").unwrap();
+        assert_eq!(layout.auxiliary_executable(name, None), Some(root));
+        assert_eq!(layout.auxiliary_executable("", None), None);
+        assert_eq!(layout.auxiliary_executable("absent", None), None);
+    }
+
     const INFO: &str = r#"<?xml version="1.0"?><plist version="1.0"><dict>
         <key>CFBundleExecutable</key><string>Thing</string>
         <key>CFBundleIdentifier</key><string>com.example.thing</string>
@@ -1281,6 +1983,85 @@ mod tests {
         <key>NSMainNibFile</key><string>MainMenu</string>
         <key>NSPrincipalClass</key><string>ThingApplication</string>
         </dict></plist>"#;
+
+    #[test]
+    fn a_framework_bundle_reads_resources_beside_its_executable() {
+        crate::bootstrap();
+        let exe = scratch("framework-resources", INFO);
+        let root = exe.parent().unwrap().join("Thing.framework");
+        std::fs::create_dir_all(root.join("Resources")).unwrap();
+        std::fs::create_dir_all(root.join("Contents")).unwrap();
+        std::fs::write(root.join("Resources/Info.plist"), INFO).unwrap();
+        std::fs::write(root.join("Resources/data.dat"), b"resource").unwrap();
+        std::fs::write(root.join("Thing"), b"").unwrap();
+        let layout = Layout::at(&root).unwrap();
+        assert_eq!(layout.executable, root.join("Thing"));
+        assert_eq!(layout.identifier(), Some("com.example.thing"));
+        let guest = spelled(&root).unwrap().to_string_lossy().into_owned();
+        let url = corefoundation::url::new_file_url(&guest, true);
+        type Id = objc::object::Id;
+        // SAFETY: the exported C signatures and owned CF objects.
+        unsafe {
+            let create: unsafe extern "C" fn(*const std::ffi::c_void, Id) -> Id =
+                std::mem::transmute(cf::symbol("CFBundleCreate").unwrap() as usize);
+            let resource: unsafe extern "C" fn(Id, Id, Id, Id) -> Id =
+                std::mem::transmute(cf::symbol("CFBundleCopyResourceURL").unwrap() as usize);
+            let bundle = create(std::ptr::null(), url as Id);
+            assert!(!bundle.is_null());
+            let name = crate::string::from_str("data");
+            let kind = crate::string::from_str("dat");
+            let found = resource(bundle, name, kind, std::ptr::null_mut());
+            assert!(!found.is_null());
+            assert_eq!(
+                corefoundation::url::as_url(found.cast())
+                    .unwrap()
+                    .file_path(),
+                Some(
+                    spelled(&root.join("Resources/data.dat"))
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                ),
+            );
+            assert!(resource(std::ptr::null_mut(), name, kind, std::ptr::null_mut()).is_null());
+            for value in [found, name, kind, bundle, url as Id] {
+                corefoundation::api::CFRelease(value.cast());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_versioned_framework_uses_its_public_resource_links() {
+        use std::os::unix::fs::symlink;
+        let exe = scratch("versioned-framework", INFO);
+        let root = exe.parent().unwrap().join("Thing.framework");
+        let version = root.join("Versions/A");
+        std::fs::create_dir_all(version.join("Resources")).unwrap();
+        std::fs::write(version.join("Resources/Info.plist"), INFO).unwrap();
+        std::fs::write(version.join("Resources/data.dat"), b"resource").unwrap();
+        std::fs::write(version.join("Thing"), b"").unwrap();
+        symlink("A", root.join("Versions/Current")).unwrap();
+        symlink("Versions/Current/Resources", root.join("Resources")).unwrap();
+        symlink("Versions/Current/Thing", root.join("Thing")).unwrap();
+        for directory in [&root, &version] {
+            let layout = Layout::at(directory).unwrap();
+            assert_eq!(layout.root, *directory);
+            assert_eq!(layout.identifier(), Some("com.example.thing"));
+            assert_eq!(
+                layout.executable.canonicalize().unwrap(),
+                version.join("Thing")
+            );
+            assert_eq!(
+                layout
+                    .resource("data", "dat")
+                    .unwrap()
+                    .canonicalize()
+                    .unwrap(),
+                version.join("Resources/data.dat")
+            );
+        }
+    }
 
     #[test]
     fn a_bundle_is_found_by_its_file_url_as_by_its_path() {
@@ -1961,11 +2742,19 @@ pub(crate) mod class {
         if name.is_empty() {
             return std::ptr::null_mut();
         }
+        // SAFETY: a literal environment-variable name.
+        let suffix = unsafe { darwin::env::getenv(c"DYLD_IMAGE_SUFFIX".as_ptr()) };
+        let suffix = (!suffix.is_null()).then(|| {
+            // SAFETY: getenv returns a NUL-terminated string owned by the environment.
+            unsafe { std::ffi::CStr::from_ptr(suffix) }
+                .to_string_lossy()
+                .into_owned()
+        });
         // SAFETY: the receiver is an `NSBundle`.
-        path(unsafe { layout_of(receiver) }.and_then(|b| {
-            let candidate = b.executable.parent()?.join(name);
-            candidate.exists().then_some(candidate)
-        }))
+        path(
+            unsafe { layout_of(receiver) }
+                .and_then(|bundle| bundle.auxiliary_executable(name, suffix.as_deref())),
+        )
     }
 
     const SHARED_SUPPORT: &str = "SharedSupport";
@@ -2060,6 +2849,62 @@ pub(crate) mod class {
         path(unsafe { layout_of(receiver) }.and_then(|b| b.resource_in(name, kind, directory)))
     }
 
+    unsafe extern "C" fn url_for_resource_localized(
+        receiver: Id,
+        _sel: Sel,
+        name: Id,
+        kind: Id,
+        directory: Id,
+        localization: Id,
+    ) -> Id {
+        // SAFETY: NSString's length is NSUInteger and nil answers zero.
+        let has_name = unsafe {
+            let send: unsafe extern "C" fn(Id, Sel) -> usize =
+                std::mem::transmute(objc::msg::entry());
+            darwin::call_as_darwin!(send(name, objc::sel::get("length"))) != 0
+                || darwin::call_as_darwin!(send(kind, objc::sel::get("length"))) != 0
+        };
+        if !has_name {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the bundle and four string arguments are caller-owned.
+        let url = unsafe {
+            super::cf::CFBundleCopyResourceURLForLocalization(
+                receiver,
+                name,
+                kind,
+                directory,
+                localization,
+            )
+        };
+        objc::arc::autorelease(url)
+    }
+
+    unsafe extern "C" fn path_for_resource_localized(
+        receiver: Id,
+        _sel: Sel,
+        name: Id,
+        kind: Id,
+        directory: Id,
+        localization: Id,
+    ) -> Id {
+        // SAFETY: the native method dispatches to the URL variant, including overrides.
+        unsafe {
+            let resource: unsafe extern "C" fn(Id, Sel, Id, Id, Id, Id) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let path: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+            let url = darwin::call_as_darwin!(resource(
+                receiver,
+                objc::sel::get("URLForResource:withExtension:subdirectory:localization:"),
+                name,
+                kind,
+                directory,
+                localization
+            ));
+            darwin::call_as_darwin!(path(url, objc::sel::get("path")))
+        }
+    }
+
     /// `-infoDictionary`: the whole `Info.plist` as objects.
     ///
     /// This was refused until `crate::objectify` existed, and the reason is
@@ -2102,6 +2947,8 @@ pub(crate) mod class {
             "pathForResource:ofType:" => path_for_resource, c"@32@0:8@16@24";
             "URLForResource:withExtension:" => url_for_resource, c"@32@0:8@16@24";
             "pathForResource:ofType:inDirectory:" => path_for_resource_in_directory, c"@40@0:8@16@24@32";
+            "pathForResource:ofType:inDirectory:forLocalization:" => path_for_resource_localized, c"@48@0:8@16@24@32@40";
+            "URLForResource:withExtension:subdirectory:localization:" => url_for_resource_localized, c"@48@0:8@16@24@32@40";
             "infoDictionary" => info_dictionary, c"@16@0:8";
             "executableName" => executable_name, c"*16@0:8";
             "localizedStringForKey:value:table:" => localized_string_for_key, c"@40@0:8@16@24@32";

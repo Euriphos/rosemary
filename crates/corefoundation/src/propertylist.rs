@@ -416,13 +416,13 @@ pub unsafe extern "C" fn CFPropertyListCreateData(
 pub unsafe extern "C" fn CFPropertyListCreateDeepCopy(
     _allocator: CFAllocatorRef,
     list: CFTypeRef,
-    mutability: u64,
+    mutability: usize,
 ) -> CFTypeRef {
     // SAFETY: the caller's guarantee.
     let Some(value) = (unsafe { value_of(list) }) else {
         return std::ptr::null();
     };
-    build(&value, mutability, 0).unwrap_or(std::ptr::null())
+    build(&value, mutability as u64, 0).unwrap_or(std::ptr::null())
 }
 
 exports::exports! {
@@ -444,6 +444,39 @@ mod tests {
 <key>on</key><true/>
 <key>list</key><array><string>a</string><real>1.5</real></array>
 </dict></plist>"#;
+
+    #[test]
+    fn deep_copy_rebuilds_nested_property_lists_with_requested_mutability() {
+        let mut entries = std::collections::BTreeMap::new();
+        entries.insert("value".to_string(), Value::Integer(7));
+        let original = object_from_value(&Value::Dictionary(entries)).expect("property list");
+        unsafe {
+            let immutable = CFPropertyListCreateDeepCopy(std::ptr::null(), original, 0);
+            let mutable = CFPropertyListCreateDeepCopy(
+                std::ptr::null(),
+                original,
+                mutability::MUTABLE_CONTAINERS as usize,
+            );
+            assert!(!immutable.is_null());
+            assert!(!mutable.is_null());
+            assert_ne!(immutable, original);
+            assert!(!collections::dictionary(immutable).unwrap().mutable);
+            assert!(collections::dictionary(mutable).unwrap().mutable);
+            for object in [original, immutable, mutable] {
+                api::CFRelease(object);
+            }
+        }
+    }
+
+    #[test]
+    fn deep_copy_rejects_non_property_list_objects() {
+        let set = collections::new_set(&[], Policy::from_type_callbacks());
+        unsafe {
+            assert!(CFPropertyListCreateDeepCopy(std::ptr::null(), set, 0).is_null());
+            assert!(CFPropertyListCreateDeepCopy(std::ptr::null(), std::ptr::null(), 0).is_null());
+            api::CFRelease(set);
+        }
+    }
 
     #[test]
     fn reads_an_xml_list_and_reports_its_format() {

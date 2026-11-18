@@ -15,6 +15,7 @@ struct Signature {
 struct Parsed {
     /// The return type first, then one per argument including `self` and `_cmd`.
     types: Vec<CString>,
+    offsets: Vec<usize>,
     frame_length: usize,
 }
 
@@ -27,13 +28,14 @@ fn signature_class() -> &'static objc::class::Class {
     )
 }
 
-/// Split an encoding such as `v24@0:8@16` into its types, dropping offsets.
+/// Split an encoding such as `v24@0:8@16` into types and encoded offsets.
 ///
 /// `None` for an encoding that does not parse, which `+signatureWithObjCTypes:`
 /// answers with nil rather than a signature with the wrong arity.
 fn parse(encoding: &[u8]) -> Option<Parsed> {
     let mut types = Vec::new();
     let mut frame_length = None;
+    let mut offsets = Vec::new();
     let mut rest = encoding;
     while !rest.is_empty() {
         let length = type_length(rest)?;
@@ -43,23 +45,38 @@ fn parse(encoding: &[u8]) -> Option<Parsed> {
             .iter()
             .take_while(|b| b.is_ascii_digit() || **b == b'-' || **b == b'+')
             .count();
+        let offset = std::str::from_utf8(&rest[..digits])
+            .ok()?
+            .parse::<usize>()
+            .ok();
         if types.len() == 1 {
-            frame_length = std::str::from_utf8(&rest[..digits]).ok()?.parse().ok();
+            frame_length = offset;
+        } else {
+            offsets.push(offset);
         }
         rest = &rest[digits..];
     }
     if types.is_empty() {
         return None;
     }
-    let frame_length = frame_length.unwrap_or_else(|| {
-        types[1..]
-            .iter()
-            .map(|t| size_of_type(t.as_bytes()).unwrap_or(8).next_multiple_of(8))
-            .sum()
-    });
+    let mut end = 0usize;
+    let offsets = offsets
+        .into_iter()
+        .zip(&types[1..])
+        .map(|(offset, ty)| {
+            let (size, align) = type_size_and_align(ty.as_bytes()).unwrap_or((8, 8));
+            let offset = match offset {
+                Some(offset) => offset,
+                None => end.checked_next_multiple_of(align)?,
+            };
+            end = end.max(offset.checked_add(size)?);
+            Some(offset)
+        })
+        .collect::<Option<_>>()?;
     Some(Parsed {
         types,
-        frame_length,
+        offsets,
+        frame_length: frame_length.unwrap_or(end).max(end),
     })
 }
 
@@ -99,50 +116,71 @@ fn bracketed(bytes: &[u8], open: u8, close: u8) -> Option<usize> {
     None
 }
 
-/// The size of one x86-64/arm64 type, or `None` where it cannot be known.
+fn struct_fields(bytes: &[u8]) -> Option<&[u8]> {
+    let inner = bytes.strip_prefix(b"{")?.strip_suffix(b"}")?;
+    Some(&inner[inner.iter().position(|&byte| byte == b'=')? + 1..])
+}
+
+fn take_field<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+    if let Some(name) = bytes.strip_prefix(b"\"") {
+        *bytes = &name[name.iter().position(|&byte| byte == b'"')? + 1..];
+    }
+    let length = type_length(bytes)?;
+    let (ty, rest) = bytes.split_at_checked(length)?;
+    *bytes = rest;
+    Some(ty)
+}
+
+fn array_elements(bytes: &[u8]) -> Option<(usize, &[u8])> {
+    let inner = bytes.strip_prefix(b"[")?.strip_suffix(b"]")?;
+    let count_end = inner
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    let count = std::str::from_utf8(&inner[..count_end])
+        .ok()?
+        .parse()
+        .ok()?;
+    let element = &inner[count_end..];
+    (type_length(element)? == element.len()).then_some((count, element))
+}
+
 fn size_of_type(bytes: &[u8]) -> Option<usize> {
-    let bytes = &bytes[bytes.iter().take_while(|b| b"rnNoORVA".contains(b)).count()..];
-    Some(match *bytes.first()? {
+    type_size_and_align(bytes).map(|(size, _)| size)
+}
+
+pub(crate) fn type_size_and_align(bytes: &[u8]) -> Option<(usize, usize)> {
+    let bytes = strip_qualifiers(bytes);
+    let size = match *bytes.first()? {
+        b'{' => {
+            let mut rest = struct_fields(bytes)?;
+            let (mut size, mut align) = (0usize, 1usize);
+            while !rest.is_empty() {
+                let (field_size, field_alignment) = type_size_and_align(take_field(&mut rest)?)?;
+                size = size
+                    .checked_next_multiple_of(field_alignment)?
+                    .checked_add(field_size)?;
+                align = align.max(field_alignment);
+            }
+            return Some((size.checked_next_multiple_of(align)?, align));
+        }
+        b'[' => {
+            let (count, element) = array_elements(bytes)?;
+            let (size, align) = type_size_and_align(element)?;
+            return Some((size.checked_mul(count)?, align));
+        }
         b'c' | b'C' | b'B' => 1,
         b's' | b'S' => 2,
         b'i' | b'I' | b'f' => 4,
         b'l' | b'L' | b'q' | b'Q' | b'd' | b'^' | b'*' | b'#' | b':' | b'@' | b'?' => 8,
-        b'D' => 16,
+        b'D' => match darwin::sysctl::guest_arch() {
+            darwin::sysctl::GuestArch::Arm64 => 8,
+            darwin::sysctl::GuestArch::X86_64 => 16,
+        },
         b'v' => 0,
-        b'{' => {
-            let inner = &bytes[1..bytes.len() - 1];
-            let fields = &inner[inner.iter().position(|b| *b == b'=')? + 1..];
-            let (mut size, mut align, mut rest) = (0usize, 1usize, fields);
-            while !rest.is_empty() {
-                let length = type_length(rest)?;
-                let field = size_of_type(&rest[..length])?;
-                let a = alignment_of_type(&rest[..length])?;
-                size = size.next_multiple_of(a) + field;
-                align = align.max(a);
-                rest = &rest[length..];
-            }
-            size.next_multiple_of(align)
-        }
         _ => return None,
-    })
-}
-
-fn alignment_of_type(bytes: &[u8]) -> Option<usize> {
-    let bytes = &bytes[bytes.iter().take_while(|b| b"rnNoORVA".contains(b)).count()..];
-    match *bytes.first()? {
-        b'{' => {
-            let inner = &bytes[1..bytes.len() - 1];
-            let mut rest = &inner[inner.iter().position(|b| *b == b'=')? + 1..];
-            let mut align = 1;
-            while !rest.is_empty() {
-                let length = type_length(rest)?;
-                align = align.max(alignment_of_type(&rest[..length])?);
-                rest = &rest[length..];
-            }
-            Some(align)
-        }
-        _ => size_of_type(bytes).map(|s| s.clamp(1, 8)),
-    }
+    };
+    Some((size, size.max(1)))
 }
 
 fn new_signature(encoding: &[u8]) -> Id {
@@ -160,6 +198,76 @@ fn parsed(receiver: Id) -> &'static Parsed {
     // SAFETY: installed only on `NSMethodSignature`, whose `parsed` is set at
     // creation and lives until `-dealloc`.
     unsafe { &*(*(receiver as *const Signature)).parsed }
+}
+
+pub(crate) fn is_signature(object: Id) -> bool {
+    if object.is_null() {
+        return false;
+    }
+    // SAFETY: non-null object pointer handed to Foundation.
+    unsafe { objc::object::class_of(object) }.is_some_and(|c| std::ptr::eq(c, signature_class()))
+}
+
+pub(crate) fn return_type_bytes(signature: Id) -> &'static [u8] {
+    parsed(signature).types[0].as_bytes()
+}
+
+pub(crate) fn argument_types(signature: Id) -> &'static [CString] {
+    &parsed(signature).types[1..]
+}
+
+pub(crate) fn argument_offsets(signature: Id) -> &'static [usize] {
+    &parsed(signature).offsets
+}
+
+pub(crate) fn encoded_frame_length(signature: Id) -> usize {
+    parsed(signature).frame_length
+}
+
+pub(crate) fn strip_qualifiers(bytes: &[u8]) -> &[u8] {
+    &bytes[bytes.iter().take_while(|b| b"rnNoORVA".contains(b)).count()..]
+}
+
+/// Flatten `bytes` into `(byte_offset, scalar_code, byte_size)` leaves for ABI
+/// classification.
+pub(crate) fn flatten_leaves(
+    bytes: &[u8],
+    base_offset: usize,
+    out: &mut Vec<(usize, u8, usize)>,
+) -> Option<()> {
+    let bytes = strip_qualifiers(bytes);
+    match *bytes.first()? {
+        b'v' => Some(()),
+        b'{' => {
+            let mut rest = struct_fields(bytes)?;
+            let mut offset = 0usize;
+            while !rest.is_empty() {
+                let field = take_field(&mut rest)?;
+                let (size, align) = type_size_and_align(field)?;
+                offset = offset.checked_next_multiple_of(align)?;
+                flatten_leaves(field, base_offset.checked_add(offset)?, out)?;
+                offset = offset.checked_add(size)?;
+            }
+            Some(())
+        }
+        b'[' => {
+            let (count, field) = array_elements(bytes)?;
+            let (size, _) = type_size_and_align(field)?;
+            for index in 0..count {
+                flatten_leaves(
+                    field,
+                    base_offset.checked_add(size.checked_mul(index)?)?,
+                    out,
+                )?;
+            }
+            Some(())
+        }
+        code => {
+            let size = size_of_type(bytes)?;
+            out.push((base_offset, code, size));
+            Some(())
+        }
+    }
 }
 
 unsafe extern "C" fn signature_with_types(_class: Id, _sel: Sel, types: *const c_char) -> Id {
@@ -192,7 +300,7 @@ unsafe extern "C" fn return_length(receiver: Id, _sel: Sel) -> usize {
 }
 
 unsafe extern "C" fn frame_length(receiver: Id, _sel: Sel) -> usize {
-    parsed(receiver).frame_length
+    crate::invocation::frame_length(receiver)
 }
 
 unsafe extern "C" fn is_oneway(receiver: Id, _sel: Sel) -> bool {

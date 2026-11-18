@@ -63,14 +63,30 @@ pub fn make<T>(class: &'static Class, contents: T) -> CFTypeRef {
 /// # Safety
 ///
 /// `object` must be null or an object this runtime allocated, and `class` one
-/// [`register`] made for `T`.
+/// [`register`] made for `T`. The caller excludes other access while the mutable
+/// reference is live.
 pub unsafe fn contents<'a, T>(object: CFTypeRef, class: &'static Class) -> Option<&'a mut T> {
+    // SAFETY: the caller provides exclusive access to the registered value.
+    unsafe { contents_pointer::<T>(object, class).map(|value| &mut *value) }
+}
+
+/// The contents for a read that does not exclude other readers.
+///
+/// # Safety
+///
+/// As [`contents`], without concurrent mutation while the reference is live.
+pub unsafe fn contents_ref<'a, T>(object: CFTypeRef, class: &'static Class) -> Option<&'a T> {
+    // SAFETY: the caller keeps the value alive and prevents mutation.
+    unsafe { contents_pointer::<T>(object, class).map(|value| &*value) }
+}
+
+unsafe fn contents_pointer<T>(object: CFTypeRef, class: &'static Class) -> Option<*mut T> {
     if !unsafe { crate::base::is_kind_of(object, class) } {
         return None;
     }
     // SAFETY: an instance of `class` is a `Body<T>` with a live `contents`.
     unsafe {
         let body = object as *mut Body<T>;
-        (!(*body).contents.is_null()).then(|| &mut *(*body).contents)
+        (!(*body).contents.is_null()).then_some((*body).contents)
     }
 }

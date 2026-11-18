@@ -246,6 +246,111 @@ fn qsort_b(
     Ok(())
 }
 
+fn substitute_binary_block(
+    symbol: &str,
+    block: u64,
+    returns: crate::abi::ArgType,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    use crate::abi::ArgType as T;
+    use crate::abi::aggregate::Shape;
+
+    if block == 0 {
+        return Ok(());
+    }
+    let at = block.wrapping_add(INVOKE_OFFSET);
+    let invoke = read_u64(symbol, mem, at)?;
+    let signature = crate::thunk::ThunkSignature::new(
+        vec![Shape::Scalar(T::Pointer); 3],
+        Some(Shape::Scalar(returns)),
+    )
+    .expect("binary blocks have a scalar ABI");
+    // A prior Block_copy may have installed a generic thunk on this literal.
+    let host = callbacks.substitute_typed(symbol, callbacks.unsubstitute(invoke), signature)?;
+    if host != invoke {
+        mem.write(at, &host.to_le_bytes())
+            .map_err(|_| bad_pointer(symbol, at))?;
+    }
+    Ok(())
+}
+
+fn mergesort_b(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    // Invalid widths and arrays of at most one element never call the block.
+    if ctx.rdx >= size_of::<u64>() as u64 / 2 && ctx.rsi > 1 {
+        substitute_binary_block(
+            symbol,
+            ctx.rcx,
+            crate::abi::ArgType::SignedWord,
+            mem,
+            callbacks,
+        )?;
+    }
+    let host: unsafe extern "C" fn(u64, u64, u64, u64) -> i32 =
+        unsafe { std::mem::transmute(host_or_refuse(symbol)?) };
+    let status = unsafe { host(ctx.rdi, ctx.rsi, ctx.rdx, ctx.rcx) };
+    super::set_int_return(ctx, status);
+    Ok(())
+}
+
+/// `uint32_t notify_register_dispatch(const char *name, int *out_token,
+/// dispatch_queue_t queue, notify_handler_t handler)` where `handler` is
+/// `void (^)(int token)`.
+fn notify_register_dispatch(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    use crate::abi::ArgType as T;
+    use crate::abi::aggregate::Shape;
+
+    let block = ctx.rcx;
+    if block != 0 {
+        substitute_block(symbol, block, mem, callbacks)?;
+        let at = block.wrapping_add(INVOKE_OFFSET);
+        let invoke = read_u64(symbol, mem, at)?;
+        let signature = crate::thunk::ThunkSignature::new(
+            vec![Shape::Scalar(T::Pointer), Shape::Scalar(T::SignedWord)],
+            None,
+        )
+        .expect("notify_handler_t has a scalar ABI");
+        let host = callbacks.substitute_typed(symbol, callbacks.unsubstitute(invoke), signature)?;
+        if host != invoke {
+            mem.write(at, &host.to_le_bytes())
+                .map_err(|_| bad_pointer(symbol, at))?;
+        }
+    }
+    let host: unsafe extern "C" fn(u64, u64, u64, u64) -> u32 =
+        unsafe { std::mem::transmute(host_or_refuse(symbol)?) };
+    ctx.rax = unsafe { host(ctx.rdi, ctx.rsi, ctx.rdx, block) } as u64;
+    Ok(())
+}
+
+/// `NSArray<id<MTLDevice>> *MTLCopyAllDevicesWithObserver(id<NSObject> *observer,
+/// MTLDeviceNotificationHandler handler)` where `handler` is
+/// `void (^)(id<MTLDevice>, MTLDeviceNotificationName)`.
+fn mtl_copy_all_devices_with_observer(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let block = ctx.rsi;
+    if block != 0 {
+        substitute_block(symbol, block, mem, callbacks)?;
+    }
+    let host: unsafe extern "C" fn(u64, u64) -> u64 =
+        unsafe { std::mem::transmute(host_or_refuse(symbol)?) };
+    ctx.rax = unsafe { host(ctx.rdi, block) };
+    Ok(())
+}
+
 /// `void dyld_get_image_versions(const struct mach_header *, void (^)(dyld_platform_t,
 /// uint32_t, uint32_t))`: the block is called before the function returns.
 fn dyld_get_image_versions(
@@ -458,7 +563,13 @@ fn object_and_applier(
 ) -> Result<()> {
     let (object, block) = (ctx.rdi, ctx.rsi);
     if block != 0 {
-        substitute_block(symbol, block, mem, callbacks)?;
+        substitute_binary_block(
+            symbol,
+            block,
+            crate::abi::ArgType::UnsignedByte,
+            mem,
+            callbacks,
+        )?;
     }
     let host = host_or_refuse(symbol)?;
     // SAFETY: both appliers' entry points take an object and a block and
@@ -566,9 +677,16 @@ pub fn shim_for(name: &str) -> Option<Shim> {
         }
         "xpc_array_apply" => Some(bind!(callback "xpc_array_apply" => object_and_applier)),
         "qsort_b" => Some(bind!(callback "qsort_b" => qsort_b)),
+        "mergesort_b" => Some(bind!(callback "mergesort_b" => mergesort_b)),
         "dyld_get_image_versions" => {
             Some(bind!(callback "dyld_get_image_versions" => dyld_get_image_versions))
         }
+        "notify_register_dispatch" => {
+            Some(bind!(callback "notify_register_dispatch" => notify_register_dispatch))
+        }
+        "MTLCopyAllDevicesWithObserver" => Some(
+            bind!(callback "MTLCopyAllDevicesWithObserver" => mtl_copy_all_devices_with_observer),
+        ),
         // Both spellings.
         "_Block_copy" => Some(bind!(callback "_Block_copy" => block_copy)),
         "Block_copy" => Some(bind!(callback "Block_copy" => block_copy)),
@@ -582,6 +700,88 @@ pub fn shim_for(name: &str) -> Option<Shim> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Identity;
+
+    impl GuestMemory for Identity {
+        fn read(&self, va: u64, out: &mut [u8]) -> core::result::Result<(), machish::Error> {
+            unsafe { std::ptr::copy_nonoverlapping(va as *const u8, out.as_mut_ptr(), out.len()) };
+            Ok(())
+        }
+
+        fn write(&mut self, va: u64, bytes: &[u8]) -> core::result::Result<(), machish::Error> {
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), va as *mut u8, bytes.len()) };
+            Ok(())
+        }
+    }
+
+    struct XpcApplier;
+
+    impl Callbacks for XpcApplier {
+        fn substitute(&self, _symbol: &str, _va: u64) -> Result<u64> {
+            panic!("the applier must use its Boolean-returning signature")
+        }
+
+        fn unsubstitute(&self, va: u64) -> u64 {
+            assert_eq!(va, 0x5678);
+            0x1234
+        }
+
+        fn substitute_typed(
+            &self,
+            _symbol: &str,
+            va: u64,
+            signature: crate::thunk::ThunkSignature,
+        ) -> Result<u64> {
+            use crate::abi::ArgType as T;
+            use crate::abi::aggregate::Shape;
+            assert_eq!(va, 0x1234);
+            let expected = crate::thunk::ThunkSignature::new(
+                vec![Shape::Scalar(T::Pointer); 3],
+                Some(Shape::Scalar(T::UnsignedByte)),
+            )
+            .unwrap();
+            assert!(signature == expected);
+            Ok(stop_xpc_apply as *const () as u64)
+        }
+    }
+
+    unsafe extern "C" fn stop_xpc_apply(
+        _block: u64,
+        key: *const core::ffi::c_char,
+        _value: u64,
+    ) -> bool {
+        assert_eq!(unsafe { std::ffi::CStr::from_ptr(key) }, c"key");
+        false
+    }
+
+    #[test]
+    fn xpc_applier_replaces_a_generic_thunk_and_preserves_false() {
+        unsafe {
+            let create: unsafe extern "C" fn(u64, u64, usize) -> u64 =
+                std::mem::transmute(darwin::xpc::symbol("xpc_dictionary_create").unwrap());
+            let set_string: unsafe extern "C" fn(u64, u64, u64) =
+                std::mem::transmute(darwin::xpc::symbol("xpc_dictionary_set_string").unwrap());
+            let dictionary = create(0, 0, 0);
+            set_string(dictionary, c"key".as_ptr() as u64, c"value".as_ptr() as u64);
+            let mut literal = [0u64, 0, 0x5678, 0];
+            let mut registers = RegisterContext {
+                rdi: dictionary,
+                rsi: literal.as_mut_ptr() as u64,
+                ..Default::default()
+            };
+            object_and_applier(
+                "xpc_dictionary_apply",
+                &mut registers,
+                &mut Identity,
+                &XpcApplier,
+            )
+            .unwrap();
+            assert_eq!(registers.rax, 0);
+            assert_eq!(literal[2], stop_xpc_apply as *const () as u64);
+            darwin::xpc::object::release(dictionary);
+        }
+    }
 
     /// The layout claim, which is what a wrong answer would violate silently.
     #[test]

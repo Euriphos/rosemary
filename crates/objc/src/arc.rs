@@ -178,14 +178,16 @@ pub fn finalize(object: Id) {
     unsafe { crate::object::dispose_instance(object) }
 }
 
-thread_local! {
-    /// The autorelease stack for this thread: one `Vec` of objects per pool.
-    static POOLS: std::cell::RefCell<Vec<Pool>> = const { std::cell::RefCell::new(Vec::new()) };
-}
+mod pools;
 
 struct Pool {
     token: *mut c_void,
-    objects: Vec<Id>,
+    objects: Vec<Autorelease>,
+}
+
+struct Autorelease {
+    object: Id,
+    release: fn(Id),
 }
 
 /// The sentinel `objc_autoreleasePoolPop` is given back.
@@ -198,21 +200,20 @@ struct Pool {
 const DEAD_POOL: *mut c_void = usize::MAX as *mut c_void;
 
 pub fn pool_push() -> *mut c_void {
-    POOLS
-        .try_with(|pools| {
-            let mut pools = pools.borrow_mut();
-            let token = if crate::debug::enabled() {
-                crate::debug::new_pool(thread_id())
-            } else {
-                (pools.len() + 1) as *mut c_void
-            };
-            pools.push(Pool {
-                token,
-                objects: Vec::new(),
-            });
-            token
-        })
-        .unwrap_or(DEAD_POOL)
+    pools::with(|pools| {
+        let mut pools = pools.borrow_mut();
+        let token = if crate::debug::enabled() {
+            crate::debug::new_pool(thread_id())
+        } else {
+            (pools.len() + 1) as *mut c_void
+        };
+        pools.push(Pool {
+            token,
+            objects: Vec::new(),
+        });
+        token
+    })
+    .unwrap_or(DEAD_POOL)
 }
 
 /// Release everything added since the matching [`pool_push`].
@@ -224,8 +225,7 @@ pub fn pool_pop(token: *mut c_void) {
         return;
     }
     if crate::debug::enabled() {
-        let Ok(found) =
-            POOLS.try_with(|pools| pools.borrow().iter().any(|pool| pool.token == token))
+        let Ok(found) = pools::with(|pools| pools.borrow().iter().any(|pool| pool.token == token))
         else {
             return;
         };
@@ -236,24 +236,40 @@ pub fn pool_pop(token: *mut c_void) {
             );
         }
     }
+    enum Drain {
+        Object(Autorelease),
+        Boundary(*mut c_void),
+        Empty,
+    }
     loop {
-        let Ok(top) = POOLS.try_with(|pools| pools.borrow_mut().pop()) else {
-            return;
-        };
-        let Some(pool) = top else {
-            if crate::debug::enabled() {
-                crate::fail!("objc debug: autorelease pool pop with an empty pool stack");
+        let Ok(next) = pools::with(|pools| {
+            let mut pools = pools.borrow_mut();
+            let Some(pool) = pools.last_mut() else {
+                return Drain::Empty;
+            };
+            match pool.objects.pop() {
+                Some(object) => Drain::Object(object),
+                None => Drain::Boundary(pools.pop().unwrap().token),
             }
+        }) else {
             return;
         };
-        for object in pool.objects {
-            release(object);
-        }
-        if crate::debug::enabled() {
-            crate::debug::pool_popped(pool.token);
-        }
-        if pool.token == token {
-            return;
+        match next {
+            Drain::Object(object) => (object.release)(object.object),
+            Drain::Boundary(popped) => {
+                if crate::debug::enabled() {
+                    crate::debug::pool_popped(popped);
+                }
+                if popped == token {
+                    return;
+                }
+            }
+            Drain::Empty => {
+                if crate::debug::enabled() {
+                    crate::fail!("objc debug: autorelease pool pop with an empty pool stack");
+                }
+                return;
+            }
         }
     }
 }
@@ -268,8 +284,16 @@ pub fn autorelease(object: Id) -> Id {
         return object;
     }
     crate::debug::validate(object, "autorelease");
-    let pushed = POOLS.try_with(|pools| match pools.borrow_mut().last_mut() {
-        Some(pool) => pool.objects.push(object),
+    autorelease_with(object, release)
+}
+
+/// Defer a non-Objective-C reference's release to the current pool.
+pub fn autorelease_with(object: Id, release: fn(Id)) -> Id {
+    if object.is_null() {
+        return object;
+    }
+    let pushed = pools::with(|pools| match pools.borrow_mut().last_mut() {
+        Some(pool) => pool.objects.push(Autorelease { object, release }),
         None => no_pool(),
     });
     if pushed.is_err() {
@@ -572,6 +596,62 @@ mod lifetime_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static DEALLOCATED: AtomicUsize = AtomicUsize::new(0);
+
+    #[repr(C)]
+    struct OrderedObject {
+        isa: *const crate::class::Class,
+        value: usize,
+        next: Id,
+    }
+    static ORDER: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn ordered_dealloc(object: Id, _sel: crate::sel::Sel) {
+        let object_data = unsafe { &mut *object.cast::<OrderedObject>() };
+        ORDER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(object_data.value);
+        let next = std::mem::replace(&mut object_data.next, std::ptr::null_mut());
+        if !next.is_null() {
+            autorelease(next);
+        }
+        finalize(object);
+    }
+
+    #[test]
+    fn pool_pop_drains_lifo_including_objects_autoreleased_by_deallocators() {
+        crate::bootstrap();
+        let base = crate::class::lookup(c"NSObject").unwrap();
+        let class = crate::class::allocate_pair(
+            Some(base),
+            c"RosemaryPoolDrainOrder",
+            size_of::<OrderedObject>() - base.instance_size(),
+        )
+        .unwrap();
+        class.add_method(
+            crate::sel::get("dealloc"),
+            ordered_dealloc as crate::class::Imp,
+            c"v16@0:8",
+        );
+        crate::class::register_pair(class);
+        let make = |value, next| {
+            let object = crate::object::create_instance(class, 0);
+            unsafe {
+                (*object.cast::<OrderedObject>()).value = value;
+                (*object.cast::<OrderedObject>()).next = next;
+            }
+            object
+        };
+        ORDER.lock().unwrap().clear();
+        let first = make(1, std::ptr::null_mut());
+        let late = make(3, std::ptr::null_mut());
+        let second = make(2, late);
+        let pool = pool_push();
+        autorelease(first);
+        autorelease(second);
+        pool_pop(pool);
+        assert_eq!(*ORDER.lock().unwrap(), [2, 3, 1]);
+    }
 
     unsafe extern "C" fn counting_dealloc(object: Id, _sel: crate::sel::Sel) {
         DEALLOCATED.fetch_add(1, Ordering::SeqCst);

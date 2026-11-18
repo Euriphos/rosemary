@@ -2,7 +2,7 @@ use std::any::TypeId;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::base::CFTypeRef;
@@ -64,7 +64,7 @@ impl Source {
         if let Some(perform) = self.perform {
             // SAFETY: `perform` is a `void (*)(void *)` the creator supplied, and
             // `info` is the pointer it asked to be given back.
-            unsafe { perform(self.info as *mut c_void) };
+            unsafe { darwin::call_as_darwin!(perform(self.info as *mut c_void)) };
         }
         true
     }
@@ -73,12 +73,13 @@ impl Source {
 pub struct Timer {
     next: Mutex<Instant>,
     interval: Option<Duration>,
+    original_interval: AtomicU64,
+    tolerance: AtomicU64,
     callback: Option<TimerCallback>,
     info: usize,
     valid: AtomicBool,
-    /// `CFRunLoopTimerSetTolerance`'s seconds, as `f64` bits. Only a hint:
-    /// firing on time is always within it.
-    tolerance: AtomicU64,
+    owner: Mutex<Weak<RunLoop>>,
+    firing: AtomicBool,
     /// The block a `...WithHandler` creation copied, released with the timer.
     _handler: OwnedBlock,
 }
@@ -107,6 +108,10 @@ unsafe impl Sync for Timer {}
 impl Timer {
     pub fn invalidate(&self) {
         self.valid.store(false, Ordering::Release);
+        let owner = std::mem::take(&mut *self.owner.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(owner) = owner.upgrade() {
+            owner.remove_invalid_timers();
+        }
     }
 
     pub fn is_valid(&self) -> bool {
@@ -118,20 +123,26 @@ impl Timer {
         self.info
     }
 
+    /// The repeat interval in seconds, or zero for a one-shot - which is how
+    /// Apple's reports one, and what a caller testing "does this repeat" reads.
+    pub fn interval_seconds(&self) -> f64 {
+        f64::from_bits(self.original_interval.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn initialize_interval(&self, interval: f64) {
+        // Native creation preserves signed zero and unordered inputs.
+        let interval = if interval < 0.0 { 0.0 } else { interval };
+        self.original_interval
+            .store(interval.to_bits(), Ordering::Relaxed);
+    }
+
     pub fn tolerance(&self) -> f64 {
         f64::from_bits(self.tolerance.load(Ordering::Relaxed))
     }
 
-    /// A negative tolerance is no tolerance, as Apple's clamps it.
-    pub fn set_tolerance(&self, seconds: f64) {
-        self.tolerance
-            .store(seconds.max(0.0).to_bits(), Ordering::Relaxed);
-    }
-
-    /// The repeat interval in seconds, or zero for a one-shot - which is how
-    /// Apple's reports one, and what a caller testing "does this repeat" reads.
-    pub fn interval_seconds(&self) -> f64 {
-        self.interval.map_or(0.0, |i| i.as_secs_f64())
+    pub fn set_tolerance(&self, value: f64) {
+        let value = timer_tolerance(self.interval_seconds(), value);
+        self.tolerance.store(value.to_bits(), Ordering::Relaxed);
     }
 
     /// Move the next fire date, as `CFRunLoopTimerSetNextFireDate` does.
@@ -140,6 +151,14 @@ impl Timer {
     /// being refused: that is what a caller asking for "now" means.
     pub fn set_next(&self, when: Instant) {
         *self.next.lock().unwrap_or_else(|e| e.into_inner()) = when;
+        let owner = self
+            .owner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade();
+        if let Some(owner) = owner {
+            owner.wake();
+        }
     }
 
     /// When this timer is next due, or `None` if it never is.
@@ -156,39 +175,70 @@ impl Timer {
     fn fire(self: &Arc<Timer>, now: Instant) -> bool {
         {
             let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
-            if !self.is_valid() || now < *next {
+            if !self.is_valid() || now < *next || self.firing.swap(true, Ordering::AcqRel) {
                 return false;
             }
-            match self.interval {
-                Some(interval) => *next = now + interval,
-                None => {
-                    self.valid.store(false, Ordering::Release);
-                }
+            if let Some(interval) = self.interval {
+                *next = now + interval;
             }
         }
-        let Some(callback) = self.callback else {
-            return false;
-        };
         let handle = Arc::as_ptr(self) as CFTypeRef;
         // SAFETY: `callback` is a `void (*)(CFRunLoopTimerRef, void *)` the
         // creator supplied, and `info` is the pointer it asked for.
-        unsafe { callback(handle, self.info as *mut c_void) };
+        if let Some(callback) = self.callback {
+            unsafe { darwin::call_as_darwin!(callback(handle, self.info as *mut c_void)) };
+        }
+        if self.interval.is_none() {
+            self.invalidate();
+        }
+        self.firing.store(false, Ordering::Release);
         true
     }
 }
 
+/// Normalize NSTimer and CFRunLoopTimer tolerance against the same interval.
+pub fn timer_tolerance(interval: f64, value: f64) -> f64 {
+    if interval > 0.0 {
+        let limit = interval * 0.5;
+        if value < limit { value } else { limit }
+    } else if value < 0.0 {
+        0.0
+    } else {
+        value
+    }
+}
+
 /// `CFRunLoopObserverCallBack`.
-pub type ObserverCallback = unsafe extern "C" fn(CFTypeRef, u32, *mut c_void);
+pub type ObserverCallback = unsafe extern "C" fn(CFTypeRef, u64, *mut c_void);
+
+#[derive(Clone, Copy)]
+pub struct ObserverContext {
+    pub info: usize,
+    pub retain: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
+    pub release: Option<unsafe extern "C" fn(*const c_void)>,
+    pub description: Option<unsafe extern "C" fn(*const c_void) -> CFTypeRef>,
+}
+
+impl ObserverContext {
+    pub const fn borrowed(info: usize) -> Self {
+        Self {
+            info,
+            retain: None,
+            release: None,
+            description: None,
+        }
+    }
+}
 
 /// `CFRunLoopActivity`. Apple's bit values, because a caller passes a mask of them
 /// in and reads one back out in the callback.
 pub mod activity {
-    pub const ENTRY: u32 = 1 << 0;
-    pub const BEFORE_TIMERS: u32 = 1 << 1;
-    pub const BEFORE_SOURCES: u32 = 1 << 2;
-    pub const BEFORE_WAITING: u32 = 1 << 5;
-    pub const AFTER_WAITING: u32 = 1 << 6;
-    pub const EXIT: u32 = 1 << 7;
+    pub const ENTRY: u64 = 1 << 0;
+    pub const BEFORE_TIMERS: u64 = 1 << 1;
+    pub const BEFORE_SOURCES: u64 = 1 << 2;
+    pub const BEFORE_WAITING: u64 = 1 << 5;
+    pub const AFTER_WAITING: u64 = 1 << 6;
+    pub const EXIT: u64 = 1 << 7;
 }
 
 /// An observer: a callback and the points in the loop it wants to hear about.
@@ -198,15 +248,17 @@ pub mod activity {
 /// `BeforeWaiting`, so an observer that is never called is a Qt application whose
 /// events are never delivered.
 pub struct Observer {
-    activities: u32,
+    activities: u64,
     repeats: bool,
     /// Lower runs first among observers of the same activity, which is the whole
     /// of what `order` means.
-    order: i32,
+    order: isize,
     callback: Option<ObserverCallback>,
-    info: usize,
+    context: Mutex<ObserverContext>,
     valid: AtomicBool,
     _handler: OwnedBlock,
+    firing: AtomicBool,
+    owner: Mutex<Weak<RunLoop>>,
 }
 
 // SAFETY: as [`Source`].
@@ -215,37 +267,56 @@ unsafe impl Sync for Observer {}
 
 impl Observer {
     pub fn invalidate(&self) {
-        self.valid.store(false, Ordering::Release);
+        if !self.valid.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let (info, release) = {
+            let mut context = self.context.lock().unwrap_or_else(|e| e.into_inner());
+            (std::mem::take(&mut context.info), context.release)
+        };
+        let owner = std::mem::take(&mut *self.owner.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(owner) = owner.upgrade() {
+            owner.remove_invalid_observers();
+        }
+        if let Some(release) = release {
+            unsafe { darwin::call_as_darwin!(release(info as *const c_void)) };
+        }
     }
 
     pub fn is_valid(&self) -> bool {
         self.valid.load(Ordering::Acquire)
     }
 
-    pub fn order(&self) -> i32 {
+    pub fn order(&self) -> isize {
         self.order
+    }
+
+    pub fn context(&self) -> ObserverContext {
+        *self.context.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Call the callback if this observer asked about `what`.
     ///
-    /// A one-shot observer is invalidated *before* the callback, so that a callback
-    /// which re-adds it gets an observer that fires again rather than one already
-    /// spent.
-    fn fire(self: &Arc<Observer>, what: u32) {
-        if !self.is_valid() || self.activities & what == 0 {
+    /// The firing guard prevents nested runs from calling the same observer again.
+    fn fire(self: &Arc<Observer>, what: u64) {
+        if !self.is_valid()
+            || self.activities & what == 0
+            || self.firing.swap(true, Ordering::AcqRel)
+        {
             return;
         }
-        if !self.repeats {
-            self.valid.store(false, Ordering::Release);
-        }
-        let Some(callback) = self.callback else {
-            return;
-        };
         let handle = Arc::as_ptr(self) as CFTypeRef;
         // SAFETY: `callback` is a
         // `void (*)(CFRunLoopObserverRef, CFRunLoopActivity, void *)` the creator
         // supplied, and `info` is the pointer it asked to be given back.
-        unsafe { callback(handle, what, self.info as *mut c_void) };
+        if let Some(callback) = self.callback {
+            let info = self.context().info as *mut c_void;
+            unsafe { darwin::call_as_darwin!(callback(handle, what, info)) };
+        }
+        if !self.repeats {
+            self.invalidate();
+        }
+        self.firing.store(false, Ordering::Release);
     }
 }
 
@@ -280,6 +351,7 @@ pub struct RunLoop {
     /// `CFRunLoopPerformBlock`'s blocks: each a copy this loop owns, and the
     /// modes it may run in.
     blocks: Mutex<Vec<(Vec<String>, usize)>>,
+    counterpart: Mutex<usize>,
 }
 
 pub const DEFAULT_MODE: &str = "kCFRunLoopDefaultMode";
@@ -290,6 +362,18 @@ pub mod result {
     pub const STOPPED: i32 = 2;
     pub const TIMED_OUT: i32 = 3;
     pub const HANDLED_SOURCE: i32 = 4;
+}
+
+const FINITE_TIMEOUT_LIMIT: f64 = 504_911_232.0;
+
+fn timeout_duration(seconds: f64) -> Option<Duration> {
+    if seconds <= 0.0 {
+        Some(Duration::ZERO)
+    } else if seconds <= FINITE_TIMEOUT_LIMIT {
+        Some(Duration::from_secs_f64(seconds))
+    } else {
+        None
+    }
 }
 
 impl RunLoop {
@@ -305,7 +389,44 @@ impl RunLoop {
             waiting: AtomicBool::new(false),
             running: Mutex::new(Vec::new()),
             blocks: Mutex::new(Vec::new()),
+            counterpart: Mutex::new(0),
         }
+    }
+
+    pub fn counterpart(&self, create: impl FnOnce() -> usize) -> usize {
+        let mut cached = self.counterpart.lock().unwrap_or_else(|e| e.into_inner());
+        if *cached == 0 {
+            *cached = create();
+        }
+        *cached
+    }
+
+    fn release_counterpart(&self) {
+        let object = *self.counterpart.lock().unwrap_or_else(|e| e.into_inner());
+        if object != 0 {
+            objc::arc::release(object as objc::object::Id);
+            *self.counterpart.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        }
+    }
+
+    fn remove_all_sources(&self) {
+        let mut removed = std::mem::take(
+            &mut self
+                .common
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .items
+                .sources,
+        );
+        for mode in self
+            .modes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values_mut()
+        {
+            removed.append(&mut mode.sources);
+        }
+        drop(removed);
     }
 
     /// Queue `block`, a copy this loop takes over, to run the next time the
@@ -418,7 +539,16 @@ impl RunLoop {
         })
     }
 
-    pub fn add_timer(&self, timer: &Arc<Timer>, mode: &str) {
+    pub fn add_timer(self: &Arc<Self>, timer: &Arc<Timer>, mode: &str) {
+        let mut owner = timer.owner.lock().unwrap_or_else(|e| e.into_inner());
+        if !timer.is_valid()
+            || owner
+                .upgrade()
+                .is_some_and(|current| !Arc::ptr_eq(&current, self))
+        {
+            return;
+        }
+        *owner = Arc::downgrade(self);
         self.note_common(mode, |common| {
             if !common.timers.iter().any(|t| Arc::ptr_eq(t, timer)) {
                 common.timers.push(Arc::clone(timer));
@@ -435,6 +565,7 @@ impl RunLoop {
     }
 
     pub fn remove_timer(&self, timer: &Arc<Timer>, mode: &str) {
+        let mut owner = timer.owner.lock().unwrap_or_else(|e| e.into_inner());
         self.note_common(mode, |common| {
             common.timers.retain(|t| !Arc::ptr_eq(t, timer));
         });
@@ -444,9 +575,35 @@ impl RunLoop {
                 entry.timers.retain(|t| !Arc::ptr_eq(t, timer));
             }
         }
+        let common = self
+            .common
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .items
+            .timers
+            .iter()
+            .any(|t| Arc::ptr_eq(t, timer));
+        let explicit = self
+            .modes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|mode| mode.timers.iter().any(|t| Arc::ptr_eq(t, timer)));
+        if !common && !explicit {
+            *owner = Weak::new();
+        }
     }
 
-    pub fn add_observer(&self, observer: &Arc<Observer>, mode: &str) {
+    pub fn add_observer(self: &Arc<Self>, observer: &Arc<Observer>, mode: &str) {
+        let mut owner = observer.owner.lock().unwrap_or_else(|e| e.into_inner());
+        if !observer.is_valid()
+            || owner
+                .upgrade()
+                .is_some_and(|current| !Arc::ptr_eq(&current, self))
+        {
+            return;
+        }
+        *owner = Arc::downgrade(self);
         self.note_common(mode, |common| {
             if !common.observers.iter().any(|o| Arc::ptr_eq(o, observer)) {
                 common.observers.push(Arc::clone(observer));
@@ -466,6 +623,7 @@ impl RunLoop {
     }
 
     pub fn remove_observer(&self, observer: &Arc<Observer>, mode: &str) {
+        let mut owner = observer.owner.lock().unwrap_or_else(|e| e.into_inner());
         self.note_common(mode, |common| {
             common.observers.retain(|o| !Arc::ptr_eq(o, observer));
         });
@@ -474,6 +632,23 @@ impl RunLoop {
             if let Some(entry) = modes.get_mut(&name) {
                 entry.observers.retain(|o| !Arc::ptr_eq(o, observer));
             }
+        }
+        let common = self
+            .common
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .items
+            .observers
+            .iter()
+            .any(|o| Arc::ptr_eq(o, observer));
+        let explicit = self
+            .modes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|mode| mode.observers.iter().any(|o| Arc::ptr_eq(o, observer)));
+        if !common && !explicit {
+            *owner = Weak::new();
         }
     }
 
@@ -492,7 +667,7 @@ impl RunLoop {
     /// the alias: AppKit makes its modal and tracking modes common after a toolkit
     /// may have scheduled its timers and sources, and those still have to fire
     /// while a modal session runs.
-    pub fn add_common_mode(&self, mode: &str) {
+    pub fn add_common_mode(self: &Arc<Self>, mode: &str) {
         if mode == COMMON_MODES {
             return;
         }
@@ -531,7 +706,7 @@ impl RunLoop {
     ///
     /// Copied out from under the lock for [`RunLoop::contents`]' reason: an
     /// observer's callback is entitled to add and remove observers, and Qt's does.
-    fn observe(&self, mode: &str, what: u32) {
+    fn observe(&self, mode: &str, what: u64) {
         let observers: Vec<Arc<Observer>> = {
             let modes = self.modes.lock().unwrap_or_else(|e| e.into_inner());
             let mut all: Vec<Arc<Observer>> = self
@@ -574,21 +749,6 @@ impl RunLoop {
         })
     }
 
-    /// Whether `mode` holds an observer that is still valid.
-    ///
-    /// Asked by [`RunLoop::is_empty`]: a mode with nothing but an observer in it is
-    /// not empty, because the observer is the thing that runs. Leaving it out is
-    /// what would make `CFRunLoopRunInMode` return `kCFRunLoopRunFinished` to a
-    /// caller whose only reason for running the loop was to be called back.
-    fn has_observer(&self, mode: &str) -> bool {
-        let modes = self.modes.lock().unwrap_or_else(|e| e.into_inner());
-        self.names(mode).iter().any(|name| {
-            modes
-                .get(name)
-                .is_some_and(|m| m.observers.iter().any(|o| o.is_valid()))
-        })
-    }
-
     /// Everything `mode` holds, copied out so the lock is not held across a
     /// callback.
     ///
@@ -628,19 +788,19 @@ impl RunLoop {
             .push(mode.to_string());
         let _running = Running(&self.running);
         self.stopped.store(false, Ordering::Release);
+        if self.is_finished(mode) {
+            return result::FINISHED;
+        }
         self.observe(mode, activity::ENTRY);
-        let deadline = match seconds.is_finite() && seconds >= 0.0 {
-            true => Instant::now().checked_add(Duration::from_secs_f64(seconds.min(1e9))),
-            false => None,
-        };
+        let deadline =
+            timeout_duration(seconds).and_then(|duration| Instant::now().checked_add(duration));
         let services_main_queue = self.services_main_queue(mode);
-
         loop {
             if self.stopped.swap(false, Ordering::AcqRel) {
                 self.observe(mode, activity::EXIT);
                 return result::STOPPED;
             }
-            if !services_main_queue && self.is_empty(mode) && !self.has_observer(mode) {
+            if self.is_finished(mode) {
                 self.observe(mode, activity::EXIT);
                 return result::FINISHED;
             }
@@ -674,6 +834,13 @@ impl RunLoop {
             {
                 self.observe(mode, activity::EXIT);
                 return result::TIMED_OUT;
+            }
+            // In CoreFoundation `___CFRunLoopRun`, handling a version-0 source
+            // or run-loop block switches the iteration into poll mode: it skips
+            // `BeforeWaiting` / `AfterWaiting` and checks immediately for the
+            // next ready source instead of sleeping until the timer or deadline.
+            if handled {
+                continue;
             }
 
             // Sleep until the next timer, the deadline, or a wake-up - whichever
@@ -709,6 +876,7 @@ impl RunLoop {
         // SAFETY: no arguments; answers about the calling thread.
         is_main
             && unsafe { darwin::pthread::main_np() } != 0
+            && !darwin::dispatch::queue::servicing_main()
             && self
                 .common
                 .lock()
@@ -731,36 +899,129 @@ impl RunLoop {
             .unwrap_or_else(|e| e.into_inner());
         *woken = false;
     }
+
+    pub fn is_finished(&self, mode: &str) -> bool {
+        if self.services_main_queue(mode) || !self.is_empty(mode) {
+            return false;
+        }
+        !self
+            .blocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(modes, _)| modes.iter().any(|wanted| self.includes(wanted, mode)))
+    }
+
+    fn remove_invalid_observers(&self) {
+        self.common
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .items
+            .observers
+            .retain(|o| o.is_valid());
+        for mode in self
+            .modes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values_mut()
+        {
+            mode.observers.retain(|o| o.is_valid());
+        }
+    }
+
+    fn remove_invalid_timers(&self) {
+        self.common
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .items
+            .timers
+            .retain(|t| t.is_valid());
+        for mode in self
+            .modes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values_mut()
+        {
+            mode.timers.retain(|t| t.is_valid());
+        }
+    }
 }
 
 /// Build an observer.
 pub fn new_observer(
-    activities: u32,
+    activities: u64,
     repeats: bool,
-    order: i32,
+    order: isize,
     callback: Option<ObserverCallback>,
     info: usize,
 ) -> Arc<Observer> {
-    new_observer_owning(activities, repeats, order, callback, info, OwnedBlock::NONE)
+    new_observer_with_context(
+        activities,
+        repeats,
+        order,
+        callback,
+        ObserverContext::borrowed(info),
+    )
 }
 
-/// [`new_observer`], keeping `handler` alive for as long as the observer is.
-pub fn new_observer_owning(
-    activities: u32,
+pub fn new_observer_with_context(
+    activities: u64,
     repeats: bool,
-    order: i32,
+    order: isize,
+    callback: Option<ObserverCallback>,
+    context: ObserverContext,
+) -> Arc<Observer> {
+    observe(
+        activities,
+        repeats,
+        order,
+        callback,
+        context,
+        OwnedBlock::NONE,
+    )
+}
+
+/// Build an observer and keep its copied block alive.
+pub fn new_observer_owning(
+    activities: u64,
+    repeats: bool,
+    order: isize,
     callback: Option<ObserverCallback>,
     info: usize,
     handler: OwnedBlock,
 ) -> Arc<Observer> {
+    observe(
+        activities,
+        repeats,
+        order,
+        callback,
+        ObserverContext::borrowed(info),
+        handler,
+    )
+}
+
+fn observe(
+    activities: u64,
+    repeats: bool,
+    order: isize,
+    callback: Option<ObserverCallback>,
+    mut context: ObserverContext,
+    handler: OwnedBlock,
+) -> Arc<Observer> {
+    if let Some(retain) = context.retain {
+        context.info =
+            unsafe { darwin::call_as_darwin!(retain(context.info as *const c_void)) } as usize;
+    }
     let observer = Arc::new(Observer {
         activities,
         repeats,
         order,
         callback,
-        info,
+        context: Mutex::new(context),
         valid: AtomicBool::new(true),
         _handler: handler,
+        firing: AtomicBool::new(false),
+        owner: Mutex::new(Weak::new()),
     });
     note(Arc::as_ptr(&observer));
     observer
@@ -799,25 +1060,38 @@ fn make_source(
     source
 }
 
-/// Every run loop, source and timer this module made, and which of the three it
-/// is.
-///
-/// These are the one family of CoreFoundation handles that is *not* an object
-/// with an isa - a `CFRunLoopSourceRef` here is a leaked `Arc` - so nothing
-/// about the pointer says what it points at, and the isa check
-/// [`crate::foreign`] uses cannot be asked. It has to be asked of something: a
-/// program under the builtin frameworks still gets sources from Apple's own
-/// libraries, IOKit's notification port among them, and one of those read as a
-/// [`Source`] turns a field of a structure this crate did not lay out into the
-/// callback the loop then calls.
-static HANDLES: Mutex<BTreeMap<usize, TypeId>> = Mutex::new(BTreeMap::new());
+// Opaque Arc references need their type and ownership operations before isa access.
+#[derive(Clone, Copy)]
+struct Handle {
+    kind: TypeId,
+    retain: unsafe fn(usize),
+    release: unsafe fn(usize),
+    count: unsafe fn(usize) -> usize,
+}
+
+static HANDLES: Mutex<BTreeMap<usize, Handle>> = Mutex::new(BTreeMap::new());
 
 /// Record a handle before it is handed to the C world.
 pub fn note<T: 'static>(handle: *const T) {
-    HANDLES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(handle as usize, TypeId::of::<T>());
+    unsafe fn retain<T>(handle: usize) {
+        unsafe { Arc::increment_strong_count(handle as *const T) };
+    }
+    unsafe fn release<T>(handle: usize) {
+        unsafe { Arc::decrement_strong_count(handle as *const T) };
+    }
+    unsafe fn count<T>(handle: usize) -> usize {
+        let arc = std::mem::ManuallyDrop::new(unsafe { Arc::from_raw(handle as *const T) });
+        Arc::strong_count(&arc)
+    }
+    HANDLES.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        handle as usize,
+        Handle {
+            kind: TypeId::of::<T>(),
+            retain: retain::<T>,
+            release: release::<T>,
+            count: count::<T>,
+        },
+    );
     // Run loops, sources and timers are CoreFoundation references even though
     // this implementation represents them as Rust allocations without an
     // Objective-C isa. Make the shared retain/release path recognize them too;
@@ -832,7 +1106,66 @@ pub fn is_noted<T: 'static>(handle: usize) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&handle)
-        == Some(&TypeId::of::<T>())
+        .is_some_and(|entry| entry.kind == TypeId::of::<T>())
+}
+
+fn handle(object: CFTypeRef) -> Option<Handle> {
+    HANDLES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(object as usize))
+        .copied()
+}
+
+pub unsafe fn retain_handle(object: CFTypeRef) -> bool {
+    let Some(entry) = handle(object) else {
+        return false;
+    };
+    unsafe { (entry.retain)(object as usize) };
+    true
+}
+
+pub unsafe fn release_handle(object: CFTypeRef) -> bool {
+    let Some(entry) = handle(object) else {
+        return false;
+    };
+    unsafe { (entry.release)(object as usize) };
+    true
+}
+
+pub unsafe fn handle_count(object: CFTypeRef) -> Option<usize> {
+    handle(object).map(|entry| unsafe { (entry.count)(object as usize) })
+}
+
+fn forget<T>(object: &T) {
+    let address = (object as *const T).cast();
+    HANDLES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(address as usize));
+    crate::base::forget_opaque(address);
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        forget(self);
+    }
+}
+impl Drop for Timer {
+    fn drop(&mut self) {
+        forget(self);
+    }
+}
+impl Drop for Observer {
+    fn drop(&mut self) {
+        self.invalidate();
+        forget(self);
+    }
+}
+impl Drop for RunLoop {
+    fn drop(&mut self) {
+        forget(self);
+    }
 }
 
 /// Build a timer, first due `after` from now and repeating every `interval`.
@@ -856,23 +1189,27 @@ pub fn new_timer_owning(
     let timer = Arc::new(Timer {
         next: Mutex::new(Instant::now() + after),
         interval,
+        original_interval: AtomicU64::new(
+            interval.map_or(0.0, |value| value.as_secs_f64()).to_bits(),
+        ),
+        tolerance: AtomicU64::new(0),
         callback,
         info,
         valid: AtomicBool::new(true),
-        tolerance: AtomicU64::new(0),
         _handler: handler,
+        owner: Mutex::new(Weak::new()),
+        firing: AtomicBool::new(false),
     });
     note(Arc::as_ptr(&timer));
     timer
 }
 
-thread_local! {
-    /// This thread's run loop, made on the first `CFRunLoopGetCurrent`.
-    static CURRENT: std::cell::OnceCell<Arc<RunLoop>> = const { std::cell::OnceCell::new() };
-}
-
 /// The main thread's, which `CFRunLoopGetMain` answers from any thread.
 static MAIN: Mutex<Option<Arc<RunLoop>>> = Mutex::new(None);
+static WORKERS: Mutex<BTreeMap<u64, Arc<RunLoop>>> = Mutex::new(BTreeMap::new());
+const LOOP_CACHE: usize = 10;
+const LOOP_FINALIZER: usize = 11;
+const LOOP_FINALIZATION_PASSES: usize = 3;
 
 /// This thread's run loop, made if it has none.
 ///
@@ -880,29 +1217,74 @@ static MAIN: Mutex<Option<Arc<RunLoop>>> = Mutex::new(None);
 /// "First caller" is not the main thread: Unity's joystick thread asks for its
 /// own loop before the main thread does, and main-loop timers then fired there.
 pub fn current() -> Arc<RunLoop> {
-    // SAFETY: no arguments; answers from thread ids.
-    let on_main = || unsafe { darwin::pthread::main_np() } != 0;
-    CURRENT
-        .try_with(|cell| {
-            Arc::clone(cell.get_or_init(|| match on_main() {
-                true => main(),
-                false => fresh(),
-            }))
-        })
-        .unwrap_or_else(|_| {
-            // Asked from a destructor as the thread exits - a guest's `atexit`
-            // handler, say - when this thread's slot is already gone. The
-            // pointer the caller gets must stay valid, so a loop made now is
-            // kept for the rest of the process.
-            match on_main() {
-                true => main(),
-                false => {
-                    let loop_ = fresh();
-                    std::mem::forget(Arc::clone(&loop_));
-                    loop_
-                }
-            }
-        })
+    let cached = crate::tsd::get(LOOP_CACHE);
+    if cached != 0 && is_noted::<RunLoop>(cached) {
+        // The thread dictionary, main root, or active finalizer owns the cache.
+        let cached =
+            std::mem::ManuallyDrop::new(unsafe { Arc::from_raw(cached as *const RunLoop) });
+        return Arc::clone(&cached);
+    }
+    let loop_ = if unsafe { darwin::pthread::main_np() } != 0 {
+        main()
+    } else {
+        let thread = unsafe { darwin::pthread::handle::pthread_self() };
+        Arc::clone(
+            WORKERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(thread)
+                .or_insert_with(fresh),
+        )
+    };
+    crate::tsd::set(LOOP_CACHE, Arc::as_ptr(&loop_) as usize, None);
+    if crate::tsd::get(LOOP_FINALIZER) == 0 {
+        crate::tsd::set(
+            LOOP_FINALIZER,
+            LOOP_FINALIZATION_PASSES,
+            Some(finalize_loop),
+        );
+    }
+    loop_
+}
+
+pub fn is_current(loop_: CFTypeRef) -> bool {
+    if loop_.is_null() {
+        return false;
+    }
+    let cached = crate::tsd::get(LOOP_CACHE);
+    if cached != 0 {
+        return cached == loop_ as usize;
+    }
+    if unsafe { darwin::pthread::main_np() } != 0 {
+        MAIN.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|main| Arc::as_ptr(main).cast() == loop_)
+    } else {
+        let thread = unsafe { darwin::pthread::handle::pthread_self() };
+        WORKERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&thread)
+            .is_some_and(|current| Arc::as_ptr(current).cast() == loop_)
+    }
+}
+
+unsafe extern "C" fn finalize_loop(remaining: *mut c_void) {
+    if remaining as usize > 1 {
+        crate::tsd::set(LOOP_FINALIZER, remaining as usize - 1, Some(finalize_loop));
+        return;
+    }
+    let thread = unsafe { darwin::pthread::handle::pthread_self() };
+    let retired = WORKERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&thread);
+    if let Some(loop_) = retired {
+        loop_.release_counterpart();
+        loop_.remove_all_sources();
+        crate::tsd::retire(Arc::into_raw(loop_).cast());
+    }
 }
 
 /// The main thread's run loop, made if nothing has asked for it yet.
@@ -938,6 +1320,155 @@ fn fresh() -> Arc<RunLoop> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn dynamic_destructors_keep_the_original_loop_until_framework_finalization() {
+        use std::sync::atomic::AtomicUsize;
+        static CHECKS: AtomicUsize = AtomicUsize::new(0);
+        struct Probe {
+            key: darwin::tls::key::Key,
+            loop_: usize,
+            passes: usize,
+        }
+        unsafe extern "C" fn inspect(pointer: *mut c_void) {
+            let mut probe = unsafe { Box::from_raw(pointer.cast::<Probe>()) };
+            assert_eq!(Arc::as_ptr(&current()) as usize, probe.loop_);
+            CHECKS.fetch_add(1, Ordering::SeqCst);
+            probe.passes += 1;
+            if probe.passes < darwin::tls::key::DESTRUCTOR_ITERATIONS {
+                let key = probe.key;
+                assert_eq!(key.set(Box::into_raw(probe).cast()), 0);
+            }
+        }
+        CHECKS.store(0, Ordering::SeqCst);
+        let key = darwin::tls::key::Key::create(Some(inspect)).unwrap();
+        std::thread::spawn(move || {
+            let loop_ = current();
+            let probe = Box::into_raw(Box::new(Probe {
+                key,
+                loop_: Arc::as_ptr(&loop_) as usize,
+                passes: 0,
+            }));
+            assert_eq!(key.set(probe.cast()), 0);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            CHECKS.load(Ordering::SeqCst),
+            darwin::tls::key::DESTRUCTOR_ITERATIONS
+        );
+        assert_eq!(key.delete(), 0);
+    }
+
+    #[test]
+    fn negative_timeouts_poll_and_native_unlimited_values_stay_unlimited() {
+        for value in [-1.0, -0.0, 0.0, f64::NEG_INFINITY] {
+            assert_eq!(timeout_duration(value), Some(Duration::ZERO));
+        }
+        for value in [f64::NAN, f64::INFINITY, FINITE_TIMEOUT_LIMIT + 1.0] {
+            assert_eq!(timeout_duration(value), None);
+        }
+        assert_eq!(
+            timeout_duration(FINITE_TIMEOUT_LIMIT),
+            Some(Duration::from_secs(504_911_232))
+        );
+        let loop_ = Arc::new(RunLoop::new());
+        loop_.add_source(&new_source(None, 0), DEFAULT_MODE);
+        assert_eq!(
+            loop_.run_in_mode(DEFAULT_MODE, -100.0, false),
+            result::TIMED_OUT
+        );
+    }
+
+    #[test]
+    fn observers_alone_do_not_keep_a_mode_alive() {
+        let loop_ = Arc::new(RunLoop::new());
+        let observer = new_observer(activity::BEFORE_TIMERS, true, 0, None, 0);
+        loop_.add_observer(&observer, DEFAULT_MODE);
+        assert!(loop_.is_finished(DEFAULT_MODE));
+        assert_eq!(
+            loop_.run_in_mode(DEFAULT_MODE, 0.0, false),
+            result::FINISHED
+        );
+    }
+
+    #[test]
+    fn observer_invalidation_drops_mode_ownership_and_its_context_once() {
+        use crate::api;
+        use std::sync::atomic::AtomicUsize;
+        struct Counts {
+            retained: AtomicUsize,
+            released: AtomicUsize,
+            fired: AtomicUsize,
+        }
+        unsafe extern "C" fn retain(info: *const c_void) -> *const c_void {
+            unsafe { &*info.cast::<Counts>() }
+                .retained
+                .fetch_add(1, Ordering::SeqCst);
+            info
+        }
+        unsafe extern "C" fn release(info: *const c_void) {
+            unsafe { &*info.cast::<Counts>() }
+                .released
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn fire(observer: CFTypeRef, _activity: u64, info: *mut c_void) {
+            assert_eq!(unsafe { api::CFRunLoopObserverIsValid(observer) }, 1);
+            unsafe { &*info.cast::<Counts>() }
+                .fired
+                .fetch_add(1, Ordering::SeqCst);
+            unsafe { api::CFRunLoopObserverInvalidate(observer) };
+        }
+        let counts = Counts {
+            retained: AtomicUsize::new(0),
+            released: AtomicUsize::new(0),
+            fired: AtomicUsize::new(0),
+        };
+        let loop_ = current();
+        let source = new_source(None, 0);
+        loop_.add_source(&source, DEFAULT_MODE);
+        let context = api::CFRunLoopObserverContext {
+            version: 0,
+            info: (&counts as *const Counts).cast_mut().cast(),
+            retain: Some(retain),
+            release: Some(release),
+            copy_description: None,
+        };
+        unsafe {
+            let observer = api::CFRunLoopObserverCreate(
+                std::ptr::null(),
+                activity::BEFORE_TIMERS,
+                0,
+                1isize << 40,
+                Some(fire),
+                &context,
+            );
+            assert_eq!(counts.retained.load(Ordering::SeqCst), 1);
+            assert_eq!(api::CFRunLoopObserverGetOrder(observer), 1isize << 40);
+            api::CFRetain(observer);
+            assert_eq!(api::CFGetRetainCount(observer), 2);
+            let pool = objc::arc::pool_push();
+            api::CFAutorelease(observer);
+            objc::arc::pool_pop(pool);
+            assert_eq!(api::CFGetRetainCount(observer), 1);
+            let mode = crate::base::interned_name(DEFAULT_MODE) as CFTypeRef;
+            api::CFRunLoopAddObserver(Arc::as_ptr(&loop_).cast(), observer, mode);
+            assert_eq!(api::CFGetRetainCount(observer), 2);
+            loop_.run_in_mode(DEFAULT_MODE, 0.0, false);
+            assert_eq!(counts.fired.load(Ordering::SeqCst), 1);
+            assert_eq!(counts.released.load(Ordering::SeqCst), 1);
+            assert_eq!(api::CFGetRetainCount(observer), 1);
+            let mut context: api::CFRunLoopObserverContext = std::mem::zeroed();
+            api::CFRunLoopObserverGetContext(observer, &mut context);
+            assert!(context.info.is_null());
+            api::CFRunLoopObserverInvalidate(observer);
+            api::CFRelease(observer);
+            assert!(!is_noted::<Observer>(observer as usize));
+            assert_eq!(counts.released.load(Ordering::SeqCst), 1);
+        }
+        loop_.remove_source(&source, DEFAULT_MODE);
+    }
     use std::sync::atomic::AtomicUsize;
 
     /// A counter and a pair of callbacks, per test.
@@ -972,6 +1503,26 @@ mod tests {
         assert!(!Arc::ptr_eq(&main, &theirs));
         assert!(!Arc::ptr_eq(&main, &current()));
         assert!(Arc::ptr_eq(&main, &super::main()));
+    }
+
+    #[test]
+    fn moving_a_timer_earlier_wakes_its_waiting_run_loop() {
+        let (calls, _, callback) = counter!();
+        let loop_ = Arc::new(RunLoop::new());
+        let timer = new_timer(Duration::from_secs(30), None, Some(callback), 0);
+        loop_.add_timer(&timer, DEFAULT_MODE);
+        // Start without the pending wake from adding the timer.
+        *loop_.waker.0.lock().unwrap() = false;
+        let runner = Arc::clone(&loop_);
+        let worker = std::thread::spawn(move || runner.run_in_mode(DEFAULT_MODE, 2.0, false));
+        let timeout = Instant::now() + Duration::from_secs(1);
+        while !loop_.is_waiting() && Instant::now() < timeout {
+            std::thread::yield_now();
+        }
+        assert!(loop_.is_waiting());
+        timer.set_next(Instant::now());
+        assert_eq!(worker.join().unwrap(), result::FINISHED);
+        assert_eq!(calls(), 1);
     }
 
     #[test]
@@ -1048,8 +1599,8 @@ mod tests {
     /// A counter that also records which activities it was told about.
     macro_rules! observer_counter {
         () => {{
-            static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-            unsafe extern "C" fn observe(_observer: CFTypeRef, what: u32, _info: *mut c_void) {
+            static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+            unsafe extern "C" fn observe(_observer: CFTypeRef, what: u64, _info: *mut c_void) {
                 SEEN.lock().unwrap_or_else(|e| e.into_inner()).push(what);
             }
             (
@@ -1065,6 +1616,7 @@ mod tests {
     fn a_turn_of_the_loop_announces_its_activities_in_order() {
         let (seen, observe) = observer_counter!();
         let loop_ = Arc::new(RunLoop::new());
+        loop_.add_source(&new_source(None, 0), DEFAULT_MODE);
         let observer = new_observer(
             activity::ENTRY
                 | activity::BEFORE_TIMERS
@@ -1081,7 +1633,7 @@ mod tests {
         assert_eq!(
             loop_.run_in_mode(DEFAULT_MODE, 0.01, false),
             result::TIMED_OUT,
-            "an observer is something to service, so the mode is not finished"
+            "the quiet source keeps the mode active"
         );
         let seen = seen();
         assert_eq!(
@@ -1090,7 +1642,7 @@ mod tests {
             "entry first: {seen:?}"
         );
         assert_eq!(seen.last(), Some(&activity::EXIT), "exit last: {seen:?}");
-        let first_turn: Vec<u32> = seen
+        let first_turn: Vec<u64> = seen
             .iter()
             .copied()
             .skip(1)
@@ -1115,6 +1667,7 @@ mod tests {
     fn a_one_shot_observer_fires_once_and_an_invalid_one_never() {
         let (seen, observe) = observer_counter!();
         let loop_ = Arc::new(RunLoop::new());
+        loop_.add_source(&new_source(None, 0), DEFAULT_MODE);
         let once = new_observer(activity::BEFORE_WAITING, false, 0, Some(observe), 0);
         loop_.add_observer(&once, DEFAULT_MODE);
         loop_.run_in_mode(DEFAULT_MODE, 0.03, false);
@@ -1132,13 +1685,14 @@ mod tests {
     #[test]
     fn observers_run_in_order() {
         static ORDER: Mutex<Vec<i32>> = Mutex::new(Vec::new());
-        unsafe extern "C" fn first(_o: CFTypeRef, _w: u32, _i: *mut c_void) {
+        unsafe extern "C" fn first(_o: CFTypeRef, _w: u64, _i: *mut c_void) {
             ORDER.lock().unwrap_or_else(|e| e.into_inner()).push(1);
         }
-        unsafe extern "C" fn second(_o: CFTypeRef, _w: u32, _i: *mut c_void) {
+        unsafe extern "C" fn second(_o: CFTypeRef, _w: u64, _i: *mut c_void) {
             ORDER.lock().unwrap_or_else(|e| e.into_inner()).push(2);
         }
         let loop_ = Arc::new(RunLoop::new());
+        loop_.add_source(&new_source(None, 0), DEFAULT_MODE);
         // Added high-order first, so the ordering cannot come from insertion.
         let high = new_observer(
             activity::ENTRY,
@@ -1308,7 +1862,7 @@ mod tests {
         thread_local! {
             static SEEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         }
-        unsafe extern "C" fn observer(_: CFTypeRef, what: u32, _: *mut c_void) {
+        unsafe extern "C" fn observer(_: CFTypeRef, what: u64, _: *mut c_void) {
             if what == activity::BEFORE_WAITING {
                 SEEN.with(|s| s.set(s.get() + 1));
             }
@@ -1330,5 +1884,50 @@ mod tests {
         );
         loop_.run_in_mode(DEFAULT_MODE, 0.01, true);
         assert!(SEEN.with(|s| s.get()) > 0);
+    }
+
+    #[test]
+    fn a_self_resignalling_source_drains_without_sleeping_or_before_waiting() {
+        static SOURCE: Mutex<Option<Arc<Source>>> = Mutex::new(None);
+        static LOOP: Mutex<Option<Arc<RunLoop>>> = Mutex::new(None);
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        static WAITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+        unsafe extern "C" fn observer(_: CFTypeRef, what: u64, _: *mut c_void) {
+            if what == activity::BEFORE_WAITING {
+                WAITS.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        unsafe extern "C" fn perform(_: *mut c_void) {
+            let next = COUNT.fetch_add(1, Ordering::SeqCst) + 1;
+            if next < 250 {
+                if let Some(source) = SOURCE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    source.signal();
+                }
+            } else if let Some(loop_) = LOOP.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                loop_.stop();
+            }
+        }
+
+        COUNT.store(0, Ordering::SeqCst);
+        WAITS.store(0, Ordering::SeqCst);
+        let loop_ = Arc::new(RunLoop::new());
+        let source = new_source(Some(perform), 0);
+        *SOURCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&source));
+        *LOOP.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&loop_));
+        loop_.add_observer(
+            &new_observer(activity::BEFORE_WAITING, true, 0, Some(observer), 0),
+            DEFAULT_MODE,
+        );
+        loop_.add_source(&source, DEFAULT_MODE);
+        source.signal();
+
+        let started = Instant::now();
+        assert_eq!(loop_.run_in_mode(DEFAULT_MODE, 5.0, false), result::STOPPED);
+        assert_eq!(COUNT.load(Ordering::SeqCst), 250);
+        assert_eq!(WAITS.load(Ordering::SeqCst), 0);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        *SOURCE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *LOOP.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }

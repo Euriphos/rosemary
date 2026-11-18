@@ -16,10 +16,7 @@ use crate::sel::Sel;
 /// `receiver` must be a non-null object pointer, and `slot` null or the
 /// trampoline's saved receiver.
 unsafe extern "C" fn lookup(receiver: Id, sel: Sel, slot: *mut Id) -> *const c_void {
-    let refused = match logging_unrecognised() {
-        true => unrecognised_logged as *const c_void,
-        false => unrecognised as *const c_void,
-    };
+    let refused = forward();
     let generation = crate::class::generation();
     // SAFETY: the caller's obligations.
     let resolved = unsafe { resolve(receiver, sel, slot) };
@@ -266,15 +263,197 @@ unsafe extern "C" fn unrecognised(receiver: Id, sel: Sel) -> ! {
     crate::fail!("{line}");
 }
 
+/// Saved call-site registers and stack pointer handed to Foundation's
+/// `-forwardInvocation:` handler (`___forwarding___` on macOS) when direct
+/// lookup, `+resolveInstanceMethod:`, and `-forwardingTargetForSelector:` miss.
+#[repr(C)]
+pub struct ForwardFrame {
+    pub float_regs: [u128; 8],
+    pub int_regs: [u64; 8],
+    pub indirect_return: u64,
+    pub stack_args: *const u64,
+    pub stret: bool,
+    pub return_address: u64,
+}
+
+const _: () = {
+    assert!(std::mem::offset_of!(ForwardFrame, float_regs) == 0);
+    assert!(std::mem::offset_of!(ForwardFrame, int_regs) == 128);
+    assert!(std::mem::offset_of!(ForwardFrame, indirect_return) == 192);
+    assert!(std::mem::offset_of!(ForwardFrame, stack_args) == 200);
+    assert!(std::mem::offset_of!(ForwardFrame, stret) == 208);
+    assert!(std::mem::offset_of!(ForwardFrame, return_address) == 216);
+    assert!(std::mem::size_of::<ForwardFrame>() == 224);
+};
+
+pub type ForwardHandler = unsafe extern "C" fn(*mut ForwardFrame) -> bool;
+
+static FORWARD_HANDLER: AtomicUsize = AtomicUsize::new(0);
+
+/// Install Foundation's `NSInvocation` forwarding hook (`_CF_forwarding_prep_0`
+/// / `___forwarding___`).
+pub fn set_forward_handler(handler: ForwardHandler) {
+    FORWARD_HANDLER.store(handler as usize, Ordering::Release);
+    forget_cached_sends();
+}
+
+unsafe extern "C" fn dispatch_forward(frame: *mut ForwardFrame) {
+    let f = unsafe { &mut *frame };
+    let handler = FORWARD_HANDLER.load(Ordering::Acquire);
+    if handler != 0 {
+        // SAFETY: stored only by `set_forward_handler` from a `ForwardHandler`.
+        let call: ForwardHandler = unsafe { std::mem::transmute(handler) };
+        if unsafe { call(frame) } {
+            return;
+        }
+    }
+    let (receiver, sel) = match f.stret && cfg!(target_arch = "x86_64") {
+        true => (f.int_regs[1] as Id, f.int_regs[2] as Sel),
+        false => (f.int_regs[0] as Id, f.int_regs[1] as Sel),
+    };
+    if logging_unrecognised() {
+        let sret = f.int_regs[0];
+        // SAFETY: live receiver from the message trampoline.
+        unsafe { unrecognised_logged(receiver, sel) };
+        f.float_regs[0] = 0;
+        f.float_regs[1] = 0;
+        f.int_regs[0] = if f.stret && cfg!(target_arch = "x86_64") {
+            sret
+        } else {
+            0
+        };
+        f.int_regs[1] = 0;
+        return;
+    }
+    // SAFETY: live receiver from the message trampoline.
+    unsafe { unrecognised(receiver, sel) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+unsafe extern "C" fn forward_trampoline() {
+    core::arch::naked_asm!(
+        "push    rbp",
+        "mov     rbp, rsp",
+        "sub     rsp, 224",
+        "movaps  [rsp + 0], xmm0",
+        "movaps  [rsp + 16], xmm1",
+        "movaps  [rsp + 32], xmm2",
+        "movaps  [rsp + 48], xmm3",
+        "movaps  [rsp + 64], xmm4",
+        "movaps  [rsp + 80], xmm5",
+        "movaps  [rsp + 96], xmm6",
+        "movaps  [rsp + 112], xmm7",
+        "mov     [rsp + 128], rdi",
+        "mov     [rsp + 136], rsi",
+        "mov     [rsp + 144], rdx",
+        "mov     [rsp + 152], rcx",
+        "mov     [rsp + 160], r8",
+        "mov     [rsp + 168], r9",
+        "mov     qword ptr [rsp + 176], 0",
+        "mov     qword ptr [rsp + 184], 0",
+        "mov     qword ptr [rsp + 192], 0",
+        "lea     rax, [rbp + 16]",
+        "mov     [rsp + 200], rax",
+        "mov     byte ptr [rsp + 208], 0",
+        "mov     rax, [rbp + 8]",
+        "mov     [rsp + 216], rax",
+        "mov     rdi, rsp",
+        "call    {dispatch}",
+        "movaps  xmm0, [rsp + 0]",
+        "movaps  xmm1, [rsp + 16]",
+        "mov     rax, [rsp + 128]",
+        "mov     rdx, [rsp + 136]",
+        "add     rsp, 224",
+        "pop     rbp",
+        "ret",
+        dispatch = sym dispatch_forward,
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+unsafe extern "C" fn forward_stret_trampoline() {
+    core::arch::naked_asm!(
+        "push    rbp",
+        "mov     rbp, rsp",
+        "sub     rsp, 224",
+        "movaps  [rsp + 0], xmm0",
+        "movaps  [rsp + 16], xmm1",
+        "movaps  [rsp + 32], xmm2",
+        "movaps  [rsp + 48], xmm3",
+        "movaps  [rsp + 64], xmm4",
+        "movaps  [rsp + 80], xmm5",
+        "movaps  [rsp + 96], xmm6",
+        "movaps  [rsp + 112], xmm7",
+        "mov     [rsp + 128], rdi",
+        "mov     [rsp + 136], rsi",
+        "mov     [rsp + 144], rdx",
+        "mov     [rsp + 152], rcx",
+        "mov     [rsp + 160], r8",
+        "mov     [rsp + 168], r9",
+        "mov     qword ptr [rsp + 176], 0",
+        "mov     qword ptr [rsp + 184], 0",
+        "mov     [rsp + 192], rdi",
+        "lea     rax, [rbp + 16]",
+        "mov     [rsp + 200], rax",
+        "mov     byte ptr [rsp + 208], 1",
+        "mov     rax, [rbp + 8]",
+        "mov     [rsp + 216], rax",
+        "mov     rdi, rsp",
+        "call    {dispatch}",
+        "mov     rax, [rsp + 128]",
+        "add     rsp, 224",
+        "pop     rbp",
+        "ret",
+        dispatch = sym dispatch_forward,
+    )
+}
+
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn forward_trampoline() {
+    core::arch::naked_asm!(
+        "stp     x29, x30, [sp, #-16]!",
+        "mov     x29, sp",
+        "sub     sp, sp, #224",
+        "stp     q0, q1, [sp, #0]",
+        "stp     q2, q3, [sp, #32]",
+        "stp     q4, q5, [sp, #64]",
+        "stp     q6, q7, [sp, #96]",
+        "stp     x0, x1, [sp, #128]",
+        "stp     x2, x3, [sp, #144]",
+        "stp     x4, x5, [sp, #160]",
+        "stp     x6, x7, [sp, #176]",
+        "str     x8,      [sp, #192]",
+        "add     x9, x29, #16",
+        "str     x9,      [sp, #200]",
+        "strb    wzr,     [sp, #208]",
+        "str     x30,     [sp, #216]",
+        "mov     x0, sp",
+        "bl      {dispatch}",
+        "ldp     q0, q1, [sp, #0]",
+        "ldp     q2, q3, [sp, #32]",
+        "ldp     x0, x1, [sp, #128]",
+        "add     sp, sp, #224",
+        "ldp     x29, x30, [sp], #16",
+        "ret",
+        dispatch = sym dispatch_forward,
+    )
+}
+
 /// The `IMP` a message nothing answers resolves to, for a caller that asked for
 /// one rather than sent the message - `-methodForSelector:` and the
 /// `-performSelector:` family.
 ///
 /// Never null, and that is the point: a call site handed nil jumps to zero, and
-/// a null jump reports neither the class nor the selector. This is Apple's
-/// `_objc_msgForward` position, minus the forwarding machinery - the only thing
-/// left to do with the message is name it.
+/// a null jump reports neither the class nor the selector. Once Foundation has
+/// installed its forwarding handler, this enters `-forwardInvocation:` before
+/// falling back to [`unrecognised`].
 pub fn forward() -> *const c_void {
+    if FORWARD_HANDLER.load(Ordering::Acquire) != 0 {
+        return forward_trampoline as *const c_void;
+    }
     match logging_unrecognised() {
         true => unrecognised_logged as *const c_void,
         false => unrecognised as *const c_void,
@@ -354,9 +533,13 @@ unsafe extern "C" fn unrecognised_stret_logged(_buffer: *mut c_void, receiver: I
 /// As [`lookup`].
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C" fn lookup_stret(receiver: Id, sel: Sel, slot: *mut Id) -> *const c_void {
-    let refused = match logging_unrecognised() {
-        true => unrecognised_stret_logged as *const c_void,
-        false => unrecognised_stret as *const c_void,
+    let refused = if FORWARD_HANDLER.load(Ordering::Acquire) != 0 {
+        forward_stret_trampoline as *const c_void
+    } else {
+        match logging_unrecognised() {
+            true => unrecognised_stret_logged as *const c_void,
+            false => unrecognised_stret as *const c_void,
+        }
     };
     // SAFETY: the caller's obligations.
     unsafe { resolve(receiver, sel, slot) }.unwrap_or(refused)
@@ -365,6 +548,20 @@ unsafe extern "C" fn lookup_stret(receiver: Id, sel: Sel, slot: *mut Id) -> *con
 /// `objc_msgSend`'s address.
 pub fn entry() -> *const c_void {
     msg_send as *const c_void
+}
+
+/// Resolve a send, including a forwarding receiver, before selecting its
+/// calling convention. On ARM64 a Mach-O IMP can use a different stack layout
+/// from an IMP compiled for the host.
+///
+/// # Safety
+/// The receiver and selector must be live runtime values.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn invocation_target(receiver: Id, sel: Sel) -> (Id, *const c_void) {
+    let mut target = receiver;
+    // SAFETY: as above, with a live spill slot for a replacement receiver.
+    let imp = unsafe { lookup(receiver, sel, &raw mut target) };
+    (target, imp)
 }
 
 /// `objc_msgSend_stret`'s address: the entry point for a message whose return

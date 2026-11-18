@@ -1588,6 +1588,7 @@ pub const CLASSES: &[&str] = &[
     "NSMutableURLRequest",
     "NSURLResponse",
     "NSHTTPURLResponse",
+    "NSURLSessionConfiguration",
     "NSURLSession",
     "NSURLSessionConfiguration",
     "NSURLSessionTask",
@@ -1720,6 +1721,29 @@ mod tests {
             suggested_filename(&[], "https://host.example/"),
             "host.example"
         );
+    }
+
+    #[test]
+    fn default_configuration_is_an_autoreleased_independent_copy() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let class = configuration_class();
+        let selector = objc::sel::get("defaultSessionConfiguration");
+        let first = unsafe { new_configuration(objc::class::ptr(class) as Id, selector) };
+        let second = unsafe { new_configuration(objc::class::ptr(class) as Id, selector) };
+        assert!(!first.is_null() && !second.is_null());
+        assert_ne!(first, second);
+        let first_class = unsafe { objc::object::class_of(first) }.expect("configuration class");
+        assert!(std::ptr::eq(first_class, class));
+        let copy = unsafe {
+            configuration_copy(first, objc::sel::get("copyWithZone:"), std::ptr::null_mut())
+        };
+        assert!(!copy.is_null());
+        assert_ne!(copy, first);
+        let copy_class = unsafe { objc::object::class_of(copy) }.expect("configuration class");
+        assert!(std::ptr::eq(copy_class, class));
+        objc::arc::release(copy);
+        objc::arc::pool_pop(pool);
     }
 
     /// A request built the way a guest builds one, run the way

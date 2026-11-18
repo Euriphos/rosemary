@@ -271,8 +271,72 @@ unsafe extern "C" fn inverted_set(receiver: Id, _sel: Sel) -> Id {
 
 /// `-characterIsMember:`, of one UTF-16 code unit.
 unsafe extern "C" fn character_is_member(receiver: Id, _sel: Sel, unit: u16) -> u8 {
-    // SAFETY: the receiver, a live set.
-    u8::from(char::from_u32(u32::from(unit)).is_some_and(|c| unsafe { contains_char(receiver, c) }))
+    unsafe { CFCharacterSetIsCharacterMember(receiver, unit) }
+}
+
+/// `-longCharacterIsMember:`, of one UTF-32 code point (`-[__NSCFCharacterSet
+/// longCharacterIsMember:]` -> `CFCharacterSetIsLongCharacterMember`).
+unsafe extern "C" fn long_character_is_member(receiver: Id, _sel: Sel, code: u32) -> u8 {
+    unsafe { CFCharacterSetIsLongCharacterMember(receiver, code) }
+}
+
+/// `-hasMemberInPlane:`, matching `CFCharacterSetHasMemberInPlane` over planes `0..=16`.
+unsafe extern "C" fn has_member_in_plane(receiver: Id, _sel: Sel, plane: u8) -> u8 {
+    if plane > 16 {
+        return 0;
+    }
+    let plane_start = u32::from(plane) << 16;
+    let plane_end = plane_start | 0xFFFF;
+    match kind_of(receiver) {
+        Some(CUSTOM) => {
+            let custom = custom().lock().unwrap_or_else(|e| e.into_inner());
+            let Some(members) = custom.get(&(receiver as usize)) else {
+                return 0;
+            };
+            if !members.inverted {
+                u8::from(
+                    members
+                        .ranges
+                        .iter()
+                        .any(|&(low, high)| low <= plane_end && high >= plane_start),
+                )
+            } else {
+                u8::from((plane_start..=plane_end).any(|code| {
+                    char::from_u32(code).is_some_and(|_| {
+                        !members
+                            .ranges
+                            .iter()
+                            .any(|&(low, high)| (low..=high).contains(&code))
+                    })
+                }))
+            }
+        }
+        Some(_) => u8::from((plane_start..=plane_end).any(|code| {
+            char::from_u32(code).is_some_and(|c| unsafe { contains_char(receiver, c) })
+        })),
+        None => 0,
+    }
+}
+
+/// `-copyWithZone:`: immutable `NSCharacterSet` retains `self`.
+unsafe extern "C" fn copy_set(receiver: Id, _sel: Sel, _zone: *mut std::ffi::c_void) -> Id {
+    objc::arc::retain(receiver)
+}
+
+unsafe extern "C" fn control_character_set(_class: Id, _sel: Sel) -> Id {
+    standard(CONTROL)
+}
+
+unsafe extern "C" fn lowercase_letter_character_set(_class: Id, _sel: Sel) -> Id {
+    standard(LOWERCASE)
+}
+
+unsafe extern "C" fn uppercase_letter_character_set(_class: Id, _sel: Sel) -> Id {
+    standard(UPPERCASE)
+}
+
+unsafe extern "C" fn symbol_character_set(_class: Id, _sel: Sel) -> Id {
+    standard(SYMBOLS)
 }
 
 unsafe extern "C" fn decimal_digit_character_set(_class: Id, _sel: Sel) -> Id {
@@ -302,19 +366,26 @@ pub(crate) fn install() {
         // The password set is the user set.
         "URLUserAllowedCharacterSet" => url_user_allowed_character_set, c"@16@0:8";
         "URLPasswordAllowedCharacterSet" => url_user_allowed_character_set, c"@16@0:8";
+        "controlCharacterSet" => control_character_set, c"@16@0:8";
         "whitespaceCharacterSet" => whitespace_character_set, c"@16@0:8";
         "newlineCharacterSet" => newline_character_set, c"@16@0:8";
         "whitespaceAndNewlineCharacterSet" => whitespace_and_newline_character_set, c"@16@0:8";
         "decimalDigitCharacterSet" => decimal_digit_character_set, c"@16@0:8";
         "letterCharacterSet" => letter_character_set, c"@16@0:8";
+        "lowercaseLetterCharacterSet" => lowercase_letter_character_set, c"@16@0:8";
+        "uppercaseLetterCharacterSet" => uppercase_letter_character_set, c"@16@0:8";
         "alphanumericCharacterSet" => alphanumeric_character_set, c"@16@0:8";
         "punctuationCharacterSet" => punctuation_character_set, c"@16@0:8";
+        "symbolCharacterSet" => symbol_character_set, c"@16@0:8";
         "characterSetWithCharactersInString:" => with_characters_in_string, c"@24@0:8@16";
         "characterSetWithRange:" => with_range, c"@32@0:8{_NSRange=QQ}16";
     });
     methods!(class, {
+        "copyWithZone:" => copy_set, c"@24@0:8^v16";
         "invertedSet" => inverted_set, c"@16@0:8";
         "characterIsMember:" => character_is_member, c"c20@0:8S16";
+        "longCharacterIsMember:" => long_character_is_member, c"c20@0:8I16";
+        "hasMemberInPlane:" => has_member_in_plane, c"c20@0:8C16";
     });
 }
 
@@ -508,5 +579,26 @@ mod tests {
             assert!(contains(whitespace, b' ') && contains(whitespace, b'\t'));
             assert!(!contains(whitespace, b'\n'));
         }
+    }
+
+    #[test]
+    fn long_character_is_member_and_plane_queries_work_across_supplementary_planes() {
+        crate::bootstrap();
+        let set = unsafe { CFCharacterSetCreateMutable(std::ptr::null()) };
+        unsafe { CFCharacterSetAddCharactersInRange(set, 0x1F600, 5) };
+        let member_sel = objc::sel::get("longCharacterIsMember:");
+        let plane_sel = objc::sel::get("hasMemberInPlane:");
+        unsafe {
+            let is_member: unsafe extern "C" fn(Id, Sel, u32) -> u8 =
+                std::mem::transmute(objc::msg::entry());
+            let in_plane: unsafe extern "C" fn(Id, Sel, u8) -> u8 =
+                std::mem::transmute(objc::msg::entry());
+            assert_eq!(is_member(set, member_sel, 0x1F600), 1);
+            assert_eq!(is_member(set, member_sel, 0x1F605), 0);
+            assert_eq!(in_plane(set, plane_sel, 0), 0);
+            assert_eq!(in_plane(set, plane_sel, 1), 1);
+            assert_eq!(in_plane(set, plane_sel, 17), 0);
+        }
+        objc::arc::release(set);
     }
 }

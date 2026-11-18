@@ -16,6 +16,7 @@ mod cf_attributed_string;
 pub mod characterset;
 mod constant;
 pub mod cookies;
+mod counted_set;
 pub mod decimal;
 pub mod defaults;
 mod define;
@@ -29,6 +30,7 @@ pub mod formatter;
 pub mod geometry;
 pub mod indexpath;
 pub mod indexset;
+pub mod invocation;
 pub mod json;
 pub mod kvc;
 pub mod kvo;
@@ -47,6 +49,7 @@ pub use corefoundation::plist;
 pub mod pool;
 pub mod processinfo;
 pub mod proxy;
+mod runloop;
 pub mod runtime;
 mod signature;
 pub mod string;
@@ -91,6 +94,7 @@ pub fn bootstrap() {
         uuid::install();
         runtime::install();
         signature::install();
+        invocation::install();
         notification::install();
         distributed::install();
         constant::install();
@@ -100,7 +104,9 @@ pub fn bootstrap() {
         exception::install();
         locale::install();
         formatter::install();
+        counted_set::install();
         timer::install();
+        runloop::install();
         timezone::install();
         thread::install();
         operation::install();
@@ -282,6 +288,7 @@ pub const CLASSES: &[&str] = &[
     "NSInputStream",
     "NSSet",
     "NSMutableSet",
+    "NSCountedSet",
     "NSDictionary",
     "NSMutableDictionary",
     "NSData",
@@ -323,6 +330,7 @@ pub const CLASSES: &[&str] = &[
     "NSURL",
     "NSJSONSerialization",
     "NSProcessInfo",
+    "NSCalendar",
     "NSDateFormatter",
     "NSNumberFormatter",
     "NSCalendar",

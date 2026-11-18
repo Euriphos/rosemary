@@ -124,6 +124,13 @@ struct Settings {
     grouping_size: Option<usize>,
     decimal_separator: Option<String>,
     grouping_separator: Option<String>,
+    positive_prefix: Option<String>,
+    positive_suffix: Option<String>,
+    negative_prefix: Option<String>,
+    negative_suffix: Option<String>,
+    minus_sign: Option<String>,
+    plus_sign: Option<String>,
+    percent_symbol: Option<String>,
     generates_decimal_numbers: bool,
 }
 
@@ -136,42 +143,101 @@ impl NumberFormat {
         )
     }
 
+    fn minus_sign(&self) -> &str {
+        self.settings.minus_sign.as_deref().unwrap_or("-")
+    }
+
+    fn plus_sign(&self) -> &str {
+        self.settings.plus_sign.as_deref().unwrap_or("+")
+    }
+
+    fn percent_symbol(&self) -> &str {
+        self.settings.percent_symbol.as_deref().unwrap_or("%")
+    }
+
+    /// The positive prefix for the current style, or what was explicitly set.
+    fn positive_prefix(&self) -> String {
+        if let Some(prefix) = &self.settings.positive_prefix {
+            return prefix.clone();
+        }
+        if self.is_currency() {
+            return self.currency_symbol.as_deref().unwrap_or("$").to_string();
+        }
+        String::new()
+    }
+
+    /// The positive suffix for the current style, or what was explicitly set.
+    fn positive_suffix(&self) -> String {
+        if let Some(suffix) = &self.settings.positive_suffix {
+            return suffix.clone();
+        }
+        if self.style == number_style::PERCENT {
+            return self.percent_symbol().to_string();
+        }
+        String::new()
+    }
+
+    /// The negative prefix for the current style, or what was explicitly set.
+    fn negative_prefix(&self) -> String {
+        if let Some(prefix) = &self.settings.negative_prefix {
+            return prefix.clone();
+        }
+        if self.is_currency() {
+            let symbol = self.currency_symbol.as_deref().unwrap_or("$");
+            if self.style == number_style::CURRENCY_ACCOUNTING {
+                return format!("({symbol}");
+            }
+            return format!("{}{symbol}", self.minus_sign());
+        }
+        self.minus_sign().to_string()
+    }
+
+    /// The negative suffix for the current style, or what was explicitly set.
+    fn negative_suffix(&self) -> String {
+        if let Some(suffix) = &self.settings.negative_suffix {
+            return suffix.clone();
+        }
+        match self.style {
+            number_style::CURRENCY_ACCOUNTING => ")".to_string(),
+            number_style::PERCENT => self.percent_symbol().to_string(),
+            _ => String::new(),
+        }
+    }
+
+    fn wrap_affixes(&self, negative: bool, digits: &str) -> String {
+        let (prefix, suffix) = match negative {
+            true => (self.negative_prefix(), self.negative_suffix()),
+            false => (self.positive_prefix(), self.positive_suffix()),
+        };
+        format!("{prefix}{digits}{suffix}")
+    }
+
     /// `value`, as this formatter's style writes it.
     fn format(&self, value: f64, integral: bool) -> String {
         use number_style as s;
+        let negative = value < 0.0;
+        let magnitude = value.abs();
         match self.style {
             // Scientific is the one style whose shape is not "digits with
             // separators", so it is written straight out.
-            s::SCIENTIFIC => format!("{value:E}"),
-            s::PERCENT => format!("{}%", grouped(value * 100.0, Some(0))),
-            _ if self.is_currency() => {
-                let symbol = self.currency_symbol.as_deref().unwrap_or("$");
-                let amount = grouped(value.abs(), Some(2));
-                match value < 0.0 {
-                    // Apple writes a negative price as `-$1.23`, and accounting
-                    // style as `($1.23)`.
-                    true if self.style == s::CURRENCY_ACCOUNTING => {
-                        format!("({symbol}{amount})")
-                    }
-                    true => format!("-{symbol}{amount}"),
-                    false => format!("{symbol}{amount}"),
-                }
-            }
+            s::SCIENTIFIC => self.wrap_affixes(negative, &format!("{magnitude:E}")),
+            s::PERCENT => self.wrap_affixes(negative, &grouped(magnitude * 100.0, Some(0))),
+            _ if self.is_currency() => self.wrap_affixes(negative, &grouped(magnitude, Some(2))),
             // `NoStyle` is the unadorned number - no grouping separator, which
             // is what makes it the style a caller uses to ask "what is the digit
             // zero in this locale".
             s::NONE => match integral {
-                true => format!("{}", value as i64),
-                false => trimmed(value),
+                true => self.wrap_affixes(negative, &format!("{}", (value as i64).unsigned_abs())),
+                false => self.wrap_affixes(negative, &trimmed(magnitude)),
             },
             // Decimal, and anything this tree does not distinguish from it.
             s::DECIMAL => match integral {
-                true => grouped(value, Some(0)),
-                false => grouped(value, None),
+                true => self.wrap_affixes(negative, &grouped(magnitude, Some(0))),
+                false => self.wrap_affixes(negative, &grouped(magnitude, None)),
             },
             _ => match integral {
-                true => grouped(value, Some(0)),
-                false => grouped(value, None),
+                true => self.wrap_affixes(negative, &grouped(magnitude, Some(0))),
+                false => self.wrap_affixes(negative, &grouped(magnitude, None)),
             },
         }
     }
@@ -235,16 +301,19 @@ impl NumberFormat {
         let size = self.grouping_size();
         let scale = i16::try_from(maximum).unwrap_or(i16::MAX - 1);
         let text = value.round(scale, Rounding::Bankers).to_string_with(".");
-        let (sign, digits) = match text.strip_prefix('-') {
-            Some(rest) => ("-", rest),
-            None => ("", text.as_str()),
+        let (negative, digits) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text.as_str()),
         };
         let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
         let mut fraction = fraction.to_string();
         while fraction.len() < minimum {
             fraction.push('0');
         }
-        let mut out = String::from(sign);
+        let mut out = match negative {
+            true => self.negative_prefix(),
+            false => self.positive_prefix(),
+        };
         for (seen, ch) in whole.chars().enumerate() {
             if grouping && size > 0 && seen > 0 && (whole.len() - seen) % size == 0 {
                 out.push_str(self.grouping_separator());
@@ -255,6 +324,10 @@ impl NumberFormat {
             out.push_str(self.decimal_separator());
             out.push_str(&fraction);
         }
+        out.push_str(&match negative {
+            true => self.negative_suffix(),
+            false => self.positive_suffix(),
+        });
         out
     }
 }
@@ -1040,292 +1113,95 @@ mod objc_api {
         autoreleased(&text)
     }
 
+    /// `+dateFormatFromTemplate:options:locale:`.
+    ///
+    /// FIXME (ACCURACY): CLDR skeleton-to-pattern tables are not bundled; nil
+    /// matches `CFDateFormatterCreateDateFormatFromTemplate` when template
+    /// generation is unavailable so callers fall back to their own patterns.
+    unsafe extern "C" fn date_format_from_template(
+        _class: Id,
+        _sel: Sel,
+        _template: Id,
+        _options: usize,
+        _locale: Id,
+    ) -> Id {
+        std::ptr::null_mut()
+    }
+
+    fn copy_symbol_property(receiver: Id, key: &str) -> Id {
+        let key_obj = crate::string::from_str(key);
+        // SAFETY: `receiver` is an `NSDateFormatter` or nil; `key_obj` is a live string.
+        let copied =
+            unsafe { super::cf::copy_date_property(receiver as CFTypeRef, key_obj as CFTypeRef) };
+        objc::arc::release(key_obj);
+        if copied.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: a fresh retained property value from `copy_date_property`.
+        unsafe { corefoundation::api::CFAutorelease(copied) as Id }
+    }
+
+    macro_rules! date_symbol_getters {
+        ($($fn_name:ident => $key:expr;)*) => {$(
+            unsafe extern "C" fn $fn_name(receiver: Id, _sel: Sel) -> Id {
+                copy_symbol_property(receiver, $key)
+            }
+        )*};
+    }
+
+    date_symbol_getters! {
+        month_symbols => super::cf::MONTH_SYMBOLS;
+        short_month_symbols => super::cf::SHORT_MONTH_SYMBOLS;
+        very_short_month_symbols => super::cf::VERY_SHORT_MONTH_SYMBOLS;
+        standalone_month_symbols => super::cf::STANDALONE_MONTH_SYMBOLS;
+        short_standalone_month_symbols => super::cf::SHORT_STANDALONE_MONTH_SYMBOLS;
+        very_short_standalone_month_symbols => super::cf::VERY_SHORT_STANDALONE_MONTH_SYMBOLS;
+        weekday_symbols => super::cf::WEEKDAY_SYMBOLS;
+        short_weekday_symbols => super::cf::SHORT_WEEKDAY_SYMBOLS;
+        very_short_weekday_symbols => super::cf::VERY_SHORT_WEEKDAY_SYMBOLS;
+        standalone_weekday_symbols => super::cf::STANDALONE_WEEKDAY_SYMBOLS;
+        short_standalone_weekday_symbols => super::cf::SHORT_STANDALONE_WEEKDAY_SYMBOLS;
+        very_short_standalone_weekday_symbols => super::cf::VERY_SHORT_STANDALONE_WEEKDAY_SYMBOLS;
+        am_symbol => super::cf::AM_SYMBOL;
+        pm_symbol => super::cf::PM_SYMBOL;
+    }
+
     pub(super) fn install() {
         let base = objc::class::lookup(c"NSDateFormatter").expect("registered by date_class");
+        crate::define::class_methods!(base, {
+            "dateFormatFromTemplate:options:locale:" => date_format_from_template, c"@40@0:8@16Q24@32";
+        });
         crate::define::methods!(base, {
             "init" => init, c"@16@0:8";
             "setDateFormat:" => set_date_format, c"v24@0:8@16";
             "dateFormat" => date_format, c"@16@0:8";
             "setTimeZone:" => set_time_zone, c"v24@0:8@16";
             "timeZone" => time_zone, c"@16@0:8";
+            "setCalendar:" => set_calendar, c"v24@0:8@16";
+            "calendar" => calendar, c"@16@0:8";
             "setDateStyle:" => set_date_style, c"v24@0:8Q16";
             "dateStyle" => date_style, c"Q16@0:8";
             "setTimeStyle:" => set_time_style, c"v24@0:8Q16";
             "timeStyle" => time_style, c"Q16@0:8";
             "setLocale:" => set_locale, c"v24@0:8@16";
-            "setCalendar:" => set_calendar, c"v24@0:8@16";
-            "calendar" => calendar, c"@16@0:8";
             "stringFromDate:" => string_from_date, c"@24@0:8@16";
+            "monthSymbols" => month_symbols, c"@16@0:8";
+            "shortMonthSymbols" => short_month_symbols, c"@16@0:8";
+            "veryShortMonthSymbols" => very_short_month_symbols, c"@16@0:8";
+            "standaloneMonthSymbols" => standalone_month_symbols, c"@16@0:8";
+            "shortStandaloneMonthSymbols" => short_standalone_month_symbols, c"@16@0:8";
+            "veryShortStandaloneMonthSymbols" => very_short_standalone_month_symbols, c"@16@0:8";
+            "weekdaySymbols" => weekday_symbols, c"@16@0:8";
+            "shortWeekdaySymbols" => short_weekday_symbols, c"@16@0:8";
+            "veryShortWeekdaySymbols" => very_short_weekday_symbols, c"@16@0:8";
+            "standaloneWeekdaySymbols" => standalone_weekday_symbols, c"@16@0:8";
+            "shortStandaloneWeekdaySymbols" => short_standalone_weekday_symbols, c"@16@0:8";
+            "veryShortStandaloneWeekdaySymbols" => very_short_standalone_weekday_symbols, c"@16@0:8";
+            "AMSymbol" => am_symbol, c"@16@0:8";
+            "PMSymbol" => pm_symbol, c"@16@0:8";
             "dateFromString:" => date_from_string, c"@24@0:8@16";
             "getObjectValue:forString:range:error:" => get_object_value_for_string_range,
                 c"c48@0:8^@16@24^{_NSRange=QQ}32^@40";
-        });
-        super::calendar_api::install();
-    }
-}
-
-/// `NSCalendar`'s Objective-C interface, and the `NSDateComponents` it
-/// answers with.
-mod calendar_api {
-    use objc::object::Id;
-    use objc::sel::Sel;
-
-    use super::{CFTypeRef, Calendar, calendar_class, contents};
-
-    /// `NSDateComponentUndefined`.
-    const UNDEFINED: i64 = i64::MAX;
-
-    /// `NSCalendarUnit`, the units a difference is asked in.
-    mod unit {
-        pub const YEAR: u64 = 1 << 2;
-        pub const MONTH: u64 = 1 << 3;
-        pub const DAY: u64 = 1 << 4;
-        pub const HOUR: u64 = 1 << 5;
-        pub const MINUTE: u64 = 1 << 6;
-        pub const SECOND: u64 = 1 << 7;
-        pub const SUPPORTED: u64 = YEAR | MONTH | DAY | HOUR | MINUTE | SECOND;
-    }
-
-    const SECONDS_PER_DAY: i64 = 86_400;
-
-    struct Components {
-        year: i64,
-        month: i64,
-        day: i64,
-        hour: i64,
-        minute: i64,
-        second: i64,
-    }
-
-    impl Default for Components {
-        fn default() -> Self {
-            Self {
-                year: UNDEFINED,
-                month: UNDEFINED,
-                day: UNDEFINED,
-                hour: UNDEFINED,
-                minute: UNDEFINED,
-                second: UNDEFINED,
-            }
-        }
-    }
-
-    fn components_class() -> &'static objc::class::Class {
-        crate::boxed::register::<Components>(c"NSDateComponents", None)
-    }
-
-    /// # Safety
-    ///
-    /// `object` is null or an object this runtime allocated.
-    unsafe fn components<'a>(object: Id) -> Option<&'a mut Components> {
-        unsafe { crate::boxed::contents::<Components>(object, components_class()) }
-    }
-
-    unsafe extern "C" fn components_init(receiver: Id, _sel: Sel) -> Id {
-        // SAFETY: an instance of the class registered for `Components`.
-        unsafe { crate::boxed::fill(receiver, Components::default()) };
-        receiver
-    }
-
-    macro_rules! field {
-        ($get:ident, $set:ident, $field:ident) => {
-            unsafe extern "C" fn $get(receiver: Id, _sel: Sel) -> i64 {
-                // SAFETY: a date components object.
-                unsafe { components(receiver) }.map_or(UNDEFINED, |c| c.$field)
-            }
-            unsafe extern "C" fn $set(receiver: Id, _sel: Sel, value: i64) {
-                // SAFETY: a date components object.
-                if let Some(c) = unsafe { components(receiver) } {
-                    c.$field = value;
-                }
-            }
-        };
-    }
-    field!(year, set_year, year);
-    field!(month, set_month, month);
-    field!(day, set_day, day);
-    field!(hour, set_hour, hour);
-    field!(minute, set_minute, minute);
-    field!(second, set_second, second);
-
-    /// `-initWithCalendarIdentifier:` on the placeholder `+alloc` made from the
-    /// abstract class, which the concrete calendar replaces.
-    unsafe extern "C" fn init_with_identifier(receiver: Id, _sel: Sel, identifier: Id) -> Id {
-        objc::arc::release(receiver);
-        // SAFETY: a string or nil.
-        unsafe { super::cf::create_calendar(identifier as CFTypeRef) as Id }
-    }
-
-    unsafe extern "C" fn calendar_with_identifier(_class: Id, _sel: Sel, identifier: Id) -> Id {
-        // SAFETY: a string or nil.
-        let calendar = unsafe { super::cf::create_calendar(identifier as CFTypeRef) } as Id;
-        objc::arc::autorelease(calendar)
-    }
-
-    /// # Safety
-    ///
-    /// `object` is null or an object this runtime allocated.
-    unsafe fn calendar<'a>(object: Id) -> Option<&'a mut Calendar> {
-        unsafe { contents::<Calendar>(object as CFTypeRef, calendar_class()) }
-    }
-
-    /// `-setLocale:`, which decides the day a week starts on by the locale's
-    /// region. The arithmetic is Gregorian whatever the locale.
-    unsafe extern "C" fn set_locale(receiver: Id, _sel: Sel, locale: Id) {
-        // SAFETY: a calendar.
-        let Some(calendar) = (unsafe { calendar(receiver) }) else {
-            return;
-        };
-        if locale.is_null() {
-            return;
-        }
-        // SAFETY: `-countryCode` is `id (id, SEL)` on any locale.
-        let country = unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            crate::string::bytes(f(locale, objc::sel::get("countryCode")))
-        };
-        if let Ok(country) = std::str::from_utf8(&country)
-            && !country.is_empty()
-        {
-            calendar.first_weekday = super::first_weekday(country);
-        }
-    }
-
-    unsafe extern "C" fn set_time_zone(receiver: Id, _sel: Sel, timezone: Id) {
-        // SAFETY: a calendar.
-        if let Some(calendar) = unsafe { calendar(receiver) } {
-            let held = objc::arc::retain(timezone) as CFTypeRef;
-            objc::arc::release(calendar.timezone as Id);
-            calendar.timezone = held;
-        }
-    }
-
-    unsafe extern "C" fn time_zone(receiver: Id, _sel: Sel) -> Id {
-        // SAFETY: a calendar.
-        unsafe { calendar(receiver) }.map_or(std::ptr::null_mut(), |c| c.timezone as Id)
-    }
-
-    /// The wall-clock seconds of `date` in the calendar's zone, as Unix time.
-    ///
-    /// # Safety
-    ///
-    /// `calendar` is a calendar.
-    unsafe fn wall(calendar: &Calendar, date: Id) -> Option<f64> {
-        let when = crate::timer::interval_since_1970(date)?;
-        // SAFETY: the zone the calendar retained.
-        Some(when + unsafe { super::offset_at(calendar.timezone, when) } as f64)
-    }
-
-    /// `(days since 1970, seconds into that day)` of a wall-clock time.
-    fn split(wall: f64) -> (i64, f64) {
-        let days = (wall / SECONDS_PER_DAY as f64).floor() as i64;
-        (days, wall - (days * SECONDS_PER_DAY) as f64)
-    }
-
-    /// `-components:fromDate:toDate:options:`: the difference between two
-    /// dates in the units asked for, largest first, each in the calendar's
-    /// zone. Only years, months, days, hours, minutes and seconds are asked
-    /// of it; another unit is refused by name.
-    unsafe extern "C" fn components_between(
-        receiver: Id,
-        _sel: Sel,
-        units: u64,
-        from: Id,
-        to: Id,
-        _options: u64,
-    ) -> Id {
-        if units & !unit::SUPPORTED != 0 {
-            objc::fail!(
-                "-[NSCalendar components:fromDate:toDate:options:]: the units {:#x} are not \
-                 implemented",
-                units & !unit::SUPPORTED
-            );
-        }
-        // SAFETY: a calendar, and two dates.
-        let Some(calendar) = (unsafe { calendar(receiver) }) else {
-            return std::ptr::null_mut();
-        };
-        let (Some(start), Some(end)) = (unsafe { wall(calendar, from) }, unsafe {
-            wall(calendar, to)
-        }) else {
-            return std::ptr::null_mut();
-        };
-        let sign: i64 = if end >= start { 1 } else { -1 };
-        let (low, high) = if sign > 0 { (start, end) } else { (end, start) };
-        let mut result = Components::default();
-
-        // Whole months first, as the calendar counts them: a month is not a
-        // fixed number of seconds.
-        let mut cursor = low;
-        if units & (unit::YEAR | unit::MONTH) != 0 {
-            let ((low_day, low_time), (high_day, high_time)) = (split(low), split(high));
-            let (ly, lm, ld) = super::civil_from_days(low_day);
-            let (hy, hm, hd) = super::civil_from_days(high_day);
-            let mut months = (hy - ly) * 12 + (hm - lm);
-            if (hd, high_time) < (ld, low_time) {
-                months -= 1;
-            }
-            let years = match units & unit::YEAR != 0 {
-                true => months / 12,
-                false => 0,
-            };
-            let counted = match units & unit::MONTH != 0 {
-                true => months,
-                false => years * 12,
-            };
-            if units & unit::YEAR != 0 {
-                result.year = sign * years;
-            }
-            if units & unit::MONTH != 0 {
-                result.month = sign * (months - years * 12);
-            }
-            let total = lm - 1 + counted;
-            let (year, month) = (ly + total.div_euclid(12), total.rem_euclid(12) + 1);
-            let day = ld.min(super::days_in_month(year, month));
-            cursor = (super::days_from_civil(year, month, day) * SECONDS_PER_DAY) as f64 + low_time;
-        }
-        let mut remaining = (high - cursor).floor() as i64;
-        for (bit, size, field) in [
-            (unit::DAY, SECONDS_PER_DAY, &mut result.day),
-            (unit::HOUR, 3600, &mut result.hour),
-            (unit::MINUTE, 60, &mut result.minute),
-            (unit::SECOND, 1, &mut result.second),
-        ] {
-            if units & bit != 0 {
-                *field = sign * (remaining / size);
-                remaining %= size;
-            }
-        }
-        objc::arc::autorelease(crate::boxed::make(components_class(), result))
-    }
-
-    pub(super) fn install() {
-        let components = components_class();
-        crate::define::methods!(components, {
-            "init" => components_init, c"@16@0:8";
-            "year" => year, c"q16@0:8";
-            "setYear:" => set_year, c"v24@0:8q16";
-            "month" => month, c"q16@0:8";
-            "setMonth:" => set_month, c"v24@0:8q16";
-            "day" => day, c"q16@0:8";
-            "setDay:" => set_day, c"v24@0:8q16";
-            "hour" => hour, c"q16@0:8";
-            "setHour:" => set_hour, c"v24@0:8q16";
-            "minute" => minute, c"q16@0:8";
-            "setMinute:" => set_minute, c"v24@0:8q16";
-            "second" => second, c"q16@0:8";
-            "setSecond:" => set_second, c"v24@0:8q16";
-        });
-        let calendar = objc::class::lookup(c"NSCalendar").expect("registered by calendar_class");
-        crate::define::class_methods!(calendar, {
-            "calendarWithIdentifier:" => calendar_with_identifier, c"@24@0:8@16";
-        });
-        crate::define::methods!(calendar, {
-            "initWithCalendarIdentifier:" => init_with_identifier, c"@24@0:8@16";
-            "setLocale:" => set_locale, c"v24@0:8@16";
-            "setTimeZone:" => set_time_zone, c"v24@0:8@16";
-            "timeZone" => time_zone, c"@16@0:8";
-            "components:fromDate:toDate:options:" => components_between, c"@48@0:8Q16@24@32Q40";
         });
     }
 }
@@ -1465,6 +1341,68 @@ mod number_api {
         with_format!(receiver, (), |f| f.currency_symbol = text_of(text))
     }
 
+    unsafe extern "C" fn positive_prefix(receiver: Id, _sel: Sel) -> Id {
+        autoreleased(&with_format!(receiver, String::new(), |f| f.positive_prefix()))
+    }
+
+    unsafe extern "C" fn set_positive_prefix(receiver: Id, _sel: Sel, text: Id) {
+        with_format!(receiver, (), |f| f.settings.positive_prefix = text_of(text))
+    }
+
+    unsafe extern "C" fn positive_suffix(receiver: Id, _sel: Sel) -> Id {
+        autoreleased(&with_format!(receiver, String::new(), |f| f.positive_suffix()))
+    }
+
+    unsafe extern "C" fn set_positive_suffix(receiver: Id, _sel: Sel, text: Id) {
+        with_format!(receiver, (), |f| f.settings.positive_suffix = text_of(text))
+    }
+
+    unsafe extern "C" fn negative_prefix(receiver: Id, _sel: Sel) -> Id {
+        autoreleased(&with_format!(receiver, "-".to_string(), |f| f.negative_prefix()))
+    }
+
+    unsafe extern "C" fn set_negative_prefix(receiver: Id, _sel: Sel, text: Id) {
+        with_format!(receiver, (), |f| f.settings.negative_prefix = text_of(text))
+    }
+
+    unsafe extern "C" fn negative_suffix(receiver: Id, _sel: Sel) -> Id {
+        autoreleased(&with_format!(receiver, String::new(), |f| f.negative_suffix()))
+    }
+
+    unsafe extern "C" fn set_negative_suffix(receiver: Id, _sel: Sel, text: Id) {
+        with_format!(receiver, (), |f| f.settings.negative_suffix = text_of(text))
+    }
+
+    unsafe extern "C" fn minus_sign(receiver: Id, _sel: Sel) -> Id {
+        autoreleased(&with_format!(receiver, "-".to_string(), |f| f
+            .minus_sign()
+            .to_string()))
+    }
+
+    unsafe extern "C" fn set_minus_sign(receiver: Id, _sel: Sel, text: Id) {
+        with_format!(receiver, (), |f| f.settings.minus_sign = text_of(text))
+    }
+
+    unsafe extern "C" fn plus_sign(receiver: Id, _sel: Sel) -> Id {
+        autoreleased(&with_format!(receiver, "+".to_string(), |f| f
+            .plus_sign()
+            .to_string()))
+    }
+
+    unsafe extern "C" fn set_plus_sign(receiver: Id, _sel: Sel, text: Id) {
+        with_format!(receiver, (), |f| f.settings.plus_sign = text_of(text))
+    }
+
+    unsafe extern "C" fn percent_symbol(receiver: Id, _sel: Sel) -> Id {
+        autoreleased(&with_format!(receiver, "%".to_string(), |f| f
+            .percent_symbol()
+            .to_string()))
+    }
+
+    unsafe extern "C" fn set_percent_symbol(receiver: Id, _sel: Sel, text: Id) {
+        with_format!(receiver, (), |f| f.settings.percent_symbol = text_of(text))
+    }
+
     unsafe extern "C" fn set_generates_decimal_numbers(receiver: Id, _sel: Sel, on: u8) {
         with_format!(receiver, (), |f| f.settings.generates_decimal_numbers =
             on != 0)
@@ -1547,6 +1485,20 @@ mod number_api {
             "thousandSeparator" => grouping_separator, c"@16@0:8";
             "setCurrencySymbol:" => set_currency_symbol, c"v24@0:8@16";
             "currencySymbol" => currency_symbol, c"@16@0:8";
+            "positivePrefix" => positive_prefix, c"@16@0:8";
+            "setPositivePrefix:" => set_positive_prefix, c"v24@0:8@16";
+            "positiveSuffix" => positive_suffix, c"@16@0:8";
+            "setPositiveSuffix:" => set_positive_suffix, c"v24@0:8@16";
+            "negativePrefix" => negative_prefix, c"@16@0:8";
+            "setNegativePrefix:" => set_negative_prefix, c"v24@0:8@16";
+            "negativeSuffix" => negative_suffix, c"@16@0:8";
+            "setNegativeSuffix:" => set_negative_suffix, c"v24@0:8@16";
+            "minusSign" => minus_sign, c"@16@0:8";
+            "setMinusSign:" => set_minus_sign, c"v24@0:8@16";
+            "plusSign" => plus_sign, c"@16@0:8";
+            "setPlusSign:" => set_plus_sign, c"v24@0:8@16";
+            "percentSymbol" => percent_symbol, c"@16@0:8";
+            "setPercentSymbol:" => set_percent_symbol, c"v24@0:8@16";
             "setGeneratesDecimalNumbers:" => set_generates_decimal_numbers, c"v20@0:8c16";
             "generatesDecimalNumbers" => generates_decimal_numbers, c"c16@0:8";
             "setLocale:" => ignored_object, c"v24@0:8@16";
@@ -1556,6 +1508,331 @@ mod number_api {
             "stringFromNumber:" => string_from_number, c"@24@0:8@16";
             "stringForObjectValue:" => string_from_number, c"@24@0:8@16";
             "numberFromString:" => number_from_string, c"@24@0:8@16";
+        });
+    }
+}
+
+/// `NSCalendar`'s Objective-C interface over the same `Calendar` state the
+/// `CFCalendar` entry points use.
+mod calendar_api {
+    use corefoundation::base::{CFIndex, CFTypeRef};
+    use objc::object::Id;
+    use objc::sel::Sel;
+
+    use super::{Calendar, calendar_class, contents, first_weekday, make};
+
+    /// `NSDateComponentUndefined`.
+    const UNDEFINED: i64 = i64::MAX;
+
+    /// `NSCalendarUnit`, the units a difference is asked in.
+    mod unit {
+        pub const YEAR: u64 = 1 << 2;
+        pub const MONTH: u64 = 1 << 3;
+        pub const DAY: u64 = 1 << 4;
+        pub const HOUR: u64 = 1 << 5;
+        pub const MINUTE: u64 = 1 << 6;
+        pub const SECOND: u64 = 1 << 7;
+        pub const SUPPORTED: u64 = YEAR | MONTH | DAY | HOUR | MINUTE | SECOND;
+    }
+
+    const SECONDS_PER_DAY: i64 = 86_400;
+
+    struct Components {
+        year: i64,
+        month: i64,
+        day: i64,
+        hour: i64,
+        minute: i64,
+        second: i64,
+    }
+
+    impl Default for Components {
+        fn default() -> Self {
+            Self {
+                year: UNDEFINED,
+                month: UNDEFINED,
+                day: UNDEFINED,
+                hour: UNDEFINED,
+                minute: UNDEFINED,
+                second: UNDEFINED,
+            }
+        }
+    }
+
+    fn components_class() -> &'static objc::class::Class {
+        crate::boxed::register::<Components>(c"NSDateComponents", None)
+    }
+
+    /// # Safety
+    ///
+    /// `object` is null or an object this runtime allocated.
+    unsafe fn components<'a>(object: Id) -> Option<&'a mut Components> {
+        unsafe { crate::boxed::contents::<Components>(object, components_class()) }
+    }
+
+    unsafe extern "C" fn components_init(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: an instance of the class registered for `Components`.
+        unsafe { crate::boxed::fill(receiver, Components::default()) };
+        receiver
+    }
+
+    macro_rules! field {
+        ($get:ident, $set:ident, $field:ident) => {
+            unsafe extern "C" fn $get(receiver: Id, _sel: Sel) -> i64 {
+                // SAFETY: a date components object.
+                unsafe { components(receiver) }.map_or(UNDEFINED, |c| c.$field)
+            }
+            unsafe extern "C" fn $set(receiver: Id, _sel: Sel, value: i64) {
+                // SAFETY: a date components object.
+                if let Some(c) = unsafe { components(receiver) } {
+                    c.$field = value;
+                }
+            }
+        };
+    }
+    field!(year, set_year, year);
+    field!(month, set_month, month);
+    field!(day, set_day, day);
+    field!(hour, set_hour, hour);
+    field!(minute, set_minute, minute);
+    field!(second, set_second, second);
+
+    /// # Safety
+    ///
+    /// `object` is null or an object this runtime allocated.
+    unsafe fn calendar<'a>(object: Id) -> Option<&'a mut Calendar> {
+        unsafe { contents::<Calendar>(object as CFTypeRef, calendar_class()) }
+    }
+
+    unsafe extern "C" fn current_calendar(_class: Id, _sel: Sel) -> Id {
+        let cal = super::cf::create_current_calendar();
+        // SAFETY: a fresh calendar object.
+        unsafe { corefoundation::api::CFAutorelease(cal) as Id }
+    }
+
+    unsafe extern "C" fn calendar_with_identifier(_class: Id, _sel: Sel, identifier: Id) -> Id {
+        // SAFETY: `identifier` is null or a string.
+        let cal = unsafe {
+            super::cf::create_calendar_with_identifier(std::ptr::null(), identifier as CFTypeRef)
+        };
+        if cal.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: a fresh calendar object.
+        unsafe { corefoundation::api::CFAutorelease(cal) as Id }
+    }
+
+    unsafe extern "C" fn init_with_identifier(receiver: Id, _sel: Sel, identifier: Id) -> Id {
+        // SAFETY: an object this runtime allocated.
+        if unsafe { calendar(receiver) }.is_some() {
+            return receiver;
+        }
+        objc::arc::release(receiver);
+        // SAFETY: `identifier` is null or a string.
+        unsafe {
+            super::cf::create_calendar_with_identifier(std::ptr::null(), identifier as CFTypeRef)
+                as Id
+        }
+    }
+
+    unsafe extern "C" fn calendar_identifier(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: a calendar or nil.
+        unsafe { calendar(receiver) }.map_or(std::ptr::null_mut(), |cal| cal.identifier as Id)
+    }
+
+    unsafe extern "C" fn time_zone(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: a calendar or nil.
+        unsafe { calendar(receiver) }.map_or(std::ptr::null_mut(), |cal| cal.timezone as Id)
+    }
+
+    unsafe extern "C" fn set_time_zone(receiver: Id, _sel: Sel, timezone: Id) {
+        // SAFETY: a calendar or nil, and `timezone` is null or a time zone.
+        if let Some(cal) = unsafe { calendar(receiver) } {
+            let held = objc::arc::retain(timezone) as CFTypeRef;
+            objc::arc::release(cal.timezone as Id);
+            cal.timezone = held;
+        }
+    }
+
+    unsafe extern "C" fn get_first_weekday(receiver: Id, _sel: Sel) -> usize {
+        // SAFETY: a calendar or nil; 1 (Sunday) when unknown, matching CFCalendarGetFirstWeekday.
+        unsafe { calendar(receiver) }.map_or(1, |cal| cal.first_weekday as usize)
+    }
+
+    unsafe extern "C" fn set_first_weekday(receiver: Id, _sel: Sel, weekday: usize) {
+        // SAFETY: a calendar or nil.
+        if let Some(cal) = unsafe { calendar(receiver) } {
+            cal.first_weekday = weekday as CFIndex;
+        }
+    }
+
+    unsafe extern "C" fn set_locale(receiver: Id, _sel: Sel, locale: Id) {
+        // SAFETY: a calendar or nil.
+        let Some(cal) = (unsafe { calendar(receiver) }) else {
+            return;
+        };
+        let held = objc::arc::retain(locale) as CFTypeRef;
+        objc::arc::release(cal.locale as Id);
+        cal.locale = held;
+        if !locale.is_null() {
+            let country = crate::locale::country_of(locale);
+            cal.first_weekday = first_weekday(&country);
+        }
+    }
+
+    unsafe extern "C" fn locale(receiver: Id, _sel: Sel) -> Id {
+        // SAFETY: a calendar or nil.
+        unsafe { calendar(receiver) }.map_or(std::ptr::null_mut(), |cal| cal.locale as Id)
+    }
+
+    unsafe extern "C" fn copy_with_zone(
+        receiver: Id,
+        _sel: Sel,
+        _zone: *mut std::ffi::c_void,
+    ) -> Id {
+        // SAFETY: a calendar or nil.
+        let Some(cal) = (unsafe { calendar(receiver) }) else {
+            return std::ptr::null_mut();
+        };
+        make(
+            calendar_class(),
+            Calendar {
+                first_weekday: cal.first_weekday,
+                identifier: objc::arc::retain(cal.identifier as Id) as CFTypeRef,
+                timezone: objc::arc::retain(cal.timezone as Id) as CFTypeRef,
+                locale: objc::arc::retain(cal.locale as Id) as CFTypeRef,
+            },
+        ) as Id
+    }
+
+    /// The wall-clock seconds of `date` in the calendar's zone, as Unix time.
+    ///
+    /// # Safety
+    ///
+    /// `calendar` is a calendar.
+    unsafe fn wall(calendar: &Calendar, date: Id) -> Option<f64> {
+        let when = crate::timer::interval_since_1970(date)?;
+        // SAFETY: the zone the calendar retained.
+        Some(when + unsafe { super::offset_at(calendar.timezone, when) } as f64)
+    }
+
+    /// `(days since 1970, seconds into that day)` of a wall-clock time.
+    fn split(wall: f64) -> (i64, f64) {
+        let days = (wall / SECONDS_PER_DAY as f64).floor() as i64;
+        (days, wall - (days * SECONDS_PER_DAY) as f64)
+    }
+
+    /// `-components:fromDate:toDate:options:`: the difference between two
+    /// dates in the units asked for, largest first, each in the calendar's
+    /// zone. Only years, months, days, hours, minutes and seconds are asked
+    /// of it; another unit is refused by name.
+    unsafe extern "C" fn components_between(
+        receiver: Id,
+        _sel: Sel,
+        units: u64,
+        from: Id,
+        to: Id,
+        _options: u64,
+    ) -> Id {
+        if units & !unit::SUPPORTED != 0 {
+            objc::fail!(
+                "-[NSCalendar components:fromDate:toDate:options:]: the units {:#x} are not \
+                 implemented",
+                units & !unit::SUPPORTED
+            );
+        }
+        // SAFETY: a calendar, and two dates.
+        let Some(calendar) = (unsafe { calendar(receiver) }) else {
+            return std::ptr::null_mut();
+        };
+        let (Some(start), Some(end)) = (unsafe { wall(calendar, from) }, unsafe {
+            wall(calendar, to)
+        }) else {
+            return std::ptr::null_mut();
+        };
+        let sign: i64 = if end >= start { 1 } else { -1 };
+        let (low, high) = if sign > 0 { (start, end) } else { (end, start) };
+        let mut result = Components::default();
+
+        // Whole months first, as the calendar counts them: a month is not a
+        // fixed number of seconds.
+        let mut cursor = low;
+        if units & (unit::YEAR | unit::MONTH) != 0 {
+            let ((low_day, low_time), (high_day, high_time)) = (split(low), split(high));
+            let (ly, lm, ld) = super::civil_from_days(low_day);
+            let (hy, hm, hd) = super::civil_from_days(high_day);
+            let mut months = (hy - ly) * 12 + (hm - lm);
+            if (hd, high_time) < (ld, low_time) {
+                months -= 1;
+            }
+            let years = match units & unit::YEAR != 0 {
+                true => months / 12,
+                false => 0,
+            };
+            let counted = match units & unit::MONTH != 0 {
+                true => months,
+                false => years * 12,
+            };
+            if units & unit::YEAR != 0 {
+                result.year = sign * years;
+            }
+            if units & unit::MONTH != 0 {
+                result.month = sign * (months - years * 12);
+            }
+            let total = lm - 1 + counted;
+            let (year, month) = (ly + total.div_euclid(12), total.rem_euclid(12) + 1);
+            let day = ld.min(super::days_in_month(year, month));
+            cursor = (super::days_from_civil(year, month, day) * SECONDS_PER_DAY) as f64 + low_time;
+        }
+        let mut remaining = (high - cursor).floor() as i64;
+        for (bit, size, field) in [
+            (unit::DAY, SECONDS_PER_DAY, &mut result.day),
+            (unit::HOUR, 3600, &mut result.hour),
+            (unit::MINUTE, 60, &mut result.minute),
+            (unit::SECOND, 1, &mut result.second),
+        ] {
+            if units & bit != 0 {
+                *field = sign * (remaining / size);
+                remaining %= size;
+            }
+        }
+        objc::arc::autorelease(crate::boxed::make(components_class(), result))
+    }
+
+    pub(super) fn install() {
+        let components = components_class();
+        crate::define::methods!(components, {
+            "init" => components_init, c"@16@0:8";
+            "year" => year, c"q16@0:8";
+            "setYear:" => set_year, c"v24@0:8q16";
+            "month" => month, c"q16@0:8";
+            "setMonth:" => set_month, c"v24@0:8q16";
+            "day" => day, c"q16@0:8";
+            "setDay:" => set_day, c"v24@0:8q16";
+            "hour" => hour, c"q16@0:8";
+            "setHour:" => set_hour, c"v24@0:8q16";
+            "minute" => minute, c"q16@0:8";
+            "setMinute:" => set_minute, c"v24@0:8q16";
+            "second" => second, c"q16@0:8";
+            "setSecond:" => set_second, c"v24@0:8q16";
+        });
+        let base = objc::class::lookup(c"NSCalendar").expect("registered by calendar_class");
+        crate::define::class_methods!(base, {
+            "currentCalendar" => current_calendar, c"@16@0:8";
+            "autoupdatingCurrentCalendar" => current_calendar, c"@16@0:8";
+            "calendarWithIdentifier:" => calendar_with_identifier, c"@24@0:8@16";
+        });
+        crate::define::methods!(base, {
+            "initWithCalendarIdentifier:" => init_with_identifier, c"@24@0:8@16";
+            "calendarIdentifier" => calendar_identifier, c"@16@0:8";
+            "timeZone" => time_zone, c"@16@0:8";
+            "setTimeZone:" => set_time_zone, c"v24@0:8@16";
+            "firstWeekday" => get_first_weekday, c"Q16@0:8";
+            "setFirstWeekday:" => set_first_weekday, c"v24@0:8Q16";
+            "setLocale:" => set_locale, c"v24@0:8@16";
+            "locale" => locale, c"@16@0:8";
+            "components:fromDate:toDate:options:" => components_between, c"@48@0:8Q16@24@32Q40";
+            "copyWithZone:" => copy_with_zone, c"@24@0:8^v16";
         });
     }
 }
@@ -1572,12 +1849,15 @@ struct Calendar {
     identifier: CFTypeRef,
     /// The zone its dates are placed in, retained.
     timezone: CFTypeRef,
+    /// Retained locale if set via `-setLocale:`, or null.
+    locale: CFTypeRef,
 }
 
 impl Drop for Calendar {
     fn drop(&mut self) {
         objc::arc::release(self.identifier as Id);
         objc::arc::release(self.timezone as Id);
+        objc::arc::release(self.locale as Id);
     }
 }
 
@@ -1636,6 +1916,7 @@ pub fn install() {
     calendar_class();
     objc_api::install();
     number_api::install();
+    calendar_api::install();
 }
 
 /// The C entry points, and the property keys that go with them.
@@ -1670,9 +1951,9 @@ pub mod cf {
     /// `void CFNumberFormatterSetProperty(CFNumberFormatterRef, CFStringRef key,
     /// CFTypeRef value)`
     ///
-    /// Honours the currency symbol and the fraction digits. Any other key is
-    /// ignored rather than refused - a formatter setting this tree does not
-    /// model is a difference in the output, not a reason to stop the guest.
+    /// Any key this tree does not model is ignored rather than refused - a
+    /// formatter setting this tree does not model is a difference in the output,
+    /// not a reason to stop the guest.
     ///
     /// # Safety
     ///
@@ -1694,13 +1975,27 @@ pub mod cf {
             unsafe { corefoundation::collections::number(value) }
                 .and_then(|n| usize::try_from(n.as_i64()).ok())
         };
-        match std::str::from_utf8(&key) {
-            Ok(CURRENCY_SYMBOL) => {
-                let text = unsafe { crate::string::bytes(value as Id) };
-                format.currency_symbol = String::from_utf8(text).ok();
-            }
-            Ok(MAX_FRACTION_DIGITS) => format.settings.maximum_fraction_digits = digits(),
-            Ok(MIN_FRACTION_DIGITS) => format.settings.minimum_fraction_digits = digits(),
+        let Ok(key) = std::str::from_utf8(&key) else {
+            return;
+        };
+        let text = || {
+            (!value.is_null())
+                .then(|| String::from_utf8(unsafe { crate::string::bytes(value as Id) }).ok())
+                .flatten()
+        };
+        match key {
+            CURRENCY_SYMBOL => format.currency_symbol = text(),
+            POSITIVE_PREFIX => format.settings.positive_prefix = text(),
+            POSITIVE_SUFFIX => format.settings.positive_suffix = text(),
+            NEGATIVE_PREFIX => format.settings.negative_prefix = text(),
+            NEGATIVE_SUFFIX => format.settings.negative_suffix = text(),
+            MINUS_SIGN => format.settings.minus_sign = text(),
+            PLUS_SIGN => format.settings.plus_sign = text(),
+            PERCENT_SYMBOL => format.settings.percent_symbol = text(),
+            DECIMAL_SEPARATOR => format.settings.decimal_separator = text(),
+            GROUPING_SEPARATOR => format.settings.grouping_separator = text(),
+            MAX_FRACTION_DIGITS => format.settings.maximum_fraction_digits = digits(),
+            MIN_FRACTION_DIGITS => format.settings.minimum_fraction_digits = digits(),
             _ => {}
         }
     }
@@ -1745,6 +2040,19 @@ pub mod cf {
                 .map_or(std::ptr::null(), |symbol| {
                     crate::string::from_str(symbol) as CFTypeRef
                 }),
+            Ok(POSITIVE_PREFIX) => crate::string::from_str(&format.positive_prefix()) as CFTypeRef,
+            Ok(POSITIVE_SUFFIX) => crate::string::from_str(&format.positive_suffix()) as CFTypeRef,
+            Ok(NEGATIVE_PREFIX) => crate::string::from_str(&format.negative_prefix()) as CFTypeRef,
+            Ok(NEGATIVE_SUFFIX) => crate::string::from_str(&format.negative_suffix()) as CFTypeRef,
+            Ok(MINUS_SIGN) => crate::string::from_str(format.minus_sign()) as CFTypeRef,
+            Ok(PLUS_SIGN) => crate::string::from_str(format.plus_sign()) as CFTypeRef,
+            Ok(PERCENT_SYMBOL) => crate::string::from_str(format.percent_symbol()) as CFTypeRef,
+            Ok(DECIMAL_SEPARATOR) => {
+                crate::string::from_str(format.decimal_separator()) as CFTypeRef
+            }
+            Ok(GROUPING_SEPARATOR) => {
+                crate::string::from_str(format.grouping_separator()) as CFTypeRef
+            }
             _ => std::ptr::null(),
         }
     }
@@ -1906,6 +2214,24 @@ pub mod cf {
         });
     }
 
+    pub(super) unsafe fn copy_date_property(formatter: CFTypeRef, key: CFTypeRef) -> CFTypeRef {
+        // SAFETY: forwarded from Objective-C getters with a live formatter and key.
+        unsafe { CFDateFormatterCopyProperty(formatter, key) }
+    }
+
+    pub(super) fn create_current_calendar() -> CFTypeRef {
+        // SAFETY: pure allocation using the system timezone.
+        unsafe { CFCalendarCopyCurrent() }
+    }
+
+    pub(super) unsafe fn create_calendar_with_identifier(
+        allocator: CFTypeRef,
+        identifier: CFTypeRef,
+    ) -> CFTypeRef {
+        // SAFETY: the caller's obligation.
+        unsafe { CFCalendarCreateWithIdentifier(allocator, identifier) }
+    }
+
     /// `CFTypeRef CFDateFormatterCopyProperty(CFDateFormatterRef,
     /// CFDateFormatterKey)`
     ///
@@ -1983,6 +2309,7 @@ pub mod cf {
                 first_weekday: super::first_weekday(&crate::locale::country_code()),
                 identifier: corefoundation::string::from_bytes(b"gregorian", false),
                 timezone: unsafe { corefoundation::timezone::copy_system() },
+                locale: std::ptr::null(),
             },
         )
     }
@@ -2029,6 +2356,7 @@ pub mod cf {
                 first_weekday: super::first_weekday(&crate::locale::country_code()),
                 identifier: objc::arc::retain(identifier as Id) as CFTypeRef,
                 timezone: unsafe { corefoundation::timezone::copy_system() },
+                locale: std::ptr::null(),
             },
         )
     }
@@ -2324,22 +2652,33 @@ pub mod cf {
     // These two carry a `Key` suffix their symbols do not.
     const MAX_FRACTION_DIGITS: &str = "kCFNumberFormatterMaxFractionDigitsKey";
     const MIN_FRACTION_DIGITS: &str = "kCFNumberFormatterMinFractionDigitsKey";
-    const VERY_SHORT_MONTH_SYMBOLS: &str = "kCFDateFormatterVeryShortMonthSymbols";
-    const VERY_SHORT_STANDALONE_MONTH_SYMBOLS: &str =
+    const POSITIVE_PREFIX: &str = "kCFNumberFormatterPositivePrefix";
+    const POSITIVE_SUFFIX: &str = "kCFNumberFormatterPositiveSuffix";
+    const NEGATIVE_PREFIX: &str = "kCFNumberFormatterNegativePrefix";
+    const NEGATIVE_SUFFIX: &str = "kCFNumberFormatterNegativeSuffix";
+    const MINUS_SIGN: &str = "kCFNumberFormatterMinusSign";
+    const PLUS_SIGN: &str = "kCFNumberFormatterPlusSign";
+    const PERCENT_SYMBOL: &str = "kCFNumberFormatterPercentSymbol";
+    const DECIMAL_SEPARATOR: &str = "kCFNumberFormatterDecimalSeparator";
+    const GROUPING_SEPARATOR: &str = "kCFNumberFormatterGroupingSeparator";
+    pub(super) const VERY_SHORT_MONTH_SYMBOLS: &str = "kCFDateFormatterVeryShortMonthSymbols";
+    pub(super) const VERY_SHORT_STANDALONE_MONTH_SYMBOLS: &str =
         "kCFDateFormatterVeryShortStandaloneMonthSymbols";
-    const VERY_SHORT_WEEKDAY_SYMBOLS: &str = "kCFDateFormatterVeryShortWeekdaySymbols";
-    const VERY_SHORT_STANDALONE_WEEKDAY_SYMBOLS: &str =
+    pub(super) const VERY_SHORT_WEEKDAY_SYMBOLS: &str = "kCFDateFormatterVeryShortWeekdaySymbols";
+    pub(super) const VERY_SHORT_STANDALONE_WEEKDAY_SYMBOLS: &str =
         "kCFDateFormatterVeryShortStandaloneWeekdaySymbols";
-    const MONTH_SYMBOLS: &str = "kCFDateFormatterMonthSymbols";
-    const SHORT_MONTH_SYMBOLS: &str = "kCFDateFormatterShortMonthSymbols";
-    const STANDALONE_MONTH_SYMBOLS: &str = "kCFDateFormatterStandaloneMonthSymbols";
-    const SHORT_STANDALONE_MONTH_SYMBOLS: &str = "kCFDateFormatterShortStandaloneMonthSymbols";
-    const WEEKDAY_SYMBOLS: &str = "kCFDateFormatterWeekdaySymbols";
-    const SHORT_WEEKDAY_SYMBOLS: &str = "kCFDateFormatterShortWeekdaySymbols";
-    const STANDALONE_WEEKDAY_SYMBOLS: &str = "kCFDateFormatterStandaloneWeekdaySymbols";
-    const SHORT_STANDALONE_WEEKDAY_SYMBOLS: &str = "kCFDateFormatterShortStandaloneWeekdaySymbols";
-    const AM_SYMBOL: &str = "kCFDateFormatterAMSymbol";
-    const PM_SYMBOL: &str = "kCFDateFormatterPMSymbol";
+    pub(super) const MONTH_SYMBOLS: &str = "kCFDateFormatterMonthSymbols";
+    pub(super) const SHORT_MONTH_SYMBOLS: &str = "kCFDateFormatterShortMonthSymbols";
+    pub(super) const STANDALONE_MONTH_SYMBOLS: &str = "kCFDateFormatterStandaloneMonthSymbols";
+    pub(super) const SHORT_STANDALONE_MONTH_SYMBOLS: &str =
+        "kCFDateFormatterShortStandaloneMonthSymbols";
+    pub(super) const WEEKDAY_SYMBOLS: &str = "kCFDateFormatterWeekdaySymbols";
+    pub(super) const SHORT_WEEKDAY_SYMBOLS: &str = "kCFDateFormatterShortWeekdaySymbols";
+    pub(super) const STANDALONE_WEEKDAY_SYMBOLS: &str = "kCFDateFormatterStandaloneWeekdaySymbols";
+    pub(super) const SHORT_STANDALONE_WEEKDAY_SYMBOLS: &str =
+        "kCFDateFormatterShortStandaloneWeekdaySymbols";
+    pub(super) const AM_SYMBOL: &str = "kCFDateFormatterAMSymbol";
+    pub(super) const PM_SYMBOL: &str = "kCFDateFormatterPMSymbol";
 
     /// The property-key globals, as `(Mach-O name, value)`.
     ///
@@ -2351,6 +2690,15 @@ pub mod cf {
         ("_kCFNumberFormatterGroupingSize", GROUPING_SIZE),
         ("_kCFNumberFormatterMaxFractionDigits", MAX_FRACTION_DIGITS),
         ("_kCFNumberFormatterMinFractionDigits", MIN_FRACTION_DIGITS),
+        ("_kCFNumberFormatterPositivePrefix", POSITIVE_PREFIX),
+        ("_kCFNumberFormatterPositiveSuffix", POSITIVE_SUFFIX),
+        ("_kCFNumberFormatterNegativePrefix", NEGATIVE_PREFIX),
+        ("_kCFNumberFormatterNegativeSuffix", NEGATIVE_SUFFIX),
+        ("_kCFNumberFormatterMinusSign", MINUS_SIGN),
+        ("_kCFNumberFormatterPlusSign", PLUS_SIGN),
+        ("_kCFNumberFormatterPercentSymbol", PERCENT_SYMBOL),
+        ("_kCFNumberFormatterDecimalSeparator", DECIMAL_SEPARATOR),
+        ("_kCFNumberFormatterGroupingSeparator", GROUPING_SEPARATOR),
         (
             "_kCFDateFormatterVeryShortMonthSymbols",
             VERY_SHORT_MONTH_SYMBOLS,
@@ -2543,5 +2891,111 @@ mod tests {
         assert_eq!(first_weekday("DE"), 2);
         assert_eq!(first_weekday("FR"), 2);
         assert_eq!(first_weekday("JP"), 1);
+    }
+
+    #[test]
+    fn number_formatter_affixes_follow_style_defaults_and_custom_overrides() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSNumberFormatter").expect("NSNumberFormatter");
+        let raw = objc::object::create_instance(class, 0);
+        // SAFETY: selectors installed on `NSNumberFormatter` above.
+        unsafe {
+            let send_id: unsafe extern "C" fn(Id, objc::sel::Sel) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let send_set_id: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
+                std::mem::transmute(objc::msg::entry());
+            let send_set_usize: unsafe extern "C" fn(Id, objc::sel::Sel, usize) =
+                std::mem::transmute(objc::msg::entry());
+            let send_set_bool: unsafe extern "C" fn(Id, objc::sel::Sel, u8) =
+                std::mem::transmute(objc::msg::entry());
+            let send_fmt: unsafe extern "C" fn(Id, objc::sel::Sel, Id) -> Id =
+                std::mem::transmute(objc::msg::entry());
+
+            let fmt = send_id(raw, objc::sel::get("init"));
+            send_set_usize(
+                fmt,
+                objc::sel::get("setNumberStyle:"),
+                number_style::DECIMAL as usize,
+            );
+            send_set_bool(fmt, objc::sel::get("setUsesGroupingSeparator:"), 0);
+
+            // Blink's `LocaleMac::InitializeNumberizerData` contract.
+            let sample = corefoundation::collections::new_number(
+                corefoundation::collections::Number::Float(9_876_543_210.0),
+            ) as Id;
+            let digits = send_fmt(fmt, objc::sel::get("stringFromNumber:"), sample);
+            assert_eq!(crate::string::bytes(digits), b"9876543210");
+            assert_eq!(
+                crate::string::bytes(send_id(fmt, objc::sel::get("positivePrefix"))),
+                b""
+            );
+            assert_eq!(
+                crate::string::bytes(send_id(fmt, objc::sel::get("positiveSuffix"))),
+                b""
+            );
+            assert_eq!(
+                crate::string::bytes(send_id(fmt, objc::sel::get("negativePrefix"))),
+                b"-"
+            );
+            assert_eq!(
+                crate::string::bytes(send_id(fmt, objc::sel::get("negativeSuffix"))),
+                b""
+            );
+            objc::arc::release(sample);
+
+            send_set_usize(
+                fmt,
+                objc::sel::get("setNumberStyle:"),
+                number_style::PERCENT as usize,
+            );
+            assert_eq!(
+                crate::string::bytes(send_id(fmt, objc::sel::get("positiveSuffix"))),
+                b"%"
+            );
+            assert_eq!(
+                crate::string::bytes(send_id(fmt, objc::sel::get("negativePrefix"))),
+                b"-"
+            );
+            assert_eq!(
+                crate::string::bytes(send_id(fmt, objc::sel::get("negativeSuffix"))),
+                b"%"
+            );
+
+            send_set_usize(
+                fmt,
+                objc::sel::get("setNumberStyle:"),
+                number_style::CURRENCY_ACCOUNTING as usize,
+            );
+            assert_eq!(
+                crate::string::bytes(send_id(fmt, objc::sel::get("positivePrefix"))),
+                b"$"
+            );
+            assert_eq!(
+                crate::string::bytes(send_id(fmt, objc::sel::get("negativePrefix"))),
+                b"($"
+            );
+            assert_eq!(
+                crate::string::bytes(send_id(fmt, objc::sel::get("negativeSuffix"))),
+                b")"
+            );
+
+            send_set_usize(
+                fmt,
+                objc::sel::get("setNumberStyle:"),
+                number_style::DECIMAL as usize,
+            );
+            let plus = crate::string::from_str("+");
+            send_set_id(fmt, objc::sel::get("setPositivePrefix:"), plus);
+            objc::arc::release(plus);
+            let pos = corefoundation::collections::new_number(
+                corefoundation::collections::Number::Integer(42),
+            ) as Id;
+            assert_eq!(
+                crate::string::bytes(send_fmt(fmt, objc::sel::get("stringFromNumber:"), pos)),
+                b"+42"
+            );
+            objc::arc::release(pos);
+            objc::arc::release(fmt);
+        }
     }
 }

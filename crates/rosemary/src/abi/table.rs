@@ -510,8 +510,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFArrayCreateMutable", P, P, I64, P),
     sig!("CFArrayCreateCopy", P, P, P),
     sig!("CFArrayInsertValueAtIndex", V, P, I64, P),
-    sig!("CFArrayRemoveValueAtIndex", V, P, I64),
-    sig!("CFArrayRemoveAllValues", V, P),
+    rsig!("CFArrayRemoveValueAtIndex", V, P, I64),
+    rsig!("CFArrayRemoveAllValues", V, P),
     sig!("CFArrayExchangeValuesAtIndices", V, P, I64, I64),
     cbsig!([3], "CFArraySortValues", V, P, I64, I64, P, P),
     sig!("CFArrayGetCount", I64, P),
@@ -522,6 +522,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // so `CFBundleCopyExecutableURL(CFBundleGetMainBundle())` names a path
     // inside the mirror rather than `rosemary`'s.
     sig!("CFBundleCopyExecutableURL", P, P),
+    sig!("CFBundleCopyAuxiliaryExecutableURL", P, P, P),
     sig!("CFBundleCopyPrivateFrameworksURL", P, P),
     sig!("CFBundleCopyBundleLocalizations", P, P),
     sig!("CFBundleCopyPreferredLocalizationsFromArray", P, P),
@@ -531,6 +532,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // CFStringRef type, CFStringRef subDirName)` - three `CFStringRef`s, any of
     // which may be null.
     sig!("CFBundleCopyResourceURL", P, P, P, P, P),
+    sig!("CFBundleCopyResourceURLForLocalization", P, P, P, P, P, P),
     sig!("CFBundleCopyLocalizedString", P, P, P, P, P),
     sig!("CFBundleCopyBundleURL", P, P),
     sig!("CFBundleCreate", P, P, P),
@@ -550,6 +552,14 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // process-wide constant. A guest branching on `CFGetTypeID(x) ==
     // CFStringGetTypeID()` works only while both come from the host's own.
     sig!("CFBagGetTypeID", U64),
+    sig!("CFBagCreateMutable", P, P, I64, P),
+    rsig!("CFBagAddValue", V, P, P),
+    rsig!("CFBagRemoveValue", V, P, P),
+    rsig!("CFBagRemoveAllValues", V, P),
+    sig!("CFBagGetCount", I64, P),
+    rsig!("CFBagGetCountOfValue", I64, P, P),
+    rsig!("CFBagGetValue", P, P, P),
+    sig!("CFBagGetValues", V, P, P),
     sig!("CFBooleanGetTypeID", U64),
     sig!("CFDateGetTypeID", U64),
     sig!("CFNullGetTypeID", U64),
@@ -569,6 +579,10 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFURLResourceIsReachable", BOOL, P, P),
     sig!("CFURLCheckResourceIsReachable", BOOL, P, P),
     sig!("CFRunLoopTimerGetContext", V, P, P),
+    sig!("CFRunLoopTimerGetTolerance", F64, P),
+    sig!("CFRunLoopTimerSetTolerance", V, P, F64),
+    sig!("CFRunLoopTimerGetInterval", F64, P),
+    sig!("CFRunLoopTimerSetNextFireDate", V, P, F64),
     sig!("CFURLCreateBookmarkData", P, P, P, U64, P, P, P),
     sig!(
         "CFURLCreateByResolvingBookmarkData",
@@ -609,7 +623,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     cbsig!([1], "CFDictionaryApplyFunction", V, P, P, P),
     sig!("CFDictionaryContainsKey", BOOL, P, P),
     sig!("CFDictionaryGetCount", I64, P),
-    sig!("CFDictionaryCreate", P, P, P, P, I64, P, P),
+    rsig!("CFDictionaryCreate", P, P, P, P, I64, P, P),
     sig!("CFDictionaryCreateMutable", P, P, I64, P, P),
     sig!("CFDictionaryCreateCopy", P, P, P),
     sig!("CFDictionaryCreateMutableCopy", P, P, I64, P),
@@ -617,7 +631,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFDictionaryGetTypeID", U64),
     sig!("CFDictionaryGetValue", P, P, P),
     sig!("CFDictionaryGetValueIfPresent", BOOL, P, P, P),
-    sig!("CFDictionarySetValue", V, P, P, P),
+    rsig!("CFDictionarySetValue", V, P, P, P),
     sig!("CFEqual", BOOL, P, P),
     sig!("CFGetTypeID", U64, P),
     sig!("CFHTTPAuthenticationCopyMethod", P, P),
@@ -637,7 +651,14 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFHash", U64, P),
     sig!("CFLocaleCopyCurrent", P),
     sig!("CFLocaleCopyAvailableLocaleIdentifiers", P),
+    sig!(
+        "CFLocaleCreateCanonicalLanguageIdentifierFromString",
+        P,
+        P,
+        P
+    ),
     sig!("CFLocaleGetIdentifier", P, P),
+    sig!("CFLocaleGetLanguageCharacterDirection", I64, P),
     sig!("CFLocaleGetValue", P, P, P),
     sig!("CFNetworkCopySystemProxySettings", P),
     //
@@ -674,6 +695,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // out-parameter, which the guest may pass as null and which the host writes
     // through directly.
     sig!("CFPreferencesCopyAppValue", P, P, P),
+    sig!("CFPropertyListCreateDeepCopy", P, P, P, U64),
     sig!("CFPropertyListCreateWithData", P, P, P, U64, P, P),
     // `CFPropertyListCreateData(allocator, list, CFPropertyListFormat,
     // CFOptionFlags, CFErrorRef *)`.
@@ -695,22 +717,31 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // conventionally leaves null.
     cbsig!([2], "CFReadStreamSetClient", U8, P, U64, P, P),
     sig!("CFReadStreamSetProperty", U8, P, P, P),
-    sig!("CFRelease", V, P),
+    rsig!("CFRelease", V, P),
     sig!("CFRetain", P, P),
+    sig!("CFGetRetainCount", I64, P),
+    sig!("CFPreferencesSetValue", V, P, P, P, P, P),
     sig!("CFLocaleGetSystem", P),
     sig!("CFRunLoopAddObserver", V, P, P, P),
     sig!("CFRunLoopRemoveObserver", V, P, P, P),
-    sig!("CFRunLoopObserverInvalidate", V, P),
+    rsig!("CFRunLoopObserverInvalidate", V, P),
     sig!("CFRunLoopAddSource", V, P, P, P),
     sig!("CFRunLoopGetCurrent", P),
     sig!("CFRunLoopGetMain", P),
+    rsig!("_CFRunLoopGet2", P, P),
+    sig!("_CFRunLoopIsCurrent", U8, P),
+    sig!("_CFRunLoopFinished", U8, P, P),
+    cbsig!([4], "CFRunLoopObserverCreate", P, P, U64, U8, I64, P, P),
+    sig!("CFRunLoopObserverGetContext", V, P, P),
+    sig!("CFRunLoopObserverIsValid", U8, P),
+    sig!("CFRunLoopObserverGetOrder", I64, P),
     sig!("CFRunLoopGetNextTimerFireDate", F64, P, P),
     // `void CFRunLoopRun(void)` - no parameters.
-    sig!("CFRunLoopRun", V),
+    rsig!("CFRunLoopRun", V),
     // `CFTimeInterval` is a `double`, so this is the first entry in the table
     // whose second argument is floating-point while its first and third are not
     // - exactly the shape the two independent register counters exist for.
-    sig!("CFRunLoopRunInMode", I32, P, F64, U8),
+    rsig!("CFRunLoopRunInMode", I32, P, F64, U8),
     sig!("CFRunLoopSourceSignal", V, P),
     sig!("CFRunLoopSourceInvalidate", V, P),
     sig!("CFRunLoopSourceIsValid", U8, P),
@@ -766,8 +797,6 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFSetContainsValue", BOOL, P, P),
     sig!("CFSetGetValue", P, P, P),
     sig!("CFCharacterSetCreateBitmapRepresentation", P, P, P),
-    sig!("CFRunLoopTimerGetTolerance", F64, P),
-    sig!("CFRunLoopTimerSetTolerance", V, P, F64),
     sig!("CFStringAppendCharacters", V, P, P, I64),
     // `CFComparisonResult` is a `CFIndex`, so a signed doubleword, and
     // `CFStringCompareFlags` is a `CFOptionFlags` - both 64-bit on LP64.
@@ -783,7 +812,6 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFStringFindWithOptions", BOOL, P, P, I64, I64, U64, P),
     sig!("CFStringConvertEncodingToIANACharSetName", P, U32),
     sig!("CFStringConvertEncodingToNSStringEncoding", U64, U32),
-    sig!("CFPropertyListCreateDeepCopy", P, P, P, U64),
     sig!("CFBundleCopyInfoDictionaryInDirectory", P, P),
     sig!("CFBundleIsArchitectureLoadable", U8, I32),
     sig!("CFStringConvertIANACharSetNameToEncoding", U32, P),
