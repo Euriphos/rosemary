@@ -360,6 +360,13 @@ pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut libc::DIR {
         crate::errno::set(libc::EFAULT);
         return std::ptr::null_mut();
     }
+    if !crate::sandbox::permit_path(
+        crate::sandbox::operation::FILE_READ_DATA,
+        unsafe { CStr::from_ptr(path) },
+        None,
+    ) {
+        return std::ptr::null_mut();
+    }
     let host = prefix::ns::to_host(unsafe { CStr::from_ptr(path) });
     // SAFETY: a NUL-terminated path.
     let mut dir = unsafe { libc::opendir(host.as_ptr()) };

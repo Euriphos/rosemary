@@ -55,6 +55,8 @@ pub mod errno;
 pub mod exe;
 pub mod exit;
 pub mod fcntl;
+#[cfg(not(target_os = "macos"))]
+pub mod fdio;
 #[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
 pub mod fenv;
 pub mod filesec;
@@ -81,6 +83,7 @@ pub mod libproc;
 pub mod locale;
 pub mod mach;
 pub mod malloc;
+pub mod matchers;
 pub mod math;
 pub mod modes;
 pub mod net;
@@ -99,6 +102,7 @@ pub mod random;
 pub mod regex;
 pub mod rlimit;
 pub mod rosemary;
+pub mod sandbox;
 pub mod sched;
 pub mod select;
 pub mod shm;
@@ -416,6 +420,7 @@ static NONPORTABLE_MODULES: &[exports::Module] = &[
     termios::MODULE,
     sched::MODULE,
     random::MODULE,
+    fdio::MODULE,
     ioctl::MODULE,
     ulock::MODULE,
     data::MODULE,
@@ -433,6 +438,7 @@ static NONPORTABLE_MODULES: &[exports::Module] = &[
     syslog::MODULE,
     asl::MODULE,
     notify::MODULE,
+    sandbox::public::MODULE,
     #[cfg(target_arch = "x86_64")]
     fenv::MODULE,
     acl::MODULE,

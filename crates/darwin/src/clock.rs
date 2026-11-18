@@ -1,8 +1,8 @@
 #![cfg_attr(target_os = "macos", allow(dead_code))]
 
-use std::ffi::c_char;
 use std::ffi::c_int;
 use std::ffi::c_void;
+use std::ffi::{CStr, c_char};
 
 use crate::translation::DarwinTranslation;
 
@@ -103,6 +103,15 @@ unsafe fn timevals(times: *const Timeval) -> Option<[libc::timeval; 2]> {
 }
 
 unsafe extern "C" fn utimes(path: *const c_char, times: *const Timeval) -> i32 {
+    if !path.is_null()
+        && !crate::sandbox::permit_path(
+            crate::sandbox::operation::FILE_WRITE_TIMES,
+            unsafe { CStr::from_ptr(path) },
+            None,
+        )
+    {
+        return -1;
+    }
     let host = unsafe { timevals(times) };
     let times = host.as_ref().map_or(core::ptr::null(), |v| v.as_ptr());
     // The path is the guest's; see [`crate::fs`] for why it is translated.
@@ -112,10 +121,22 @@ unsafe extern "C" fn utimes(path: *const c_char, times: *const Timeval) -> i32 {
     })
 }
 unsafe extern "C" fn futimes(fd: i32, times: *const Timeval) -> i32 {
+    if !crate::sandbox::permit_fd(crate::sandbox::operation::FILE_WRITE_TIMES, fd) {
+        return -1;
+    }
     let host = unsafe { timevals(times) };
     unsafe { libc::futimes(fd, host.as_ref().map_or(core::ptr::null(), |v| v.as_ptr())) }
 }
 unsafe extern "C" fn lutimes(path: *const c_char, times: *const Timeval) -> i32 {
+    if !path.is_null()
+        && !crate::sandbox::permit_path(
+            crate::sandbox::operation::FILE_WRITE_TIMES,
+            unsafe { CStr::from_ptr(path) },
+            None,
+        )
+    {
+        return -1;
+    }
     let host = unsafe { timevals(times) };
     let times = host.as_ref().map_or(core::ptr::null(), |v| v.as_ptr());
     crate::stat::with_fallback(path, |path| {
@@ -175,6 +196,16 @@ unsafe extern "C" fn utimensat(
     } else {
         0
     };
+    if !path.is_null()
+        && !crate::sandbox::permit_path_at(
+            crate::sandbox::operation::FILE_WRITE_TIMES,
+            dirfd,
+            unsafe { CStr::from_ptr(path) },
+            None,
+        )
+    {
+        return -1;
+    }
     let dirfd = match dirfd {
         crate::stat::DARWIN_AT_FDCWD => libc::AT_FDCWD,
         fd => fd,
@@ -218,6 +249,9 @@ pub fn set_modified(path: &std::ffi::CStr, time: crate::stat::Timespec) -> std::
 ///
 /// `times` is null or two readable timespecs.
 unsafe extern "C" fn futimens(fd: c_int, times: *const crate::stat::Timespec) -> i32 {
+    if !crate::sandbox::permit_fd(crate::sandbox::operation::FILE_WRITE_TIMES, fd) {
+        return -1;
+    }
     let host = unsafe { timespecs(times) };
     unsafe { libc::futimens(fd, host.as_ref().map_or(core::ptr::null(), |v| v.as_ptr())) }
 }
@@ -225,6 +259,15 @@ unsafe extern "C" fn futimens(fd: c_int, times: *const crate::stat::Timespec) ->
 /// `int utime(const char *, const struct utimbuf *)`. Both `time_t` fields have
 /// the same layout on Darwin and this host; only the path needs translating.
 unsafe extern "C" fn utime(path: *const c_char, times: *const libc::utimbuf) -> i32 {
+    if !path.is_null()
+        && !crate::sandbox::permit_path(
+            crate::sandbox::operation::FILE_WRITE_TIMES,
+            unsafe { CStr::from_ptr(path) },
+            None,
+        )
+    {
+        return -1;
+    }
     crate::stat::with_fallback(path, |path| {
         // SAFETY: a translated path, and the caller's `utimbuf` or null.
         let rc = unsafe { libc::utime(path, times) };

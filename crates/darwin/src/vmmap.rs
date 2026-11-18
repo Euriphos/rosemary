@@ -286,6 +286,23 @@ pub unsafe extern "C" fn mmap(
     fd: i32,
     off: i64,
 ) -> *mut c_void {
+    if !is_anonymous(flags) {
+        for (requested, operation) in [
+            (darwin::PROT_READ, crate::sandbox::operation::FILE_READ_DATA),
+            (
+                darwin::PROT_WRITE,
+                crate::sandbox::operation::FILE_WRITE_DATA,
+            ),
+            (
+                darwin::PROT_EXEC,
+                crate::sandbox::operation::FILE_MAP_EXECUTABLE,
+            ),
+        ] {
+            if prot & requested != 0 && !crate::sandbox::permit_fd(operation, fd) {
+                return libc::MAP_FAILED;
+            }
+        }
+    }
     // SAFETY: the caller's own arguments, with the protection and flags
     // rewritten into this host's spelling of the same request.
     let map = || unsafe {

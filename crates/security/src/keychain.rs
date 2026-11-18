@@ -6,6 +6,8 @@ use std::sync::Mutex;
 
 use corefoundation::base::CFTypeRef;
 
+pub mod callbacks;
+
 /// `OSStatus`, in the two values these calls answer with.
 type OSStatus = i32;
 const SUCCESS: OSStatus = 0;
@@ -307,6 +309,8 @@ exports::exports! {
         "SecItemCopyMatching" => SecItemCopyMatching,
         "SecItemDelete" => SecItemDelete,
         "SecItemUpdate" => SecItemUpdate,
+        "SecKeychainAddCallback" => callbacks::SecKeychainAddCallback,
+        "SecKeychainRemoveCallback" => callbacks::SecKeychainRemoveCallback,
     }
 }
 

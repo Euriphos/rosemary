@@ -559,6 +559,11 @@ fn as_argv(strings: &[CString]) -> Vec<*const c_char> {
     raw
 }
 
+fn sandbox_may_exec(path: &CStr) -> bool {
+    crate::sandbox::permit_path(crate::sandbox::operation::PROCESS_EXEC, path, None)
+        && crate::sandbox::permit_path(crate::sandbox::operation::FILE_READ_DATA, path, None)
+}
+
 /// `int execve(const char *path, char *const argv[], char *const envp[])`.
 ///
 /// # Safety
@@ -574,6 +579,9 @@ pub unsafe extern "C" fn execve(
         return -1;
     }
     let (given, arguments) = unsafe { (CStr::from_ptr(path), argv_of(argv)) };
+    if !sandbox_may_exec(given) {
+        return -1;
+    }
     let plan = launch(given, &arguments);
     let raw = plan.argv.as_deref().map(as_argv);
     let argv = raw.as_ref().map_or(argv, |raw| raw.as_ptr());
@@ -951,6 +959,9 @@ pub unsafe extern "C" fn posix_spawn(
         return libc::EFAULT;
     }
     let (given, arguments) = unsafe { (CStr::from_ptr(path), argv_of(argv)) };
+    if !sandbox_may_exec(given) {
+        return libc::EPERM;
+    }
     // SAFETY: both are null or this module's own objects.
     let (actions, attributes) = unsafe {
         (

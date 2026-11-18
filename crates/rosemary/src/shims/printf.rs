@@ -840,6 +840,16 @@ pub fn malloc_printf(
     Ok(())
 }
 
+/// `void abort_report_np(const char *format, ...)`.
+pub fn abort_report_np(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    let reason = format_from(symbol, ctx, &*mem, ctx.rdi, 1)?;
+    darwin::bsd::posix::abort_with_reason(reason)
+}
+
 /// `int fprintf(FILE *stream, const char *fmt, ...)`
 pub fn fprintf(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
     let out = format_from(symbol, ctx, &*mem, ctx.rsi, 2)?;

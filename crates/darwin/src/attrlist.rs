@@ -377,6 +377,13 @@ pub unsafe extern "C" fn getattrlist(
         crate::errno::set(libc::EFAULT);
         return -1;
     }
+    if !crate::sandbox::permit_path(
+        crate::sandbox::operation::FILE_READ_METADATA,
+        unsafe { CStr::from_ptr(path) },
+        None,
+    ) {
+        return -1;
+    }
     let list = unsafe { list.read_unaligned() };
     if let Err(errno) = check(&list, options, false) {
         crate::errno::set(errno);
@@ -516,6 +523,9 @@ pub unsafe extern "C" fn fgetattrlist(
         crate::errno::set(libc::EFAULT);
         return -1;
     }
+    if !crate::sandbox::permit_fd(crate::sandbox::operation::FILE_READ_METADATA, fd) {
+        return -1;
+    }
     let list = unsafe { list.read_unaligned() };
     if let Err(errno) = check(&list, options, false) {
         crate::errno::set(errno);
@@ -623,6 +633,11 @@ pub unsafe extern "C" fn getattrlistbulk(
 ) -> c_int {
     if list.is_null() || buf.is_null() {
         crate::errno::set(libc::EFAULT);
+        return -1;
+    }
+    if !crate::sandbox::permit_fd(crate::sandbox::operation::FILE_READ_DATA, fd)
+        || !crate::sandbox::permit_fd(crate::sandbox::operation::FILE_READ_METADATA, fd)
+    {
         return -1;
     }
     let list = unsafe { list.read_unaligned() };
@@ -966,6 +981,20 @@ impl Target {
     /// Finder info, as `setattrlist_setfinderinfo` writes it: an extended
     /// attribute, which thirty-two zero bytes remove.
     fn set_finder_info(self, info: &[u8; 32]) -> c_int {
+        let permitted = match self {
+            Target::Path(path, _) if !path.is_null() => crate::sandbox::permit_path(
+                crate::sandbox::operation::FILE_WRITE_XATTR,
+                unsafe { CStr::from_ptr(path) },
+                None,
+            ),
+            Target::Path(_, _) => true,
+            Target::Fd(fd) => {
+                crate::sandbox::permit_fd(crate::sandbox::operation::FILE_WRITE_XATTR, fd)
+            }
+        };
+        if !permitted {
+            return -1;
+        }
         let value = (info != &[0; 32]).then_some(&info[..]);
         // Nothing to remove is the state asked for.
         let removed_nothing =
@@ -1004,6 +1033,20 @@ impl Target {
     }
 
     fn set_mode(self, mode: u32) -> c_int {
+        let permitted = match self {
+            Target::Path(path, _) if !path.is_null() => crate::sandbox::permit_path(
+                crate::sandbox::operation::FILE_WRITE_MODE,
+                unsafe { CStr::from_ptr(path) },
+                None,
+            ),
+            Target::Path(_, _) => true,
+            Target::Fd(fd) => {
+                crate::sandbox::permit_fd(crate::sandbox::operation::FILE_WRITE_MODE, fd)
+            }
+        };
+        if !permitted {
+            return -1;
+        }
         let mode = (mode & 0o7777) as libc::mode_t;
         match self {
             // SAFETY: the guest's path, as `chmod` takes it.
@@ -1036,6 +1079,20 @@ impl Target {
         modified: Option<libc::timespec>,
         accessed: Option<libc::timespec>,
     ) -> c_int {
+        let permitted = match self {
+            Target::Path(path, _) if !path.is_null() => crate::sandbox::permit_path(
+                crate::sandbox::operation::FILE_WRITE_TIMES,
+                unsafe { CStr::from_ptr(path) },
+                None,
+            ),
+            Target::Path(_, _) => true,
+            Target::Fd(fd) => {
+                crate::sandbox::permit_fd(crate::sandbox::operation::FILE_WRITE_TIMES, fd)
+            }
+        };
+        if !permitted {
+            return -1;
+        }
         let omit = libc::timespec {
             tv_sec: 0,
             tv_nsec: libc::UTIME_OMIT,

@@ -662,6 +662,12 @@ extern "C" fn report(signal: i32, info: *mut libc::siginfo_t, context: *mut libc
     stage(0);
     out.str("rosemary: fault: ");
     out.str(signal_name(signal));
+    if signal == libc::SIGABRT
+        && let Some(reason) = darwin::bsd::posix::abort_reason()
+    {
+        out.str(": ");
+        out.bytes(reason);
+    }
 
     // SAFETY: the kernel passes a live `siginfo_t` for the duration of the
     // handler; `si_addr` is the faulting address for both signals handled here.

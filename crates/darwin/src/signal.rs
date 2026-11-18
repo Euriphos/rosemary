@@ -1273,6 +1273,11 @@ pub mod entry {
     }
 
     pub extern "C" fn raise_(signum: c_int) -> c_int {
+        if !crate::sandbox::permit(
+            crate::sandbox::PolicyQuery::new(crate::sandbox::operation::SIGNAL).target_self(),
+        ) {
+            return -1;
+        }
         match signal_to_host(signum) {
             // SAFETY: a signal this host has.
             Some(host) => unsafe { libc::raise(host) },
@@ -1282,6 +1287,13 @@ pub mod entry {
 
     /// Signal zero is the existence probe, not a number to translate.
     pub extern "C" fn kill_(pid: c_int, signum: c_int) -> c_int {
+        let mut query = crate::sandbox::PolicyQuery::new(crate::sandbox::operation::SIGNAL);
+        if pid == crate::process::getpid() {
+            query = query.target_self();
+        }
+        if !crate::sandbox::permit(query) {
+            return -1;
+        }
         let host = match signum {
             0 => 0,
             _ => match signal_to_host(signum) {
@@ -1300,6 +1312,11 @@ pub mod entry {
     }
 
     pub extern "C" fn killpg_(pgrp: c_int, signum: c_int) -> c_int {
+        if !crate::sandbox::permit(crate::sandbox::PolicyQuery::new(
+            crate::sandbox::operation::SIGNAL,
+        )) {
+            return -1;
+        }
         let host = match signum {
             0 => 0,
             _ => match signal_to_host(signum) {

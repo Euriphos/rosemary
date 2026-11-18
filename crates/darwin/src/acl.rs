@@ -152,33 +152,8 @@ pub extern "C" fn acl_set_fd(_fd: c_int, _acl: *mut c_void) -> c_int {
     not_an_acl()
 }
 
-/// `int mbr_identifier_translate(int id_type, const void *identifier,
-/// size_t identifier_size, int target_type, void **result, int *rec_type)`
-///
-/// Returns an error number rather than setting `errno`. There is no directory
-/// service behind this host's users to translate through, so every identifier
-/// is one it has no record of.
-pub extern "C" fn mbr_identifier_translate(
-    _id_type: c_int,
-    _identifier: *const c_void,
-    _identifier_size: usize,
-    _target_type: c_int,
-    _result: *mut *mut c_void,
-    _rec_type: *mut c_int,
-) -> c_int {
-    libc::ENOENT
-}
-
-/// `int mbr_uid_to_uuid(uid_t, uuid_t)`, which is [`mbr_identifier_translate`]
-/// from a uid, and so has no record either.
-pub extern "C" fn mbr_uid_to_uuid(_uid: u32, _uuid: *mut u8) -> c_int {
-    libc::ENOENT
-}
-
-/// `int mbr_gid_to_uuid(gid_t, uuid_t)`, as [`mbr_uid_to_uuid`].
-pub extern "C" fn mbr_gid_to_uuid(_gid: u32, _uuid: *mut u8) -> c_int {
-    libc::ENOENT
-}
+mod membership;
+pub use membership::{mbr_gid_to_uuid, mbr_identifier_translate, mbr_uid_to_uuid, mbr_uuid_to_id};
 
 exports::exports! {
     functions {
@@ -209,6 +184,7 @@ exports::exports! {
         "mbr_identifier_translate" => mbr_identifier_translate,
         "mbr_uid_to_uuid" => mbr_uid_to_uuid,
         "mbr_gid_to_uuid" => mbr_gid_to_uuid,
+        "mbr_uuid_to_id" => mbr_uuid_to_id,
     }
 }
 

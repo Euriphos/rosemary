@@ -1,7 +1,48 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::sync::atomic::{AtomicPtr, Ordering};
 
-extern "C" fn abort_report_np(_: *const c_char) -> ! {
-    todo!()
+/// The process-lifetime reason `abort_report_np` records for CrashReporter.
+/// Its shared address and length are published together.
+static ABORT_REASON: AtomicPtr<&'static [u8]> = AtomicPtr::new(std::ptr::null_mut());
+
+fn record_abort_reason(reason: &'static [u8]) {
+    ABORT_REASON.store(Box::into_raw(Box::new(reason)), Ordering::Release);
+}
+
+/// The current `abort_report_np` reason, safe to read from the SIGABRT handler.
+pub fn abort_reason() -> Option<&'static [u8]> {
+    // SAFETY: every published record is immutable and stays live until exit.
+    unsafe { ABORT_REASON.load(Ordering::Acquire).as_ref().copied() }
+}
+
+/// Record an already-rendered guest reason and terminate as Darwin does.
+pub fn abort_with_reason(reason: Vec<u8>) -> ! {
+    record_abort_reason(Box::leak(reason.into_boxed_slice()));
+    std::process::abort()
+}
+
+/// `void abort_report_np(const char *format, ...)`.
+///
+/// # Safety
+///
+/// `format` is a NUL-terminated printf format and the variadic tail matches it.
+unsafe extern "C" fn abort_report_np(format: *const c_char, args: ...) -> ! {
+    let mut rendered = std::ptr::null_mut();
+    // SAFETY: the caller's format and matching argument list.
+    let written = unsafe { crate::sprintf::rosemary_vasprintf(&raw mut rendered, format, args) };
+    if written >= 0 && !rendered.is_null() {
+        // SAFETY: vasprintf initialized these bytes and we leave them allocated.
+        record_abort_reason(unsafe {
+            std::slice::from_raw_parts(rendered.cast(), written as usize)
+        });
+    } else if !format.is_null() {
+        // Apple's allocation-failure path keeps the original format pointer.
+        // SAFETY: abort terminates the process without returning to the caller.
+        record_abort_reason(unsafe { CStr::from_ptr(format) }.to_bytes());
+    } else {
+        record_abort_reason(b"abort_report_np called with a null format");
+    }
+    std::process::abort()
 }
 
 unsafe extern "C" {
@@ -329,43 +370,7 @@ pub unsafe extern "C" fn sigsetjmp(_env: *mut c_void, _savemask: c_int) -> c_int
     core::arch::naked_asm!("b {}", sym __sigsetjmp);
 }
 
-/// `CS_OPS_STATUS`: the code-signing flags word.
-pub const CS_OPS_STATUS: u32 = 0;
-
-/// `int csops(pid_t, unsigned int ops, void *useraddr, size_t usersize)`
-///
-/// Only `CS_OPS_STATUS` of this process, answered with no flags: nothing here
-/// is code-signed, and a Mac reports an unsigned process the same way. Apple's
-/// bash asks to learn whether it runs under the installer's restrictions.
-///
-/// FIXME (ACCURACY): No real code signing, this always reports success!
-///
-/// # Safety
-///
-/// `useraddr` is writable for `usersize` bytes.
-pub unsafe extern "C" fn csops(
-    pid: libc::pid_t,
-    ops: u32,
-    useraddr: *mut c_void,
-    usersize: usize,
-) -> c_int {
-    if pid != 0 && pid != crate::process::host_self() {
-        crate::errno::set(libc::ESRCH);
-        return -1;
-    }
-    if ops != CS_OPS_STATUS {
-        crate::errno::set(libc::ENOTSUP);
-        return -1;
-    }
-    // The kernel's own check: the flags word and nothing else.
-    if useraddr.is_null() || usersize != size_of::<u32>() {
-        crate::errno::set(libc::EINVAL);
-        return -1;
-    }
-    // SAFETY: the caller's obligation, checked to be four bytes.
-    unsafe { useraddr.cast::<u32>().write_unaligned(0) };
-    0
-}
+pub use super::codesign::{CS_OPS_STATUS, csops, csops_audittoken};
 
 /// `int __mac_syscall(const char *policy, int call, void *arg)`
 ///
@@ -409,6 +414,7 @@ exports::exports! {
         #[cfg(any(target_os = "linux", all(target_os = "freebsd", target_arch = "x86_64")))]
         "sigsetjmp" => sigsetjmp,
         "csops" => csops,
+        "csops_audittoken" => csops_audittoken,
         "__mac_syscall" => mac_syscall,
         "_cthread_init" => cthread_init,
         "__keymgr_dwarf2_register_sections" => keymgr_dwarf2_register_sections,
@@ -436,6 +442,28 @@ exports::exports! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abort_reason_is_published_with_its_exact_length() {
+        let reasons = [
+            &b"fatal\0tail"[..],
+            &b"another diagnostic with a longer reason"[..],
+        ];
+        record_abort_reason(reasons[0]);
+        assert_eq!(abort_reason(), Some(reasons[0]));
+        std::thread::scope(|scope| {
+            for reason in reasons {
+                scope.spawn(move || {
+                    for _ in 0..100 {
+                        record_abort_reason(reason);
+                        assert!(
+                            abort_reason().is_some_and(|published| reasons.contains(&published))
+                        );
+                    }
+                });
+            }
+        });
+    }
 
     /// The host's `sigsetjmp` must fit in a buffer the size of Darwin's. Only
     /// the first return is exercised: Rust has no `returns_twice`, so a test

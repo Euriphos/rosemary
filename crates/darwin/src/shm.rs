@@ -60,7 +60,48 @@ unsafe fn host_name(name: *const c_char) -> Option<CString> {
     translated
 }
 
+unsafe fn sandbox_name(name: *const c_char) -> Option<String> {
+    if name.is_null() {
+        return None;
+    }
+    // SAFETY: the public entry point requires a NUL-terminated name. The
+    // returned borrow is used only during that entry point.
+    unsafe { CStr::from_ptr(name) }
+        .to_str()
+        .ok()
+        .map(|name| name.trim_start_matches('/').to_owned())
+}
+
 pub unsafe extern "C" fn shm_open(name: *const c_char, flags: FcntlFlags, mode: u32) -> c_int {
+    let Some(policy_name) = (unsafe { sandbox_name(name) }) else {
+        crate::errno::set(libc::EINVAL);
+        return -1;
+    };
+    let access = flags.0 & oflag::O_ACCMODE;
+    if access != oflag::O_WRONLY
+        && !crate::sandbox::permit(
+            crate::sandbox::PolicyQuery::new(crate::sandbox::operation::IPC_POSIX_SHM_READ_DATA)
+                .text(&policy_name),
+        )
+    {
+        return -1;
+    }
+    if access != oflag::O_RDONLY
+        && !crate::sandbox::permit(
+            crate::sandbox::PolicyQuery::new(crate::sandbox::operation::IPC_POSIX_SHM_WRITE_DATA)
+                .text(&policy_name),
+        )
+    {
+        return -1;
+    }
+    if flags.0 & oflag::O_CREAT != 0
+        && !crate::sandbox::permit(
+            crate::sandbox::PolicyQuery::new(crate::sandbox::operation::IPC_POSIX_SHM_WRITE_CREATE)
+                .text(&policy_name),
+        )
+    {
+        return -1;
+    }
     let Some(name) = (unsafe { host_name(name) }) else {
         return -1;
     };
@@ -80,6 +121,16 @@ pub unsafe extern "C" fn shm_open(name: *const c_char, flags: FcntlFlags, mode: 
 }
 
 pub unsafe extern "C" fn shm_unlink(name: *const c_char) -> c_int {
+    let Some(policy_name) = (unsafe { sandbox_name(name) }) else {
+        crate::errno::set(libc::EINVAL);
+        return -1;
+    };
+    if !crate::sandbox::permit(
+        crate::sandbox::PolicyQuery::new(crate::sandbox::operation::IPC_POSIX_SHM_WRITE_UNLINK)
+            .text(&policy_name),
+    ) {
+        return -1;
+    }
     let Some(name) = (unsafe { host_name(name) }) else {
         return -1;
     };

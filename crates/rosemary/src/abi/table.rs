@@ -221,6 +221,21 @@ const BOOL: T = U8;
 pub static SIGNATURES: &[FunctionAbi] = &[
     cbsig!([3], "mergesort", I32, P, U64, U64, P),
     cbsig!([3], "mergesort_b", I32, P, U64, U64, P),
+    cbsig!([1, 2], "matchInit", I32, P, P, P, P),
+    rsig!("matchFree", V, P),
+    cbsig!([3], "matchUnpack", I32, P, U64, P, P),
+    rsig!("matchCompile", I32, P, P, U64, I32),
+    rsig!("matchPack", I32, P, P, P),
+    rsig!("matchCopy", I32, P, P),
+    rsig!("matchCombine", I32, P, P, P),
+    rsig!("matchExec", I32, P, P, P, P),
+    rsig!("sandbox_create_params", P),
+    rsig!("sandbox_set_param", I32, P, P, P),
+    rsig!("sandbox_free_params", V, P),
+    rsig!("sandbox_free_profile", V, P),
+    rsig!("sandbox_init_with_parameters", I32, P, U64, P, P),
+    sig!("sandbox_check", I32, I32, P, I32),
+    sig!("sandbox_free_error", V, P),
     sig!("dns_configuration_copy", P),
     sig!("dns_configuration_free", V, P),
     sig!("dns_configuration_notify_key", P),
@@ -243,6 +258,9 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("notify_monitor_file", U32, I32, P, I32),
     sig!("notify_get_event", U32, I32, P, P, P),
     sig!("notify_set_options", V, U32),
+    // Context callbacks are callable by address without exporting their names.
+    rsig!("rosemary_match_default_allocate", P, U64, P),
+    rsig!("rosemary_match_default_release", V, P, P),
     // The Steam bridge's one entry point, which the generated
     // `steamclient.dylib` calls for every Steamworks call the guest makes. See
     // [`crate::steam`].
@@ -1818,6 +1836,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("SecCertificateCopyData", P, P),
     sig!("SecCertificateGetData", I32, P, P),
     sig!("SecKeychainItemCopyContent", I32, P, P, P, P, P),
+    cbsig!([0], "SecKeychainAddCallback", I32, P, U32, P),
+    cbsig!([0], "SecKeychainRemoveCallback", I32, P),
     sig!("SecKeychainItemFreeContent", I32, P, P),
     sig!("SecKeychainOpen", I32, P, P),
     sig!("SecKeychainSearchCopyNext", I32, P, P),
@@ -1833,6 +1853,13 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("SecCodeCopyDesignatedRequirement", I32, P, U32, P),
     sig!("SecRequirementCopyString", I32, P, U32, P),
     sig!("SecCopyErrorMessageString", P, I32, P),
+    sig!("SecTaskGetTypeID", U64),
+    sig!("SecTaskCreateFromSelf", P, P),
+    sig!("SecTaskGetCodeSignStatus", U32, P),
+    sig!("SecTaskCopyValueForEntitlement", P, P, P, P),
+    sig!("SecTaskCopyValuesForEntitlements", P, P, P, P),
+    sig!("SecTaskCopySigningIdentifier", P, P, P),
+    sig!("SecTaskCopyTeamIdentifier", P, P, P),
     // CoreMIDI. No device exists, so neither the notify nor the read procedure
     // is ever called and neither needs a callback thunk.
     sig!("MIDIClientCreate", I32, P, P, P, P),
@@ -1855,10 +1882,6 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("SecCodeCheckValidity", I32, P, U32, P),
     sig!("SecStaticCodeCheckValidity", I32, P, U32, P),
     sig!("SecStaticCodeCheckValidityWithErrors", I32, P, U64, P, P),
-    sig!("SecTaskCreateFromSelf", P, P),
-    sig!("SecTaskCopyValueForEntitlement", P, P, P, P),
-    sig!("SecTaskCopySigningIdentifier", P, P, P),
-    sig!("SecTaskGetCodeSignStatus", U32, P),
     //
     // SDL3 asks the current layout for its Unicode key-layout data so it can
     // translate a virtual key code into characters.
@@ -2104,6 +2127,12 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("asinh", F64, F64),
     sig!("asinhf", F32, F32),
     vsig!("asl_log", I32, P, P, I32, P),
+    sig!("asl_open", P, P, P, U32),
+    sig!("asl_new", P, U32),
+    sig!("asl_set", I32, P, P, P),
+    sig!("asl_send", I32, P, P),
+    sig!("asl_free", V, P),
+    sig!("asl_close", V, P),
     vsig!("asprintf", I32, P, P),
     sig!("atan", F64, F64),
     sig!("atan2", F64, F64, F64),
@@ -2502,6 +2531,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `int getattrlistbulk(int, struct attrlist *, void *, size_t, uint64_t)`
     sig!("getattrlistbulk", I32, I32, P, P, U64, U64),
     sig!("csops", I32, I32, U32, P, U64),
+    sig!("csops_audittoken", I32, I32, U32, P, U64, P),
     sig!("__mac_syscall", I32, P, I32, P),
     //
     // `GLenum`, `GLuint` and `GLbitfield` are `unsigned int`, `GLint` and `GLsizei`
@@ -3350,9 +3380,11 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("mbrtowc", U64, P, P, U64, P),
     sig!("mbrlen", U64, P, U64, P),
     sig!("mbsinit", I32, P),
-    sig!("mbr_identifier_translate", I32, I32, P, U64, I32, P, P),
-    sig!("mbr_uid_to_uuid", I32, U32, P),
-    sig!("mbr_gid_to_uuid", I32, U32, P),
+    // Membership lookups allocate through the guest's default malloc zone.
+    rsig!("mbr_identifier_translate", I32, I32, P, U64, I32, P, P),
+    rsig!("mbr_uid_to_uuid", I32, U32, P),
+    rsig!("mbr_gid_to_uuid", I32, U32, P),
+    rsig!("mbr_uuid_to_id", I32, P, P, P),
     sig!("mbrtowc_l", U64, P, P, U64, P, P),
     sig!("mbsnrtowcs_l", U64, P, P, U64, U64, P, P),
     sig!("mbsrtowcs", U64, P, P, U64, P),

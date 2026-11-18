@@ -445,6 +445,15 @@ unsafe extern "C" fn getxattr(
     let Some(host) = (unsafe { checked_name(name, position) }) else {
         return -1;
     };
+    if !path.is_null()
+        && !crate::sandbox::permit_path(
+            crate::sandbox::operation::FILE_READ_XATTR,
+            unsafe { CStr::from_ptr(path) },
+            None,
+        )
+    {
+        return -1;
+    }
     let Some(path) = (unsafe { host_file(path) }) else {
         return -1;
     };
@@ -469,6 +478,9 @@ unsafe extern "C" fn fgetxattr(
     let Some(host) = (unsafe { checked_name(name, position) }) else {
         return -1;
     };
+    if !crate::sandbox::permit_fd(crate::sandbox::operation::FILE_READ_XATTR, fd) {
+        return -1;
+    }
     unsafe { get(File::Fd(fd), &host, value, size, position, options) }
 }
 
@@ -580,6 +592,15 @@ unsafe extern "C" fn setxattr(
     let Some(host) = (unsafe { checked_name(name, position) }) else {
         return -1;
     };
+    if !path.is_null()
+        && !crate::sandbox::permit_path(
+            crate::sandbox::operation::FILE_WRITE_XATTR,
+            unsafe { CStr::from_ptr(path) },
+            None,
+        )
+    {
+        return -1;
+    }
     let Some(path) = (unsafe { host_file(path) }) else {
         return -1;
     };
@@ -604,6 +625,9 @@ unsafe extern "C" fn fsetxattr(
     let Some(host) = (unsafe { checked_name(name, position) }) else {
         return -1;
     };
+    if !crate::sandbox::permit_fd(crate::sandbox::operation::FILE_WRITE_XATTR, fd) {
+        return -1;
+    }
     unsafe { set(File::Fd(fd), &host, value, size, position, options) }
 }
 
@@ -646,6 +670,15 @@ unsafe extern "C" fn removexattr(path: *const c_char, name: *const c_char, optio
         crate::errno::set(libc::EINVAL);
         return -1;
     };
+    if !path.is_null()
+        && !crate::sandbox::permit_path(
+            crate::sandbox::operation::FILE_WRITE_XATTR,
+            unsafe { CStr::from_ptr(path) },
+            None,
+        )
+    {
+        return -1;
+    }
     let Some(path) = (unsafe { host_file(path) }) else {
         return -1;
     };
@@ -664,6 +697,9 @@ unsafe extern "C" fn fremovexattr(fd: libc::c_int, name: *const c_char, _options
         crate::errno::set(libc::EINVAL);
         return -1;
     };
+    if !crate::sandbox::permit_fd(crate::sandbox::operation::FILE_WRITE_XATTR, fd) {
+        return -1;
+    }
     // SAFETY: a descriptor names no memory.
     absent_as_enoattr(unsafe { host::remove(File::Fd(fd), &host) })
 }
@@ -684,6 +720,15 @@ unsafe extern "C" fn listxattr(
     size: usize,
     options: i32,
 ) -> isize {
+    if !path.is_null()
+        && !crate::sandbox::permit_path(
+            crate::sandbox::operation::FILE_READ_XATTR,
+            unsafe { CStr::from_ptr(path) },
+            None,
+        )
+    {
+        return -1;
+    }
     let Some(path) = (unsafe { host_file(path) }) else {
         return -1;
     };
@@ -708,6 +753,9 @@ unsafe extern "C" fn flistxattr(
     size: usize,
     _options: i32,
 ) -> isize {
+    if !crate::sandbox::permit_fd(crate::sandbox::operation::FILE_READ_XATTR, fd) {
+        return -1;
+    }
     // SAFETY: the caller's buffer.
     unsafe { list_into(File::Fd(fd), list, size) }
 }
@@ -870,6 +918,9 @@ pub(crate) unsafe fn get_on_fd(fd: libc::c_int, name: &CStr, value: &mut [u8]) -
 ///
 /// `name` is NUL-terminated.
 pub(crate) unsafe fn set_on_fd(fd: libc::c_int, name: &CStr, value: Option<&[u8]>) -> i32 {
+    if !crate::sandbox::permit_fd(crate::sandbox::operation::FILE_WRITE_XATTR, fd) {
+        return -1;
+    }
     let Some(host) = (unsafe { host_name(name.as_ptr()) }) else {
         crate::errno::set(libc::EINVAL);
         return -1;
@@ -1152,5 +1203,140 @@ mod tests {
         assert_eq!(rc, -1);
         assert_eq!(crate::errno::get(), libc::EINVAL);
         crate::errno::set(0);
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn applied_policy_checks_path_and_preopened_descriptor_xattrs_child() {
+        use std::os::fd::AsRawFd;
+
+        if std::env::var_os("ROSEMARY_SANDBOX_XATTR_CHILD").is_none() {
+            return;
+        }
+        let root =
+            std::env::temp_dir().join(format!("rosemary-sandbox-xattr-{}", std::process::id()));
+        let allowed_dir = root.join("allowed");
+        let denied_dir = root.join("denied");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&denied_dir).unwrap();
+        let allowed_path = allowed_dir.join("value");
+        let denied_path = denied_dir.join("value");
+        std::fs::write(&allowed_path, b"x").unwrap();
+        std::fs::write(&denied_path, b"x").unwrap();
+        let allowed = CString::new(allowed_path.as_os_str().as_encoded_bytes()).unwrap();
+        let denied = CString::new(denied_path.as_os_str().as_encoded_bytes()).unwrap();
+        let denied_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&denied_path)
+            .unwrap();
+        let name = c"com.example.policy";
+        unsafe {
+            if setxattr(
+                allowed.as_ptr(),
+                name.as_ptr(),
+                c"a".as_ptr().cast(),
+                1,
+                0,
+                0,
+            ) != 0
+            {
+                std::fs::remove_dir_all(root).unwrap();
+                return;
+            }
+            assert_eq!(
+                setxattr(
+                    denied.as_ptr(),
+                    name.as_ptr(),
+                    c"d".as_ptr().cast(),
+                    1,
+                    0,
+                    0,
+                ),
+                0
+            );
+        }
+        let policy = crate::sandbox::compile_source(
+            &format!(
+                "(version 1) (deny default) \
+                 (allow file-read-xattr file-write-xattr (subpath \"{}\"))",
+                allowed_dir.display()
+            ),
+            &[],
+        )
+        .unwrap();
+        crate::sandbox::apply(policy).unwrap();
+
+        let mut byte = 0_u8;
+        unsafe {
+            assert_eq!(
+                getxattr(
+                    allowed.as_ptr(),
+                    name.as_ptr(),
+                    (&raw mut byte).cast(),
+                    1,
+                    0,
+                    0,
+                ),
+                1
+            );
+            assert_eq!(byte, b'a');
+            assert_eq!(
+                setxattr(
+                    allowed.as_ptr(),
+                    name.as_ptr(),
+                    c"b".as_ptr().cast(),
+                    1,
+                    0,
+                    0,
+                ),
+                0
+            );
+            assert_eq!(
+                getxattr(
+                    denied.as_ptr(),
+                    name.as_ptr(),
+                    (&raw mut byte).cast(),
+                    1,
+                    0,
+                    0,
+                ),
+                -1
+            );
+            assert_eq!(crate::errno::get(), libc::EPERM);
+            assert_eq!(
+                fsetxattr(
+                    denied_file.as_raw_fd(),
+                    name.as_ptr(),
+                    c"e".as_ptr().cast(),
+                    1,
+                    0,
+                    0,
+                ),
+                -1
+            );
+            assert_eq!(crate::errno::get(), libc::EPERM);
+        }
+        drop(denied_file);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn applied_policy_checks_path_and_preopened_descriptor_xattrs() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "xattr::tests::applied_policy_checks_path_and_preopened_descriptor_xattrs_child",
+            ])
+            .env("ROSEMARY_SANDBOX_XATTR_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

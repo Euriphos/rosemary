@@ -343,6 +343,42 @@ fn writes(host_flags: c_int) -> bool {
         || host_flags & (libc::O_CREAT | libc::O_TRUNC) != 0
 }
 
+fn sandbox_may_open_at(dirfd: c_int, path: *const c_char, flags: c_int) -> bool {
+    if path.is_null() {
+        return true;
+    }
+    // SAFETY: non-null, and an open path is NUL-terminated by contract.
+    let path = unsafe { CStr::from_ptr(path) };
+    let access = flags & crate::fcntl::oflag::O_ACCMODE;
+    if access != crate::fcntl::oflag::O_WRONLY
+        && !crate::sandbox::permit_path_at(
+            crate::sandbox::operation::FILE_READ_DATA,
+            dirfd,
+            path,
+            None,
+        )
+    {
+        return false;
+    }
+    if access != crate::fcntl::oflag::O_RDONLY
+        && !crate::sandbox::permit_path_at(
+            crate::sandbox::operation::FILE_WRITE_DATA,
+            dirfd,
+            path,
+            None,
+        )
+    {
+        return false;
+    }
+    flags & crate::fcntl::oflag::O_CREAT == 0
+        || crate::sandbox::permit_path_at(
+            crate::sandbox::operation::FILE_WRITE_CREATE,
+            dirfd,
+            path,
+            None,
+        )
+}
+
 /// `int stat(const char *, struct stat *)`
 ///
 /// # Safety
@@ -366,6 +402,15 @@ pub unsafe extern "C" fn lstat(path: *const c_char, out: *mut Stat) -> c_int {
 ///
 /// As [`stat`].
 pub(crate) unsafe fn at_path(path: *const c_char, out: *mut Stat, symlink: bool) -> c_int {
+    if !path.is_null()
+        && !crate::sandbox::permit_path(
+            crate::sandbox::operation::FILE_READ_METADATA,
+            unsafe { CStr::from_ptr(path) },
+            None,
+        )
+    {
+        return -1;
+    }
     with_fallback(path, |path| {
         // SAFETY: a zeroed `struct stat` is what the host is asked to fill.
         let mut host: libc::stat = unsafe { std::mem::zeroed() };
@@ -391,6 +436,9 @@ pub(crate) unsafe fn at_path(path: *const c_char, out: *mut Stat, symlink: bool)
 ///
 /// `out` is null or a writable Darwin `struct stat`.
 pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
+    if !crate::sandbox::permit_fd(crate::sandbox::operation::FILE_READ_METADATA, fd) {
+        return -1;
+    }
     // SAFETY: a zeroed `struct stat` is what the host is asked to fill.
     let mut host: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `host` is a live local; `fd` is the caller's.
@@ -411,6 +459,15 @@ pub unsafe extern "C" fn fstat(fd: c_int, out: *mut Stat) -> c_int {
 ///
 /// `path` is a NUL-terminated string.
 pub unsafe extern "C" fn access(path: *const c_char, mode: c_int) -> c_int {
+    if !path.is_null()
+        && !crate::sandbox::permit_path(
+            crate::sandbox::operation::FILE_READ_METADATA,
+            unsafe { CStr::from_ptr(path) },
+            None,
+        )
+    {
+        return -1;
+    }
     with_fallback(path, |path| {
         let rc = unsafe { libc::access(path, mode) };
         (rc, rc == 0)
@@ -433,6 +490,15 @@ pub(crate) const DARWIN_PATH_MAX: usize = 1024;
 /// `path` is a NUL-terminated string, and `resolved` is null or writable for
 /// `PATH_MAX` bytes as the *guest* counts them.
 pub unsafe extern "C" fn realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char {
+    if !path.is_null()
+        && !crate::sandbox::permit_path(
+            crate::sandbox::operation::FILE_READ_METADATA,
+            unsafe { CStr::from_ptr(path) },
+            None,
+        )
+    {
+        return std::ptr::null_mut();
+    }
     let found = with_fallback(path, |path| {
         // Resolved into this crate's own buffer rather than the caller's: the
         // host may write up to its own `PATH_MAX`, which is larger than the
@@ -508,6 +574,16 @@ pub unsafe extern "C" fn readlinkat(
     buffer: *mut c_char,
     size: libc::size_t,
 ) -> libc::ssize_t {
+    if !path.is_null()
+        && !crate::sandbox::permit_path_at(
+            crate::sandbox::operation::FILE_READ_METADATA,
+            dirfd,
+            unsafe { CStr::from_ptr(path) },
+            None,
+        )
+    {
+        return -1;
+    }
     let dirfd = match dirfd {
         DARWIN_AT_FDCWD => libc::AT_FDCWD,
         fd => fd,
@@ -613,6 +689,9 @@ pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mode: u32) -> c
         // SAFETY: the caller's obligations, unchanged.
         return unsafe { openat(DARWIN_AT_FDCWD, path, flags, mode) };
     }
+    if !sandbox_may_open_at(DARWIN_AT_FDCWD, path, flags) {
+        return -1;
+    }
     let Some(host_flags) = open_flags(flags) else {
         return -1;
     };
@@ -682,6 +761,9 @@ pub unsafe extern "C" fn openat(
     flags: c_int,
     mode: u32,
 ) -> c_int {
+    if !sandbox_may_open_at(dirfd, path, flags) {
+        return -1;
+    }
     let resolve_beneath = flags & beneath::O_SUPPORTED != 0;
     let Some(host_flags) = open_flags(flags & !beneath::O_SUPPORTED) else {
         return -1;

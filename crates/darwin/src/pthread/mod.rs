@@ -422,6 +422,11 @@ pshared!(
 ///
 /// Called only through an import slot this crate defines.
 pub unsafe extern "C" fn kill(thread: u64, signal: u64) -> i32 {
+    if !crate::sandbox::permit(
+        crate::sandbox::PolicyQuery::new(crate::sandbox::operation::SIGNAL).target_self(),
+    ) {
+        return err::EPERM;
+    }
     // Signal zero is the "does this thread exist" probe, and passes through as itself.
     let host = match signal {
         0 => 0,

@@ -961,6 +961,31 @@ pub(crate) unsafe extern "C" fn sysctl(
     }
     // SAFETY: the caller states `name` holds `namelen` integers.
     let mib = unsafe { std::slice::from_raw_parts(name, namelen as usize) };
+    let policy_name = match *mib {
+        [CTL_SYSCTL, SYSCTL_NAME2OID] if !newp.is_null() => {
+            let bytes = unsafe { std::slice::from_raw_parts(newp.cast::<u8>(), newlen) };
+            std::str::from_utf8(bytes.split(|byte| *byte == 0).next().unwrap_or_default())
+                .ok()
+                .map(str::to_owned)
+        }
+        [CTL_SYSCTL, SYSCTL_PROC_CPUTYPE, ..] => Some("sysctl.proc_cputype".to_owned()),
+        [CTL_KERN, KERN_PROC, _, pid]
+        | [CTL_KERN, KERN_PROCARGS, pid]
+        | [CTL_KERN, KERN_PROCARGS2, pid] => Some(format!("kern.proc.pid.{pid}")),
+        _ => own_by_mib(mib).map(|key| key.name.to_owned()),
+    };
+    let policy_writing = writes(newp, newlen) && mib != [CTL_SYSCTL, SYSCTL_NAME2OID];
+    let operation = match policy_writing {
+        true => crate::sandbox::operation::SYSCTL_WRITE,
+        false => crate::sandbox::operation::SYSCTL_READ,
+    };
+    let mut query = crate::sandbox::PolicyQuery::new(operation);
+    if let Some(name) = policy_name.as_deref() {
+        query = query.text(name);
+    }
+    if !crate::sandbox::permit(query) {
+        return -1;
+    }
 
     // SAFETY: every argument is the caller's, forwarded unchanged.
     if let Some(rc) = unsafe { describe_tree(mib, oldp, oldlenp, newp, newlen) } {
@@ -1179,6 +1204,13 @@ unsafe extern "C" fn sysctlbyname(
     // SAFETY: the caller states `name` is NUL-terminated.
     let key = unsafe { std::ffi::CStr::from_ptr(name) };
     let spelled = key.to_string_lossy();
+    let operation = match writes(newp, newlen) {
+        true => crate::sandbox::operation::SYSCTL_WRITE,
+        false => crate::sandbox::operation::SYSCTL_READ,
+    };
+    if !crate::sandbox::permit(crate::sandbox::PolicyQuery::new(operation).text(&spelled)) {
+        return -1;
+    }
     if let Some(key) = own_by_name(&spelled) {
         // SAFETY: the caller's own `oldp`/`oldlenp`.
         return unsafe { answer(key.value(), oldp, oldlenp, writes(newp, newlen)) };
@@ -1210,6 +1242,11 @@ unsafe extern "C" fn sysctlnametomib(
     }
     // SAFETY: the caller states `name` is NUL-terminated.
     let spelled = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy();
+    if !crate::sandbox::permit(
+        crate::sandbox::PolicyQuery::new(crate::sandbox::operation::SYSCTL_READ).text(&spelled),
+    ) {
+        return -1;
+    }
     let Some(key) = own_by_name(&spelled) else {
         #[cfg(target_os = "macos")]
         if passes_through() {

@@ -69,13 +69,8 @@ pub const CLAIMED: &[&str] = &[
     // `___stack_chk_guard` is not at odds with it.
     "__stack_chk_fail",
     "alarm",
-    "fsync",
-    "ftruncate",
     "isatty",
     "pipe",
-    "pread",
-    "pwrite",
-    "read",
     "sync",
     "acos",
     "asin",

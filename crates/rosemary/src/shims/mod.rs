@@ -9,6 +9,7 @@ pub mod atexit;
 /// Not gated: the callback substitution is this runtime's business on either
 /// host, and which implementation the call lands on is decided inside.
 pub mod audiounit;
+pub mod audit;
 pub mod block;
 /// Not gated: which registry the legacy spellings reach is decided inside, the
 /// same way [`audiounit`]'s is.
@@ -26,6 +27,7 @@ pub mod extension;
 pub(crate) mod host;
 pub mod intdiv;
 pub mod ioctl;
+pub mod matchers;
 pub mod math;
 pub mod openat;
 pub mod opengl;
@@ -33,6 +35,7 @@ pub mod printf;
 pub mod process;
 pub mod pthread;
 pub mod runtime;
+pub mod security;
 pub mod stackprobe;
 pub mod stdio;
 pub mod sysvsem;
@@ -171,6 +174,7 @@ fn platform_shim_for(name: &str) -> Option<Shim> {
         .or_else(|| appkit::shim_for(name))
         .or_else(|| coremedia::shim_for(name))
         .or_else(|| cfuuid::shim_for(name))
+        .or_else(|| audit::shim_for(name))
         .or_else(|| macos_shim_for(name))
 }
 
@@ -189,6 +193,8 @@ fn macos_shim_for(_name: &str) -> Option<Shim> {
 /// The families that may call into the guest, on either host.
 fn callback_shim_for(name: &str) -> Option<CallbackShim> {
     corefoundation::shim_for(name)
+        .or_else(|| security::shim_for(name))
+        .or_else(|| matchers::shim_for(name))
         .or_else(|| audiounit::shim_for(name))
         .or_else(|| macos_callback_shim_for(name))
 }
@@ -274,6 +280,7 @@ pub fn resolve(symbol: &str) -> Option<Resolved> {
         "__vsnprintf_chk" => bind!("__vsnprintf_chk" => printf::vsnprintf_chk),
         // libsystem_malloc's own printer, which the interposing mimalloc uses.
         "malloc_printf" => bind!("malloc_printf" => printf::malloc_printf),
+        "abort_report_np" => bind!("abort_report_np" => printf::abort_report_np),
         "ioctl" => bind!("ioctl" => ioctl::ioctl),
         // Variadic in its declaration and one argument wide in fact, decided by
         // a command number rather than a format string; see [`openat`].
@@ -367,6 +374,7 @@ pub fn is_shimmed(symbol: &str) -> bool {
             | "vasprintf"
             | "__vsnprintf_chk"
             | "malloc_printf"
+            | "abort_report_np"
             | "ioctl"
             | "fcntl"
     )
@@ -401,5 +409,14 @@ mod tests {
             crate::abi::classify(0, "_CGLFlushDrawable"),
             Classification::Fast
         );
+    }
+
+    #[test]
+    fn abort_report_is_recognized_as_a_variadic_shim() {
+        assert!(super::is_shimmed("_abort_report_np"));
+        assert!(matches!(
+            super::resolve("_abort_report_np"),
+            Some(super::Resolved::Plain(_))
+        ));
     }
 }

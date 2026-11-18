@@ -82,6 +82,14 @@ fn kind_to_host(darwin: i32) -> i32 {
 
 /// `int socket(int domain, int type, int protocol)`
 pub unsafe extern "C" fn socket(domain: i32, kind: i32, protocol: i32) -> i32 {
+    if matches!(domain, 17 | 32)
+        && !crate::sandbox::permit(
+            crate::sandbox::PolicyQuery::new(crate::sandbox::operation::SYSTEM_SOCKET)
+                .socket(domain, protocol),
+        )
+    {
+        return -1;
+    }
     let Some(domain) = addr::family_to_host(domain) else {
         crate::errno::set(libc::EAFNOSUPPORT);
         return -1;
@@ -90,6 +98,52 @@ pub unsafe extern "C" fn socket(domain: i32, kind: i32, protocol: i32) -> i32 {
     let fd = unsafe { libc::socket(domain, kind_to_host(kind), protocol) };
     super::sockopt::forget(fd);
     fd
+}
+
+fn sandbox_protocol(fd: i32) -> Option<crate::sandbox::Protocol> {
+    let (_, kind) = family_and_type(fd)?;
+    match kind {
+        libc::SOCK_STREAM => Some(crate::sandbox::Protocol::Tcp),
+        libc::SOCK_DGRAM => Some(crate::sandbox::Protocol::Udp),
+        _ => None,
+    }
+}
+
+unsafe fn sandbox_network(
+    fd: i32,
+    address: *const c_void,
+    len: u32,
+    operation: u16,
+    remote: bool,
+) -> bool {
+    if address.is_null() || len < 2 {
+        return true;
+    }
+    // Darwin sockaddr begins with one length byte and one family byte.
+    let family = i32::from(unsafe { address.cast::<u8>().add(1).read() });
+    match family {
+        addr::family::INET | addr::family::INET6 => {
+            let Some(protocol) = sandbox_protocol(fd) else {
+                return crate::sandbox::permit(crate::sandbox::PolicyQuery::new(operation));
+            };
+            let endpoint = match remote {
+                true => crate::sandbox::Endpoint::Remote(protocol),
+                false => crate::sandbox::Endpoint::Local(protocol),
+            };
+            crate::sandbox::permit(crate::sandbox::PolicyQuery::new(operation).endpoint(endpoint))
+        }
+        addr::family::UNIX => {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(address.cast::<u8>().add(2), len as usize - 2)
+            };
+            let bytes = bytes.split(|byte| *byte == 0).next().unwrap_or_default();
+            let Ok(path) = std::str::from_utf8(bytes) else {
+                return crate::sandbox::permit(crate::sandbox::PolicyQuery::new(operation));
+            };
+            crate::sandbox::permit(crate::sandbox::PolicyQuery::new(operation).text(path))
+        }
+        _ => crate::sandbox::permit(crate::sandbox::PolicyQuery::new(operation)),
+    }
 }
 
 /// `int socketpair(int domain, int type, int protocol, int sv[2])`
@@ -142,6 +196,17 @@ unsafe fn with_address(
 ///
 /// `address` is `len` readable bytes.
 unsafe extern "C" fn bind(fd: i32, address: *const c_void, len: u32) -> i32 {
+    if !unsafe {
+        sandbox_network(
+            fd,
+            address,
+            len,
+            crate::sandbox::operation::NETWORK_BIND,
+            false,
+        )
+    } {
+        return -1;
+    }
     let host = match unsafe { addr::to_host(address, len) } {
         Ok(host) => host,
         Err(errno) => {
@@ -165,6 +230,17 @@ unsafe extern "C" fn bind(fd: i32, address: *const c_void, len: u32) -> i32 {
 ///
 /// As [`bind`].
 pub unsafe extern "C" fn connect(fd: i32, address: *const c_void, len: u32) -> i32 {
+    if !unsafe {
+        sandbox_network(
+            fd,
+            address,
+            len,
+            crate::sandbox::operation::NETWORK_OUTBOUND,
+            true,
+        )
+    } {
+        return -1;
+    }
     // SAFETY: the caller's guarantee, passed along.
     unsafe { with_address(fd, address, len, libc::connect) }
 }
@@ -693,6 +769,9 @@ fn half_close_if_asked(fd: i32, darwin_flags: i32, sent: isize) -> isize {
 ///
 /// `buf` is `len` readable bytes.
 pub(crate) unsafe extern "C" fn write(fd: i32, buf: *const c_void, len: usize) -> isize {
+    if !crate::sandbox::permit_fd(crate::sandbox::operation::FILE_WRITE_DATA, fd) {
+        return -1;
+    }
     if super::sockopt::suppresses_sigpipe(fd) {
         let previous_errno = crate::errno::get();
         // SAFETY: the caller's buffer. A `send` with no flags is a `write` on
@@ -723,6 +802,9 @@ pub(crate) unsafe extern "C" fn write(fd: i32, buf: *const c_void, len: usize) -
 unsafe extern "C" fn writev(fd: i32, iov: *const libc::iovec, iovcnt: i32) -> isize {
     if iovcnt < 0 {
         crate::errno::set(libc::EINVAL);
+        return -1;
+    }
+    if !crate::sandbox::permit_fd(crate::sandbox::operation::FILE_WRITE_DATA, fd) {
         return -1;
     }
     if super::sockopt::suppresses_sigpipe(fd) {
@@ -841,6 +923,9 @@ unsafe extern "C" fn sendfile(
     unsafe { len.write_unaligned(0) };
     if requested < 0 || offset < 0 || flags != 0 {
         crate::errno::set(libc::EINVAL);
+        return -1;
+    }
+    if !crate::sandbox::permit_fd(crate::sandbox::operation::FILE_READ_DATA, file) {
         return -1;
     }
 

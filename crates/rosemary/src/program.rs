@@ -609,6 +609,10 @@ pub(crate) struct HostProviders {
     /// coincidentally-named host symbol - `___stdoutp` is the host's `stdout` on
     /// Linux, and `hw.machine` is the guest's architecture on either host.
     darwin: machish::resolve::SyntheticDylib,
+    /// Keep Match's own namespace for two-level bindings and dlsym.
+    matchers: machish::resolve::SyntheticDylib,
+    /// Keep policy-compiler ownership APIs in their own library namespace.
+    sandbox: machish::resolve::SyntheticDylib,
     /// The Objective-C runtime. The native provider denies the `_objc_`, `_class_`,
     /// `_sel_` and `_protocol_` families precisely so a shim can claim them.
     objc: machish::resolve::SyntheticDylib,
@@ -655,6 +659,45 @@ pub(crate) fn announce_strict() {
     });
 }
 
+pub(crate) fn matcher_provider() -> machish::resolve::SyntheticDylib {
+    if darwin::matchers::enabled() {
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        REGISTER.call_once(|| {
+            darwin::register_provider(darwin::matchers::symbol);
+            for (name, address) in darwin::matchers::default_callbacks() {
+                crate::dyld::describe_host_function(address, name);
+            }
+            crate::dyld::register_synthetic(
+                darwin::matchers::LIBRARY_NAMES,
+                darwin::matchers::symbol,
+                crate::dyld::Links {
+                    reexports: &[],
+                    dependencies: &["/usr/lib/libSystem.B.dylib"],
+                },
+            );
+        });
+    }
+    darwin::matchers::provider()
+}
+
+pub(crate) fn sandbox_provider() -> machish::resolve::SyntheticDylib {
+    if darwin::sandbox::enabled() {
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        REGISTER.call_once(|| {
+            darwin::register_provider(darwin::sandbox::symbol);
+            crate::dyld::register_synthetic(
+                darwin::sandbox::LIBRARY_NAMES,
+                darwin::sandbox::symbol,
+                crate::dyld::Links {
+                    reexports: &[],
+                    dependencies: &["/usr/lib/libSystem.B.dylib"],
+                },
+            );
+        });
+    }
+    darwin::sandbox::provider()
+}
+
 impl HostProviders {
     pub(crate) fn new() -> Self {
         let mut native = NativeDylibProvider::system();
@@ -667,6 +710,8 @@ impl HostProviders {
         HostProviders {
             runtime: crate::shims::runtime::provider(),
             darwin: darwin::provider(),
+            matchers: matcher_provider(),
+            sandbox: sandbox_provider(),
             objc: crate::objc::dispatch::provider(),
             frameworks: crate::frameworks::provider(),
             base_reexports: crate::frameworks::base_reexports(),
@@ -688,6 +733,8 @@ impl HostProviders {
         let mut providers: Vec<&dyn SymbolProvider> = extra.to_vec();
         providers.push(&self.runtime);
         providers.push(&self.darwin);
+        providers.push(&self.matchers);
+        providers.push(&self.sandbox);
         providers.push(&self.objc);
         providers.push(&self.frameworks);
         providers.extend(
@@ -946,6 +993,7 @@ impl<M: Regions> Program<M> {
         let target_filter =
             build_import_filter(imports_by_target.keys().copied(), imports_by_target.len());
 
+        darwin::bsd::codesign::record_program(bytes, darwin::sysctl::GuestArch::X86_64);
         Ok(Program {
             report,
             memory,

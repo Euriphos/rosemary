@@ -140,6 +140,11 @@ pub unsafe extern "C" fn bootstrap_look_up(
     let Some(service) = (unsafe { service_name(service) }) else {
         return KERN_INVALID_ARGUMENT;
     };
+    if !crate::sandbox::permit(
+        crate::sandbox::PolicyQuery::new(crate::sandbox::operation::MACH_LOOKUP).text(&service),
+    ) {
+        return BOOTSTRAP_NOT_PRIVILEGED;
+    }
     let Some(address) = registered(&service) else {
         return BOOTSTRAP_UNKNOWN_SERVICE;
     };

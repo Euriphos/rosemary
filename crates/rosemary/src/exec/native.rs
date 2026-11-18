@@ -174,6 +174,8 @@ impl Native {
         // Share the TLV provider with the dlopen path.
         let runtime = crate::shims::runtime::provider();
         let platform = darwin::provider();
+        let matchers = crate::program::matcher_provider();
+        let sandbox = crate::program::sandbox_provider();
         let objc = crate::objc::dispatch::provider();
         let frameworks = crate::frameworks::provider();
         let base_reexports = crate::frameworks::base_reexports();
@@ -187,6 +189,8 @@ impl Native {
                 &eager,
                 &runtime,
                 &platform,
+                &matchers,
+                &sandbox,
                 &objc,
                 &frameworks,
                 &dyld,
@@ -194,7 +198,15 @@ impl Native {
                 &opengl,
                 &openal,
             ],
-            false => vec![&eager, &runtime, &platform, &libc_lookup, &steam],
+            false => vec![
+                &eager,
+                &runtime,
+                &platform,
+                &matchers,
+                &sandbox,
+                &libc_lookup,
+                &steam,
+            ],
         };
         if crate::frameworks::using_builtin() {
             providers.extend(base_reexports.iter().map(|lib| lib as &dyn SymbolProvider));
@@ -279,6 +291,7 @@ impl Native {
         if let Some(root) = report.root() {
             crate::dyld::set_executable_header(root.base);
         }
+        darwin::bsd::codesign::record_program(&bytes, darwin::sysctl::guest_arch());
         crate::dyld::register_mapped_images(&report);
         crate::lldb::register_images(&report, path);
 

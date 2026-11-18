@@ -46,6 +46,9 @@ pub fn request(request: u64) -> Option<libc::Ioctl> {
 /// supply.
 #[cfg(not(target_os = "macos"))]
 pub unsafe extern "C" fn ioctl(fd: libc::c_int, guest_request: u64, arg: usize) -> libc::c_int {
+    if !crate::sandbox::permit_fd(crate::sandbox::operation::FILE_IOCTL, fd) {
+        return -1;
+    }
     let Some(request) = request(guest_request) else {
         crate::errno::set(libc::EINVAL);
         return -1;

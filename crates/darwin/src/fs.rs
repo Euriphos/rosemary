@@ -73,6 +73,15 @@ fn with_host_fallback<T>(host: &CStr, mut ask: impl FnMut(*const c_char) -> (T, 
 ///
 /// `path` is a NUL-terminated string.
 pub unsafe extern "C" fn chdir(path: *const c_char) -> c_int {
+    if !path.is_null()
+        && !crate::sandbox::permit_path(
+            crate::sandbox::operation::FILE_READ_METADATA,
+            unsafe { CStr::from_ptr(path) },
+            None,
+        )
+    {
+        return -1;
+    }
     with_fallback(path, |path| {
         let rc = unsafe { libc::chdir(path) };
         (rc, rc == 0)
@@ -139,6 +148,15 @@ pub unsafe extern "C" fn getcwd(buffer: *mut c_char, size: libc::size_t) -> *mut
 ///
 /// `path` is a NUL-terminated string.
 pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
+    if !path.is_null()
+        && !crate::sandbox::permit_path(
+            crate::sandbox::operation::FILE_WRITE_UNLINK,
+            unsafe { CStr::from_ptr(path) },
+            None,
+        )
+    {
+        return -1;
+    }
     with_fallback(path, |path| {
         if !may_write(path) {
             return (-1, false);
@@ -162,6 +180,15 @@ fn unlinked_as_darwin(rc: c_int) -> c_int {
 ///
 /// `path` is a NUL-terminated string.
 pub unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
+    if !path.is_null()
+        && !crate::sandbox::permit_path(
+            crate::sandbox::operation::FILE_WRITE_UNLINK,
+            unsafe { CStr::from_ptr(path) },
+            None,
+        )
+    {
+        return -1;
+    }
     with_fallback(path, |path| {
         if !may_write(path) {
             return (-1, false);
@@ -177,6 +204,15 @@ pub unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
 ///
 /// `path` is a NUL-terminated string.
 pub unsafe extern "C" fn remove(path: *const c_char) -> c_int {
+    if !path.is_null()
+        && !crate::sandbox::permit_path(
+            crate::sandbox::operation::FILE_WRITE_UNLINK,
+            unsafe { CStr::from_ptr(path) },
+            None,
+        )
+    {
+        return -1;
+    }
     with_fallback(path, |path| {
         if !may_write(path) {
             return (-1, false);
@@ -203,6 +239,16 @@ pub unsafe extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, flag: c_int
     let beneath = crate::stat::beneath::SUPPORTED;
     if flag & !(removes_dir | beneath) != 0 {
         crate::errno::set(libc::EINVAL);
+        return -1;
+    }
+    if !path.is_null()
+        && !crate::sandbox::permit_path_at(
+            crate::sandbox::operation::FILE_WRITE_UNLINK,
+            dirfd,
+            unsafe { CStr::from_ptr(path) },
+            None,
+        )
+    {
         return -1;
     }
     let dirfd = match dirfd {
@@ -232,6 +278,15 @@ pub unsafe extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, flag: c_int
 ///
 /// `path` is a NUL-terminated string.
 pub unsafe extern "C" fn mkdir(path: *const c_char, mode: libc::mode_t) -> c_int {
+    if !path.is_null()
+        && !crate::sandbox::permit_path(
+            crate::sandbox::operation::FILE_WRITE_CREATE,
+            unsafe { CStr::from_ptr(path) },
+            None,
+        )
+    {
+        return -1;
+    }
     let Some(path) = host(path) else {
         crate::errno::set(libc::EFAULT);
         return -1;
@@ -251,6 +306,14 @@ pub unsafe extern "C" fn mkdir(path: *const c_char, mode: libc::mode_t) -> c_int
 pub unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: libc::mode_t) -> c_int {
     if path.is_null() {
         crate::errno::set(libc::EFAULT);
+        return -1;
+    }
+    if !crate::sandbox::permit_path_at(
+        crate::sandbox::operation::FILE_WRITE_CREATE,
+        dirfd,
+        unsafe { CStr::from_ptr(path) },
+        None,
+    ) {
         return -1;
     }
     let dirfd = match dirfd {
@@ -284,6 +347,15 @@ fn make_dir(dirfd: c_int, path: &CStr, mode: libc::mode_t) -> c_int {
 ///
 /// `path` is a NUL-terminated string.
 pub unsafe extern "C" fn chmod(path: *const c_char, mode: libc::mode_t) -> c_int {
+    if !path.is_null()
+        && !crate::sandbox::permit_path(
+            crate::sandbox::operation::FILE_WRITE_MODE,
+            unsafe { CStr::from_ptr(path) },
+            None,
+        )
+    {
+        return -1;
+    }
     with_fallback(path, |path| {
         if !may_write(path) {
             return (-1, false);
@@ -318,6 +390,16 @@ pub unsafe extern "C" fn fchmodat(
     } else {
         0
     };
+    if !path.is_null()
+        && !crate::sandbox::permit_path_at(
+            crate::sandbox::operation::FILE_WRITE_MODE,
+            dirfd,
+            unsafe { CStr::from_ptr(path) },
+            None,
+        )
+    {
+        return -1;
+    }
     let dirfd = match dirfd {
         crate::stat::DARWIN_AT_FDCWD => libc::AT_FDCWD,
         fd => fd,
@@ -399,6 +481,15 @@ unsafe fn chown_as_guest(
 ///
 /// `path` is a NUL-terminated string.
 pub unsafe extern "C" fn chown(path: *const c_char, uid: libc::uid_t, gid: libc::gid_t) -> c_int {
+    if !path.is_null()
+        && !crate::sandbox::permit_path(
+            crate::sandbox::operation::FILE_WRITE_OWNER,
+            unsafe { CStr::from_ptr(path) },
+            None,
+        )
+    {
+        return -1;
+    }
     with_fallback(path, |path| {
         // SAFETY: a NUL-terminated host path.
         let found = crate::stat::Found::Path(unsafe { CStr::from_ptr(path) }, true);
@@ -409,6 +500,9 @@ pub unsafe extern "C" fn chown(path: *const c_char, uid: libc::uid_t, gid: libc:
 
 /// `int fchown(int, uid_t, gid_t)`
 pub extern "C" fn fchown(fd: c_int, uid: libc::uid_t, gid: libc::gid_t) -> c_int {
+    if !crate::sandbox::permit_fd(crate::sandbox::operation::FILE_WRITE_OWNER, fd) {
+        return -1;
+    }
     // SAFETY: the caller's descriptor.
     unsafe {
         chown_as_guest(crate::stat::Found::Fd(fd), uid, gid, || {
@@ -439,6 +533,16 @@ pub unsafe extern "C" fn fchownat(
         return -1;
     }
     let follow = flag & DARWIN_AT_SYMLINK_NOFOLLOW == 0;
+    if !path.is_null()
+        && !crate::sandbox::permit_path_at(
+            crate::sandbox::operation::FILE_WRITE_OWNER,
+            dirfd,
+            unsafe { CStr::from_ptr(path) },
+            None,
+        )
+    {
+        return -1;
+    }
     let dirfd = match dirfd {
         crate::stat::DARWIN_AT_FDCWD => libc::AT_FDCWD,
         fd => fd,
@@ -462,6 +566,15 @@ pub unsafe extern "C" fn fchownat(
 ///
 /// `path` is a NUL-terminated string.
 pub unsafe extern "C" fn lchown(path: *const c_char, uid: libc::uid_t, gid: libc::gid_t) -> c_int {
+    if !path.is_null()
+        && !crate::sandbox::permit_path(
+            crate::sandbox::operation::FILE_WRITE_OWNER,
+            unsafe { CStr::from_ptr(path) },
+            None,
+        )
+    {
+        return -1;
+    }
     with_fallback(path, |path| {
         // SAFETY: a NUL-terminated host path.
         let found = crate::stat::Found::Path(unsafe { CStr::from_ptr(path) }, false);
@@ -479,6 +592,15 @@ pub unsafe extern "C" fn lchown(path: *const c_char, uid: libc::uid_t, gid: libc
 ///
 /// `path` is a NUL-terminated string.
 pub unsafe extern "C" fn lchflags(path: *const c_char, _flags: u32) -> c_int {
+    if !path.is_null()
+        && !crate::sandbox::permit_path(
+            crate::sandbox::operation::FILE_WRITE_FLAGS,
+            unsafe { CStr::from_ptr(path) },
+            None,
+        )
+    {
+        return -1;
+    }
     with_fallback(path, |path| {
         let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
         // SAFETY: `path` is a NUL-terminated path and `stat` is writable.
@@ -494,6 +616,9 @@ pub unsafe extern "C" fn lchflags(path: *const c_char, _flags: u32) -> c_int {
 /// `int fchflags(int, uint32_t)`, refused as [`lchflags`] is once the
 /// descriptor is known to be open.
 pub extern "C" fn fchflags(fd: c_int, _flags: u32) -> c_int {
+    if !crate::sandbox::permit_fd(crate::sandbox::operation::FILE_WRITE_FLAGS, fd) {
+        return -1;
+    }
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: a `stat` to fill, for the descriptor check alone.
     if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
@@ -530,6 +655,15 @@ pub unsafe extern "C" fn undelete(path: *const c_char) -> c_int {
 ///
 /// `path` is a NUL-terminated string.
 pub unsafe extern "C" fn truncate(path: *const c_char, length: libc::off_t) -> c_int {
+    if !path.is_null()
+        && !crate::sandbox::permit_path(
+            crate::sandbox::operation::FILE_WRITE_DATA,
+            unsafe { CStr::from_ptr(path) },
+            None,
+        )
+    {
+        return -1;
+    }
     with_fallback(path, |path| {
         if !may_write(path) {
             return (-1, false);
