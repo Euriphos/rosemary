@@ -669,6 +669,18 @@ pub(crate) fn search_field(p: &Painter, r: NSRect, focused: bool) {
     }
 }
 
+pub(crate) fn round_field(p: &Painter, r: NSRect, focused: bool) {
+    let radius = r.size.height / 2.0;
+    p.stroke_rounded(r, radius, 1.0, p.palette.field_side);
+    if focused {
+        p.focus_ring_rounded(r, radius);
+    }
+}
+
+pub(crate) fn round_field_fill(p: &Painter, r: NSRect) {
+    p.fill_rounded(r, r.size.height / 2.0, p.palette.field_fill);
+}
+
 /// A list box's frame: one even line.
 pub(crate) fn list_box(p: &Painter, r: NSRect, focused: bool) {
     let (x, y, w, h) = (r.origin.x, r.origin.y, r.size.width, r.size.height);
@@ -927,13 +939,14 @@ pub(crate) fn scroll_thumb(
     p.fill_rounded(thumb, radius, color);
 }
 
-/// A determinate progress bar, filled to `fraction`; an indeterminate one is
-/// drawn half filled, without its animation.
+/// A determinate progress bar, filled to `fraction`; an indeterminate one has
+/// a segment at `phase`, or is half filled while stopped.
 pub(crate) fn progress_bar(
     p: &Painter,
     r: NSRect,
     horizontal: bool,
     fraction: Option<f64>,
+    phase: Option<f64>,
     size: Size,
 ) {
     let girth = match size {
@@ -952,26 +965,76 @@ pub(crate) fn progress_bar(
     let radius = girth / 2.0;
     p.gradient_rounded(bar, radius, p.palette.trough_top, p.palette.trough_bottom);
     p.stroke_rounded(bar, radius, 1.0, p.palette.edge);
-    let fraction = fraction.unwrap_or(0.5).clamp(0.0, 1.0);
-    if fraction > 0.0 {
+    let (from, to) = match (fraction, phase) {
+        (Some(fraction), _) => (0.0, fraction.clamp(0.0, 1.0)),
+        (None, Some(phase)) => {
+            let length = 0.35;
+            let from = phase.rem_euclid(1.0) * (1.0 + length) - length;
+            (from.max(0.0), (from + length).min(1.0))
+        }
+        (None, None) => (0.0, 0.5),
+    };
+    if to > from {
         let filled = match horizontal {
             true => rect(
-                bar.origin.x,
+                bar.origin.x + bar.size.width * from,
                 bar.origin.y,
-                bar.size.width * fraction,
+                bar.size.width * (to - from),
                 bar.size.height,
             ),
             false => {
-                let h = bar.size.height * fraction;
+                let h = bar.size.height * (to - from);
                 rect(
                     bar.origin.x,
-                    bar.origin.y + bar.size.height - h,
+                    bar.origin.y + bar.size.height * (1.0 - to),
                     bar.size.width,
                     h,
                 )
             }
         };
         p.gradient_rounded(filled, radius, ACCENT_TOP, ACCENT_BOTTOM);
+    }
+}
+
+/// A twelve-spoke spinning progress indicator at one animation phase.
+pub(crate) fn progress_spinner(p: &Painter, r: NSRect, phase: usize, size: Size) {
+    let metric: f64 = match size {
+        Size::Regular => 16.0,
+        Size::Small => 12.0,
+        Size::Mini => 10.0,
+    };
+    let diameter = metric.min(r.size.width).min(r.size.height).max(0.0);
+    if diameter <= 0.0 {
+        return;
+    }
+    let center = (
+        r.origin.x + r.size.width / 2.0,
+        r.origin.y + r.size.height / 2.0,
+    );
+    let radius = diameter / 2.0;
+    let base = p.palette.mark;
+    for spoke in 0..12 {
+        let angle = std::f64::consts::TAU * ((spoke + phase) % 12) as f64 / 12.0
+            - std::f64::consts::FRAC_PI_2;
+        let (sin, cos) = angle.sin_cos();
+        let alpha = base[3] * (spoke + 1) as f64 / 12.0;
+        unsafe {
+            cg::CGContextBeginPath(p.context);
+            cg::CGContextMoveToPoint(
+                p.context,
+                center.0 + cos * radius * 0.45,
+                center.1 + sin * radius * 0.45,
+            );
+            cg::CGContextAddLineToPoint(
+                p.context,
+                center.0 + cos * radius * 0.9,
+                center.1 + sin * radius * 0.9,
+            );
+            cg::CGContextSetLineCap(p.context, 1);
+            cg::CGContextSetLineWidth(p.context, (diameter / 10.0).max(1.0));
+            cg::CGContextSetRGBStrokeColor(p.context, base[0], base[1], base[2], alpha);
+            cg::CGContextStrokePath(p.context);
+        }
     }
 }
 

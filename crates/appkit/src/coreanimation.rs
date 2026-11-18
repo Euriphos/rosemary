@@ -25,6 +25,8 @@ use objc::sel::Sel;
 use crate::backing::{Rect, Store};
 use crate::define::{class_methods, methods};
 
+mod geometry;
+
 /// The `kCAMediaTimingFunction...` names, published as data by `crate::lib`.
 pub const LINEAR: &str = "linear";
 pub const EASE_IN: &str = "easeIn";
@@ -106,9 +108,94 @@ fn named_timing(name: &str) -> Option<[f64; 4]> {
 // Layers
 //
 
+/// QuartzCore's `CATransform3D`, in the field order its public header defines.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CATransform3D {
+    m11: f64,
+    m12: f64,
+    m13: f64,
+    m14: f64,
+    m21: f64,
+    m22: f64,
+    m23: f64,
+    m24: f64,
+    m31: f64,
+    m32: f64,
+    m33: f64,
+    m34: f64,
+    m41: f64,
+    m42: f64,
+    m43: f64,
+    m44: f64,
+}
+
+const TRANSFORM_3D_IDENTITY: CATransform3D = CATransform3D {
+    m11: 1.0,
+    m12: 0.0,
+    m13: 0.0,
+    m14: 0.0,
+    m21: 0.0,
+    m22: 1.0,
+    m23: 0.0,
+    m24: 0.0,
+    m31: 0.0,
+    m32: 0.0,
+    m33: 1.0,
+    m34: 0.0,
+    m41: 0.0,
+    m42: 0.0,
+    m43: 0.0,
+    m44: 1.0,
+};
+
+impl CATransform3D {
+    /// The exact projection of this transform for points in the layer plane.
+    /// A nonzero homogeneous x/y/z term is perspective and cannot be an affine
+    /// two-dimensional mapping.
+    fn affine(self) -> Option<crate::cgcontext::CGAffineTransform> {
+        (self.m14 == 0.0 && self.m24 == 0.0 && self.m34 == 0.0 && self.m44 == 1.0).then_some(
+            crate::cgcontext::CGAffineTransform {
+                a: self.m11,
+                b: self.m12,
+                c: self.m21,
+                d: self.m22,
+                tx: self.m41,
+                ty: self.m42,
+            },
+        )
+    }
+
+    /// Core Animation applies a parent's sublayer transform about that
+    /// parent's anchor point in its bounds coordinate space.
+    fn affine_about(self, bounds: NSRect, anchor: NSPoint) -> crate::cgcontext::CGAffineTransform {
+        let Some(transform) = self.affine() else {
+            return crate::cgcontext::IDENTITY;
+        };
+        let point = NSPoint {
+            x: bounds.origin.x + anchor.x * bounds.size.width,
+            y: bounds.origin.y + anchor.y * bounds.size.height,
+        };
+        crate::cgcontext::CGAffineTransform {
+            tx: -point.x,
+            ty: -point.y,
+            ..crate::cgcontext::IDENTITY
+        }
+        .then(transform)
+        .then(crate::cgcontext::CGAffineTransform {
+            tx: point.x,
+            ty: point.y,
+            ..crate::cgcontext::IDENTITY
+        })
+    }
+}
+
 struct Node {
     position: NSPoint,
     anchor: NSPoint,
+    /// Applied to this layer's children, retained in full even where the CPU
+    /// compositor consumes only its exact affine projection.
+    sublayer_transform: CATransform3D,
     /// Premultiplied-later straight RGBA, or `None` for no background.
     background: Option<[f64; 4]>,
     /// The `CGColorRef` `-backgroundColor` answers, retained.
@@ -116,7 +203,12 @@ struct Node {
     /// Retained.
     sublayers: Vec<usize>,
     superlayer: usize,
+    geometry_flipped: bool,
+    needs_layout_on_geometry_change: bool,
+    autoresizing_mask: u32,
     masks_to_bounds: bool,
+    /// `CAEdgeAntialiasingMask`, one bit for each of the four edges.
+    edge_antialiasing_mask: u32,
     hidden: bool,
     opacity: f64,
     /// `-cornerRadius`, in points.
@@ -130,6 +222,8 @@ struct Node {
     /// `-contents`, retained. A surface also holds a use count while it is
     /// here, which is what tells its owner it is on screen.
     contents: usize,
+    /// The normalized portion of `contents` used as this layer's image.
+    contents_rect: NSRect,
     contents_revision: u64,
     active_contents_reads: usize,
     /// Advance after each completed compositor contents read, including draws
@@ -149,11 +243,16 @@ impl Default for Node {
         Node {
             position: NSPoint::default(),
             anchor: NSPoint { x: 0.5, y: 0.5 },
+            sublayer_transform: TRANSFORM_3D_IDENTITY,
             background: None,
             background_object: 0,
             sublayers: Vec::new(),
             superlayer: 0,
+            geometry_flipped: false,
+            needs_layout_on_geometry_change: true,
+            autoresizing_mask: 0,
             masks_to_bounds: false,
+            edge_antialiasing_mask: 0xF,
             hidden: false,
             opacity: 1.0,
             corner_radius: 0.0,
@@ -161,6 +260,13 @@ impl Default for Node {
             metadata_revision: 0,
             animations: Vec::new(),
             contents: 0,
+            contents_rect: NSRect {
+                origin: NSPoint { x: 0.0, y: 0.0 },
+                size: NSSize {
+                    width: 1.0,
+                    height: 1.0,
+                },
+            },
             contents_revision: 0,
             active_contents_reads: 0,
             completed_contents_reads: 0,
@@ -221,6 +327,92 @@ fn read_node<T>(layer: Id, f: impl FnOnce(Option<&Node>) -> T) -> T {
     f(nodes
         .as_ref()
         .and_then(|nodes| nodes.get(&(layer as usize))))
+}
+
+pub(crate) fn geometry_flipped(layer: Id) -> bool {
+    read_node(layer, |node| node.is_some_and(|node| node.geometry_flipped))
+}
+
+fn geometry_flipped_in_view(view: Id) -> bool {
+    let mut layer = crate::view::layer_of(view);
+    let mut visited = std::collections::HashSet::new();
+    let mut flipped = false;
+    while !layer.is_null() && visited.insert(layer as usize) {
+        let (local, parent) = read_node(layer, |node| {
+            node.map_or((false, 0), |node| (node.geometry_flipped, node.superlayer))
+        });
+        flipped ^= local;
+        layer = if parent != 0 {
+            parent as Id
+        } else {
+            // SAFETY: a live layer; its associated view is unretained.
+            crate::view::ancestor_layer(unsafe { crate::layer::view_of(layer) })
+        };
+    }
+    flipped
+}
+
+unsafe extern "C" fn is_geometry_flipped(receiver: Id, _sel: Sel) -> u8 {
+    u8::from(geometry_flipped(receiver))
+}
+
+unsafe extern "C" fn set_geometry_flipped(receiver: Id, _sel: Sel, value: u8) {
+    let value = value != 0;
+    if geometry_flipped(receiver) != value {
+        // FIXME (ACCURACY): Native manual KVO, actions and backing-store redraw remain.
+        with_node(receiver, |node| node.geometry_flipped = value);
+        invalidate_geometry(receiver, &mut std::collections::HashSet::new());
+        changed_metadata(receiver);
+    }
+}
+
+unsafe extern "C" fn needs_layout_on_geometry_change(receiver: Id, _sel: Sel) -> u8 {
+    u8::from(read_node(receiver, |node| {
+        node.is_none_or(|node| node.needs_layout_on_geometry_change)
+    }))
+}
+
+unsafe extern "C" fn set_needs_layout_on_geometry_change(receiver: Id, _sel: Sel, value: u8) {
+    with_node(receiver, |node| {
+        node.needs_layout_on_geometry_change = value != 0
+    });
+}
+
+fn invalidate_geometry(layer: Id, visited: &mut std::collections::HashSet<usize>) {
+    if !visited.insert(layer as usize) {
+        return;
+    }
+    // FIXME (ACCURACY): Native transaction layout worklists also suppress this call.
+    if !crate::layer::layout_pending(layer) {
+        // SAFETY: CALayer's live receiver and BOOL/void method signatures.
+        unsafe {
+            let get: unsafe extern "C" fn(Id, Sel) -> u8 = std::mem::transmute(objc::msg::entry());
+            if darwin::call_as_darwin!(get(layer, objc::sel::get("needsLayoutOnGeometryChange")))
+                != 0
+            {
+                let set: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc::msg::entry());
+                darwin::call_as_darwin!(set(layer, objc::sel::get("setNeedsLayout")));
+            }
+        }
+    }
+    let mut children = read_node(layer, |node| {
+        node.map_or_else(Vec::new, |node| node.sublayers.clone())
+    });
+    // NSView-owned roots currently have implicit rather than stored CA links.
+    let view = unsafe { crate::layer::view_of(layer) };
+    children.extend(crate::view::descendant_view_layers(view));
+    let mask = crate::layer::mask_of(layer);
+    if !mask.is_null() {
+        children.push(mask as usize);
+    }
+    let children: Vec<_> = children
+        .into_iter()
+        .map(|child| objc::arc::retain(child as Id))
+        .collect();
+    for child in children {
+        invalidate_geometry(child, visited);
+        objc::arc::release(child);
+    }
 }
 
 /// Drop a layer's tree state as it is deallocated.
@@ -317,30 +509,14 @@ pub(crate) fn scene_masks_below(layer: Id, ancestor: Id, now: f64) -> Vec<(NSRec
     if ids.is_empty() {
         return Vec::new();
     }
-    let mut parent_origin = NSPoint::default();
-    // Outermost frame coordinates are already relative to ancestor bounds.
-    // The projection into window pixels subtracts that bounds origin once.
-    let mut parent_bounds = NSPoint::default();
+    let mut transform = crate::cgcontext::IDENTITY;
     let mut result = Vec::new();
-    // Outermost to innermost: each child's frame is expressed in the bounds
-    // coordinates of its immediate CA parent, not the NSView tree.
     for id in ids.into_iter().rev() {
         let node = presentation(id as Id, now);
-        let origin = NSPoint {
-            x: parent_origin.x + node.frame.origin.x - parent_bounds.x,
-            y: parent_origin.y + node.frame.origin.y - parent_bounds.y,
-        };
         if id != layer as usize && node.masks_to_bounds {
-            result.push((
-                NSRect {
-                    origin,
-                    size: node.frame.size,
-                },
-                node.corner_radius,
-            ));
+            result.push((transform.apply_rect(node.frame), node.corner_radius));
         }
-        parent_origin = origin;
-        parent_bounds = crate::layer::bounds_of(id as Id).origin;
+        transform = node.sublayer_transform.then(node.transform).then(transform);
     }
     result
 }
@@ -695,12 +871,17 @@ unsafe extern "C" fn frame(receiver: Id, _sel: Sel) -> NSRect {
 /// `-setFrame:`: the bounds take the size, and the position is placed so the
 /// anchor point lands where the frame puts it.
 unsafe extern "C" fn set_frame(receiver: Id, _sel: Sel, frame: NSRect) {
+    let frame = if frame.size.width < 0.0 || frame.size.height < 0.0 {
+        crate::geometry::standard_rect(frame)
+    } else {
+        frame
+    };
     let mut bounds = crate::layer::bounds_of(receiver);
     bounds.size = frame.size;
-    crate::layer::set_bounds_of(receiver, bounds);
     with_node(receiver, |node| {
         node.position = anchored(frame, node.anchor)
     });
+    crate::layer::set_bounds_of(receiver, bounds);
     changed(receiver);
 }
 
@@ -744,6 +925,17 @@ unsafe extern "C" fn anchor_point(receiver: Id, _sel: Sel) -> NSPoint {
 
 unsafe extern "C" fn set_anchor_point(receiver: Id, _sel: Sel, anchor: NSPoint) {
     with_node(receiver, |node| node.anchor = anchor);
+    changed_metadata(receiver);
+}
+
+unsafe extern "C" fn sublayer_transform(receiver: Id, _sel: Sel) -> CATransform3D {
+    read_node(receiver, |node| {
+        node.map_or(TRANSFORM_3D_IDENTITY, |node| node.sublayer_transform)
+    })
+}
+
+unsafe extern "C" fn set_sublayer_transform(receiver: Id, _sel: Sel, transform: CATransform3D) {
+    with_node(receiver, |node| node.sublayer_transform = transform);
     changed_metadata(receiver);
 }
 
@@ -838,6 +1030,83 @@ unsafe extern "C" fn remove_from_superlayer(receiver: Id, _sel: Sel) {
     detach(receiver);
 }
 
+unsafe extern "C" fn autoresizing_mask(receiver: Id, _sel: Sel) -> u32 {
+    read_node(receiver, |node| {
+        node.map_or(0, |node| node.autoresizing_mask)
+    })
+}
+
+unsafe extern "C" fn set_autoresizing_mask(receiver: Id, _sel: Sel, mask: u32) {
+    // FIXME (ACCURACY): Native manual KVO and action dispatch are not yet wired.
+    with_node(receiver, |node| node.autoresizing_mask = mask);
+}
+
+unsafe extern "C" fn size(receiver: Id, _sel: Sel) -> NSSize {
+    crate::layer::bounds_of(receiver).size
+}
+
+pub(crate) fn bounds_changed(layer: Id, old_size: NSSize) {
+    // SAFETY: CALayer's registered CGSize argument and live receiver.
+    unsafe {
+        let send: unsafe extern "C" fn(Id, Sel, NSSize) = std::mem::transmute(objc::msg::entry());
+        darwin::call_as_darwin!(send(
+            layer,
+            objc::sel::get("resizeSublayersWithOldSize:"),
+            old_size
+        ));
+    }
+}
+
+unsafe extern "C" fn resize_sublayers(receiver: Id, _sel: Sel, old_size: NSSize) {
+    let children = read_node(receiver, |node| {
+        node.map_or_else(Vec::new, |node| {
+            node.sublayers
+                .iter()
+                .rev()
+                .map(|child| objc::arc::retain(*child as Id))
+                .collect::<Vec<_>>()
+        })
+    });
+    // SAFETY: retained receivers and the registered CGSize argument.
+    unsafe {
+        let send: unsafe extern "C" fn(Id, Sel, NSSize) = std::mem::transmute(objc::msg::entry());
+        let sel = objc::sel::get("resizeWithOldSuperlayerSize:");
+        for child in children {
+            darwin::call_as_darwin!(send(child, sel, old_size));
+            objc::arc::release(child);
+        }
+        let mask = objc::arc::retain(crate::layer::mask_of(receiver));
+        if !mask.is_null() {
+            darwin::call_as_darwin!(send(mask, sel, old_size));
+            objc::arc::release(mask);
+        }
+    }
+}
+
+unsafe extern "C" fn resize_with_old_superlayer_size(receiver: Id, _sel: Sel, old: NSSize) {
+    // SAFETY: CALayer's registered scalar/object/CGSize/CGRect signatures.
+    unsafe {
+        let send_mask: unsafe extern "C" fn(Id, Sel) -> u32 =
+            std::mem::transmute(objc::msg::entry());
+        let mask = darwin::call_as_darwin!(send_mask(receiver, objc::sel::get("autoresizingMask")));
+        if mask == 0 {
+            return;
+        }
+        let send_id: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+        let parent = darwin::call_as_darwin!(send_id(receiver, objc::sel::get("superlayer")));
+        let send_size: unsafe extern "C" fn(Id, Sel) -> NSSize =
+            std::mem::transmute(objc::msg::entry());
+        let new = darwin::call_as_darwin!(send_size(parent, objc::sel::get("size")));
+        let send_frame: unsafe extern "C" fn(Id, Sel) -> NSRect =
+            std::mem::transmute(objc::msg::entry_stret());
+        let frame = darwin::call_as_darwin!(send_frame(receiver, objc::sel::get("frame")));
+        let frame = geometry::resized_frame(frame, old, new, mask);
+        let send_set: unsafe extern "C" fn(Id, Sel, NSRect) =
+            std::mem::transmute(objc::msg::entry());
+        darwin::call_as_darwin!(send_set(receiver, objc::sel::get("setFrame:"), frame));
+    }
+}
+
 unsafe extern "C" fn masks_to_bounds(receiver: Id, _sel: Sel) -> u8 {
     read_node(receiver, |node| {
         u8::from(node.is_some_and(|node| node.masks_to_bounds))
@@ -851,6 +1120,17 @@ pub(crate) fn set_masks(layer: Id, masks: bool) {
 
 unsafe extern "C" fn set_masks_to_bounds(receiver: Id, _sel: Sel, value: u8) {
     set_masks(receiver, value != 0);
+}
+
+unsafe extern "C" fn edge_antialiasing_mask(receiver: Id, _sel: Sel) -> u32 {
+    read_node(receiver, |node| {
+        node.map_or(0xF, |node| node.edge_antialiasing_mask)
+    })
+}
+
+unsafe extern "C" fn set_edge_antialiasing_mask(receiver: Id, _sel: Sel, mask: u32) {
+    with_node(receiver, |node| node.edge_antialiasing_mask = mask & 0xF);
+    changed_metadata(receiver);
 }
 
 unsafe extern "C" fn corner_radius(receiver: Id, _sel: Sel) -> f64 {
@@ -906,6 +1186,9 @@ static SURFACE_LAYERS: AtomicUsize = AtomicUsize::new(0);
 
 /// Called as a layer's contents change, while both objects are still alive.
 fn count_surface_layers(shown: usize, dropped: usize) {
+    if shown == dropped {
+        return;
+    }
     if iosurface::is_surface(shown as CFTypeRef) {
         SURFACE_LAYERS.fetch_add(1, Ordering::Relaxed);
     }
@@ -928,6 +1211,27 @@ fn let_go_of_contents(contents: usize) {
 
 unsafe extern "C" fn contents(receiver: Id, _sel: Sel) -> Id {
     read_node(receiver, |node| node.map_or(0, |node| node.contents)) as Id
+}
+
+fn unit_contents_rect() -> NSRect {
+    NSRect {
+        origin: NSPoint { x: 0.0, y: 0.0 },
+        size: NSSize {
+            width: 1.0,
+            height: 1.0,
+        },
+    }
+}
+
+unsafe extern "C" fn contents_rect_property(receiver: Id, _sel: Sel) -> NSRect {
+    read_node(receiver, |node| {
+        node.map_or_else(unit_contents_rect, |node| node.contents_rect)
+    })
+}
+
+unsafe extern "C" fn set_contents_rect(receiver: Id, _sel: Sel, rect: NSRect) {
+    with_node(receiver, |node| node.contents_rect = rect);
+    changed(receiver);
 }
 
 /// A setter may replace a layer after its pixels have been sampled but before
@@ -1032,23 +1336,73 @@ unsafe extern "C" fn set_contents(receiver: Id, _sel: Sel, contents: Id) {
     replace_contents(receiver, contents);
 }
 
+/// `-setContentsChanged`. Invalidates cached pixel state for the current
+/// `contents` object without replacing the retained reference, matching
+/// QuartzCore `-[CALayer setContentsChanged]` (`property_did_change("contents")`).
+unsafe extern "C" fn set_contents_changed(receiver: Id, _sel: Sel) {
+    replace_contents_inner(receiver, None);
+}
+
+/// `-reloadValueForKeyPath:`. QuartzCore interns the first atom of `keyPath`
+/// and runs `CA::Layer::property_did_change` for that property.
+unsafe extern "C" fn reload_value_for_key_path(receiver: Id, _sel: Sel, key_path: Id) {
+    // SAFETY: an `NSString`, or nil.
+    let key_path = unsafe { text(key_path) };
+    let first = key_path.split('.').next().unwrap_or("");
+    if first.is_empty() {
+        return;
+    }
+    if first == "contents" {
+        replace_contents_inner(receiver, None);
+    } else {
+        changed(receiver);
+    }
+}
+
 fn replace_contents(receiver: Id, contents: Id) -> bool {
+    replace_contents_inner(receiver, Some(contents))
+}
+
+fn replace_contents_inner(receiver: Id, target: Option<Id>) -> bool {
     // Reserve a revision before doing any expensive pixel work, but do not
     // block unrelated layers on the global NODES mutex while comparing bytes.
-    let mut held = HeldContents::new(contents as usize);
-    let (revision, previous, completed_reads) = with_node(receiver, |node| {
-        node.contents_revision = node.contents_revision.wrapping_add(1);
-        (
-            node.contents_revision,
-            node.surface_snapshot.clone(),
-            node.completed_contents_reads,
-        )
-    });
+    let (mut held, revision, previous, completed_reads) = match target {
+        Some(contents) => {
+            let held = HeldContents::new(contents as usize);
+            let (revision, previous, completed_reads) = with_node(receiver, |node| {
+                node.contents_revision = node.contents_revision.wrapping_add(1);
+                (
+                    node.contents_revision,
+                    node.surface_snapshot.clone(),
+                    node.completed_contents_reads,
+                )
+            });
+            (held, revision, previous, completed_reads)
+        }
+        None => {
+            let (retained, revision, previous, completed_reads) = with_node(receiver, |node| {
+                let retained = objc::arc::retain(node.contents as Id) as usize;
+                node.contents_revision = node.contents_revision.wrapping_add(1);
+                (
+                    retained,
+                    node.contents_revision,
+                    node.surface_snapshot.clone(),
+                    node.completed_contents_reads,
+                )
+            });
+            if iosurface::is_surface(retained as CFTypeRef) {
+                // SAFETY: retained above, through the guard's lifetime.
+                unsafe { iosurface::IOSurfaceIncrementUseCount(retained as CFTypeRef) };
+            }
+            (HeldContents(retained), revision, previous, completed_reads)
+        }
+    };
+    let target_contents = held.0;
     // SAFETY: held retains the object for the entire CPU comparison.
     let snapshot =
-        unsafe { iosurface::snapshot_revalidated(held.0 as CFTypeRef, previous.as_ref()) };
+        unsafe { iosurface::snapshot_revalidated(target_contents as CFTypeRef, previous.as_ref()) };
     let publication = if matches!(snapshot, Err(iosurface::SnapshotError::Unsupported)) {
-        iosurface::publication(held.0 as CFTypeRef)
+        iosurface::publication(target_contents as CFTypeRef)
     } else {
         Err(iosurface::SnapshotError::Unsupported)
     };
@@ -1076,7 +1430,7 @@ fn replace_contents(receiver: Id, contents: Id) -> bool {
                 // but only one of the new surface's size and format: another
                 // would be placed by its own geometry while damage follows
                 // the new one's. With none, the live pixels draw instead.
-                let fits = iosurface::pixels(contents as CFTypeRef).is_some_and(|p| {
+                let fits = iosurface::pixels(target_contents as CFTypeRef).is_some_and(|p| {
                     node.surface_snapshot.as_ref().is_some_and(|s| {
                         (s.width, s.height, s.pixel_format) == (p.width, p.height, p.pixel_format)
                     })
@@ -1099,7 +1453,7 @@ fn replace_contents(receiver: Id, contents: Id) -> bool {
         )
     });
     if committed {
-        count_surface_layers(contents as usize, old);
+        count_surface_layers(target_contents, old);
     }
     let_go_of_contents(old);
     // `held` releases the superseded assignment, or has been transferred to
@@ -1157,10 +1511,7 @@ pub(crate) fn metal_surface_publication_changed(view: Id, rect: Rect, clip: Rect
     } else {
         clip
     };
-    let origin = NSPoint {
-        x: mapping.view_bounds.origin.x - presented.bounds_origin.x,
-        y: mapping.view_bounds.origin.y - presented.bounds_origin.y,
-    };
+    let origin = mapping.root_origin(presented.bounds);
     let mut damage = Vec::new();
     for child in presented.sublayers {
         scan_surface_layer_filtered(
@@ -1271,10 +1622,7 @@ fn scan_surface_tree(root: Id, mapping: &Mapping, clip: Rect, now: f64, damage: 
     if clip.is_empty() {
         return;
     }
-    let origin = NSPoint {
-        x: mapping.view_bounds.origin.x - presented.bounds_origin.x,
-        y: mapping.view_bounds.origin.y - presented.bounds_origin.y,
-    };
+    let origin = mapping.root_origin(presented.bounds);
     for child in presented.sublayers {
         scan_surface_layer(
             child as Id,
@@ -1354,14 +1702,12 @@ fn scan_surface_layer_filtered(
     } else {
         clip
     };
-    let inner = NSPoint {
-        x: frame.origin.x - presented.bounds_origin.x,
-        y: frame.origin.y - presented.bounds_origin.y,
-    };
+    let child_mapping = mapping.for_layer(&presented, origin);
+    let inner = NSPoint::default();
     for child in presented.sublayers {
         scan_surface_layer_filtered(
             child as Id,
-            mapping,
+            &child_mapping,
             inner,
             clip,
             opacity,
@@ -1391,10 +1737,13 @@ fn surface_tree_changed(layer: Id, _depth: usize) -> bool {
     };
     let mapping = Mapping {
         view_bounds: bounds,
-        rect: whole,
+        transform: crate::cgcontext::CGAffineTransform {
+            d: -1.0,
+            ty: 8.0,
+            ..crate::cgcontext::IDENTITY
+        },
         scale_x: 1.0,
         scale_y: 1.0,
-        flipped: false,
     };
     let mut damage = Vec::new();
     scan_surface_tree(
@@ -2096,7 +2445,9 @@ fn retire(layer: Id, now: f64) -> bool {
 /// A layer's geometry as it is presented at `now`.
 struct Presented {
     frame: NSRect,
-    bounds_origin: NSPoint,
+    bounds: NSRect,
+    transform: crate::cgcontext::CGAffineTransform,
+    sublayer_transform: crate::cgcontext::CGAffineTransform,
     background: Option<[f64; 4]>,
     opacity: f64,
     hidden: bool,
@@ -2136,7 +2487,20 @@ fn presentation(layer: Id, now: f64) -> Presented {
                 },
                 size: NSSize { width, height },
             },
-            bounds_origin: bounds.origin,
+            bounds: NSRect {
+                origin: bounds.origin,
+                size: NSSize { width, height },
+            },
+            transform: geometry::frame_transform(
+                NSPoint { x, y },
+                NSRect {
+                    origin: bounds.origin,
+                    size: NSSize { width, height },
+                },
+                node.anchor,
+                node.geometry_flipped,
+            ),
+            sublayer_transform: node.sublayer_transform.affine_about(bounds, node.anchor),
             background: node.background,
             opacity: presented(animations, "opacity", node.opacity, now).clamp(0.0, 1.0),
             hidden: node.hidden,
@@ -2151,40 +2515,74 @@ fn presentation(layer: Id, now: f64) -> Presented {
 /// How a view's layer tree lands in its window's pixels.
 struct Mapping {
     view_bounds: NSRect,
-    rect: Rect,
+    transform: crate::cgcontext::CGAffineTransform,
     scale_x: f64,
     scale_y: f64,
-    flipped: bool,
 }
 
 impl Mapping {
     fn for_view(view: Id, rect: Rect) -> Option<Self> {
         let view_bounds = crate::view::bounds_of(view);
+        Self::for_bounds(view_bounds, rect, geometry_flipped_in_view(view))
+    }
+
+    fn for_bounds(view_bounds: NSRect, rect: Rect, flipped: bool) -> Option<Self> {
         if view_bounds.size.width <= 0.0 || view_bounds.size.height <= 0.0 {
             return None;
         }
+        let scale_x = rect.width as f64 / view_bounds.size.width;
+        let scale_y = rect.height as f64 / view_bounds.size.height;
         Some(Self {
             view_bounds,
-            rect,
-            scale_x: rect.width as f64 / view_bounds.size.width,
-            scale_y: rect.height as f64 / view_bounds.size.height,
-            flipped: crate::view::is_flipped(view),
+            transform: crate::cgcontext::CGAffineTransform {
+                a: scale_x,
+                d: if flipped { scale_y } else { -scale_y },
+                tx: rect.x as f64 - view_bounds.origin.x * scale_x,
+                ty: rect.y as f64
+                    + if flipped {
+                        -view_bounds.origin.y * scale_y
+                    } else {
+                        (view_bounds.origin.y + view_bounds.size.height) * scale_y
+                    },
+                ..crate::cgcontext::IDENTITY
+            },
+            scale_x,
+            scale_y,
         })
+    }
+
+    fn root_origin(&self, bounds: NSRect) -> NSPoint {
+        NSPoint {
+            x: self.view_bounds.origin.x - bounds.origin.x,
+            y: self.view_bounds.origin.y - bounds.origin.y,
+        }
+    }
+
+    fn for_layer(&self, shown: &Presented, origin: NSPoint) -> Self {
+        Self {
+            view_bounds: shown.bounds,
+            transform: shown
+                .sublayer_transform
+                .then(shown.transform)
+                .then(crate::cgcontext::CGAffineTransform {
+                    tx: origin.x,
+                    ty: origin.y,
+                    ..crate::cgcontext::IDENTITY
+                })
+                .then(self.transform),
+            scale_x: self.scale_x,
+            scale_y: self.scale_y,
+        }
     }
 
     /// A rectangle in the root layer's (the view's bounds') coordinates, in
     /// window pixels.
     fn to_pixels(&self, r: NSRect) -> Rect {
-        let left = self.rect.x as f64 + (r.origin.x - self.view_bounds.origin.x) * self.scale_x;
-        let top = match self.flipped {
-            true => self.rect.y as f64 + (r.origin.y - self.view_bounds.origin.y) * self.scale_y,
-            false => {
-                let max_y = self.view_bounds.origin.y + self.view_bounds.size.height;
-                self.rect.y as f64 + (max_y - (r.origin.y + r.size.height)) * self.scale_y
-            }
-        };
-        let right = left + r.size.width * self.scale_x;
-        let bottom = top + r.size.height * self.scale_y;
+        let projected = self.transform.apply_rect(r);
+        let left = projected.origin.x;
+        let top = projected.origin.y;
+        let right = left + projected.size.width;
+        let bottom = top + projected.size.height;
         Rect {
             x: left.round() as i64,
             y: top.round() as i64,
@@ -2192,6 +2590,31 @@ impl Mapping {
             height: (bottom.round() - top.round()) as i64,
         }
     }
+}
+
+pub(crate) fn project_view_layer_rect(view: Id, viewport: Rect, mut rect: NSRect) -> Option<Rect> {
+    let mapping = Mapping::for_view(view, viewport)?;
+    let root = crate::view::layer_of(view);
+    let origin = mapping.root_origin(crate::layer::bounds_of(root));
+    rect.origin.x += origin.x;
+    rect.origin.y += origin.y;
+    let projected = mapping.transform.apply_rect(rect);
+    if ![
+        rect.origin.x,
+        rect.origin.y,
+        rect.size.width,
+        rect.size.height,
+        projected.origin.x,
+        projected.origin.y,
+        projected.size.width,
+        projected.size.height,
+    ]
+    .iter()
+    .all(|value| value.is_finite())
+    {
+        return None;
+    }
+    Some(mapping.to_pixels(rect))
 }
 
 /// Source-over a straight-alpha colour into `store` over `rect`.
@@ -2209,6 +2632,37 @@ fn fill(store: &mut Store, rect: Rect, color: [f64; 4], opacity: f64) {
     }
     let source = [color[2], color[1], color[0]].map(|c| c.clamp(0.0, 1.0) * alpha * 255.0);
     let keep = 1.0 - alpha;
+    if keep == 0.0 {
+        let solid = [
+            source[0].round() as u8,
+            source[1].round() as u8,
+            source[2].round() as u8,
+            255,
+        ];
+        for row in rect.y..rect.y + rect.height {
+            let start = (row as usize * store.width as usize + rect.x as usize) * 4;
+            let end = start + rect.width as usize * 4;
+            store.pixels[start..end].as_chunks_mut::<4>().0.fill(solid);
+        }
+        return;
+    }
+    if rect.width * rect.height >= 64 {
+        let lut: [[u8; 256]; 4] = std::array::from_fn(|ch| {
+            let src = if ch < 3 { source[ch] } else { alpha * 255.0 };
+            std::array::from_fn(|old| (src + f64::from(old as u8) * keep).round() as u8)
+        });
+        for row in rect.y..rect.y + rect.height {
+            let start = (row as usize * store.width as usize + rect.x as usize) * 4;
+            let end = start + rect.width as usize * 4;
+            for pixel in store.pixels[start..end].as_chunks_mut::<4>().0 {
+                pixel[0] = lut[0][pixel[0] as usize];
+                pixel[1] = lut[1][pixel[1] as usize];
+                pixel[2] = lut[2][pixel[2] as usize];
+                pixel[3] = lut[3][pixel[3] as usize];
+            }
+        }
+        return;
+    }
     for row in rect.y..rect.y + rect.height {
         let start = (row as usize * store.width as usize + rect.x as usize) * 4;
         let end = start + rect.width as usize * 4;
@@ -2539,13 +2993,16 @@ fn contents_damage(
     scale: (f64, f64),
     clip: Rect,
 ) -> Option<Rect> {
+    let rect = read_node(layer, |node| {
+        node.map_or_else(unit_contents_rect, |node| node.contents_rect)
+    });
     if let Some(source) = iosurface::pixels(contents as CFTypeRef) {
         let contents_scale = crate::layer::contents_scale_of(layer);
         return source_area(place(
             gravity,
             bounds,
-            source.width as f64 / contents_scale * scale.0,
-            source.height as f64 / contents_scale * scale.1,
+            source.width as f64 * rect.size.width.abs() / contents_scale * scale.0,
+            source.height as f64 * rect.size.height.abs() / contents_scale * scale.1,
         ))
         .map(|area| area.intersection(&clip))
         .filter(|area| !area.is_empty());
@@ -2573,6 +3030,19 @@ fn contents_stay_in_bounds(gravity: Gravity) -> bool {
     matches!(gravity, Gravity::Resize | Gravity::ResizeAspect)
 }
 
+fn source_index(origin: f64, length: f64, unit: f64, pixels: usize) -> usize {
+    if pixels == 0 {
+        return 0;
+    }
+    let coordinate = origin + unit * length;
+    let coordinate = if coordinate.is_finite() {
+        coordinate.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    ((coordinate * pixels as f64).floor() as usize).min(pixels - 1)
+}
+
 /// Draw `layer`'s contents into `store` for a layer at `bounds` in window
 /// pixels, `scale` window pixels to the point, within `clip`, source-over.
 fn draw_contents(
@@ -2586,8 +3056,10 @@ fn draw_contents(
     if opacity <= 0.0 || bounds.is_empty() || clip.is_empty() {
         return;
     }
-    let gravity = read_node(layer, |node| {
-        node.map_or(Gravity::Resize, |node| node.gravity)
+    let (gravity, contents_rect) = read_node(layer, |node| {
+        node.map_or((Gravity::Resize, unit_contents_rect()), |node| {
+            (node.gravity, node.contents_rect)
+        })
     });
     // Do not advance the snapshot of a surface unless its *source image*
     // intersects the pixels actually being repainted. Checking layer bounds
@@ -2611,8 +3083,8 @@ fn draw_contents(
         let placed = place(
             gravity,
             bounds,
-            source.width as f64 / contents_scale * scale.0,
-            source.height as f64 / contents_scale * scale.1,
+            source.width as f64 * contents_rect.size.width.abs() / contents_scale * scale.0,
+            source.height as f64 * contents_rect.size.height.abs() / contents_scale * scale.1,
         );
         let (x, y, width, height) = placed;
         let Some(area) = source_area(placed) else {
@@ -2635,6 +3107,7 @@ fn draw_contents(
             && width == source.width as f64
             && height == source.height as f64
             && opacity >= 1.0
+            && contents_rect == unit_contents_rect()
         {
             composite_identity_bgra(store, &source, area, x.round() as i64, y.round() as i64);
             return;
@@ -2642,13 +3115,23 @@ fn draw_contents(
         let columns: Vec<usize> = (area.x..area.x + area.width)
             .map(|column| {
                 let u = (column as f64 + 0.5 - x) / width;
-                ((u * source.width as f64) as usize).min(source.width - 1)
+                source_index(
+                    contents_rect.origin.x,
+                    contents_rect.size.width,
+                    u,
+                    source.width,
+                )
             })
             .collect();
         let fraction = (opacity.min(1.0) * 256.0).round() as u32;
         for row in area.y..area.y + area.height {
             let v = (row as f64 + 0.5 - y) / height;
-            let from = ((v * source.height as f64) as usize).min(source.height - 1);
+            let from = source_index(
+                contents_rect.origin.y,
+                contents_rect.size.height,
+                v,
+                source.height,
+            );
             let from = &source.bytes[from * source.stride..from * source.stride + source.width * 4];
             let base = (row as usize * store.width as usize + area.x as usize) * 4;
             let to = &mut store.pixels[base..base + area.width as usize * 4];
@@ -2880,10 +3363,7 @@ pub(crate) fn render_with_root_opacity(
             };
             let mut animating = retire(root, now);
             // The root layer's space is the view's bounds.
-            let origin = NSPoint {
-                x: view_bounds.origin.x - root_presented.bounds_origin.x,
-                y: view_bounds.origin.y - root_presented.bounds_origin.y,
-            };
+            let origin = mapping.root_origin(root_presented.bounds);
             for tile in capture_scratch_clips(root, store, clip) {
                 for &child in &root_presented.sublayers {
                     animating |= draw_layer(
@@ -3129,16 +3609,14 @@ fn draw_layer_filtered(
             );
         }
     }
-    let inner = NSPoint {
-        x: frame.origin.x - presented.bounds_origin.x,
-        y: frame.origin.y - presented.bounds_origin.y,
-    };
+    let child_mapping = mapping.for_layer(&presented, origin);
+    let inner = NSPoint::default();
     if presented.masks_to_bounds && !presented.sublayers.is_empty() {
         paint_rounded_contribution(store, pixels, contents_clip, rounded_radius, |store| {
             for child in presented.sublayers {
                 animating |= draw_layer_filtered(
                     store,
-                    mapping,
+                    &child_mapping,
                     child as Id,
                     inner,
                     contents_clip,
@@ -3155,7 +3633,7 @@ fn draw_layer_filtered(
         for child in presented.sublayers {
             animating |= draw_layer_filtered(
                 store,
-                mapping,
+                &child_mapping,
                 child as Id,
                 inner,
                 clip,
@@ -3360,14 +3838,12 @@ fn layer_paint_extent(
     } else {
         clip
     };
-    let inner = NSPoint {
-        x: frame.origin.x - shown.bounds_origin.x,
-        y: frame.origin.y - shown.bounds_origin.y,
-    };
+    let child_mapping = mapping.for_layer(&shown, origin);
+    let inner = NSPoint::default();
     for child in shown.sublayers {
         if let Some(part) = layer_paint_extent(
             child as Id,
-            mapping,
+            &child_mapping,
             inner,
             child_clip,
             excluded,
@@ -3397,10 +3873,7 @@ pub(crate) fn metal_sublayers_extent_selected(
     let root_clip = presented
         .masks_to_bounds
         .then_some(mapping.to_pixels(mapping.view_bounds));
-    let origin = NSPoint {
-        x: mapping.view_bounds.origin.x - presented.bounds_origin.x,
-        y: mapping.view_bounds.origin.y - presented.bounds_origin.y,
-    };
+    let origin = mapping.root_origin(presented.bounds);
 
     let mut union: Option<Rect> = None;
     for child in presented.sublayers {
@@ -3446,10 +3919,7 @@ pub(crate) fn render_metal_sublayers_selected(
     } else {
         clip
     };
-    let origin = NSPoint {
-        x: mapping.view_bounds.origin.x - presented.bounds_origin.x,
-        y: mapping.view_bounds.origin.y - presented.bounds_origin.y,
-    };
+    let origin = mapping.root_origin(presented.bounds);
     let mut animating = false;
     for tile in capture_scratch_clips(root, store, clip) {
         for &child in &presented.sublayers {
@@ -3492,6 +3962,19 @@ pub(crate) fn install() {
         "setPosition:" => set_position, c"v32@0:8{CGPoint=dd}16";
         "anchorPoint" => anchor_point, c"{CGPoint=dd}16@0:8";
         "setAnchorPoint:" => set_anchor_point, c"v32@0:8{CGPoint=dd}16";
+        "sublayerTransform" => sublayer_transform, c"{CATransform3D=dddddddddddddddd}16@0:8";
+        "setSublayerTransform:" => set_sublayer_transform, c"v144@0:8{CATransform3D=dddddddddddddddd}16";
+        "isGeometryFlipped" => is_geometry_flipped, c"c16@0:8";
+        "setGeometryFlipped:" => set_geometry_flipped, c"v20@0:8c16";
+        "autoresizingMask" => autoresizing_mask, c"I16@0:8";
+        "setAutoresizingMask:" => set_autoresizing_mask, c"v20@0:8I16";
+        "resizeSublayersWithOldSize:" => resize_sublayers, c"v32@0:8{CGSize=dd}16";
+        "resizeWithOldSuperlayerSize:" => resize_with_old_superlayer_size, c"v32@0:8{CGSize=dd}16";
+        "size" => size, c"{CGSize=dd}16@0:8";
+        "needsLayoutOnGeometryChange" => needs_layout_on_geometry_change, c"c16@0:8";
+        "setNeedsLayoutOnGeometryChange:" => set_needs_layout_on_geometry_change, c"v20@0:8c16";
+        "isFlipped" => is_geometry_flipped, c"c16@0:8";
+        "setFlipped:" => set_geometry_flipped, c"v20@0:8c16";
         "backgroundColor" => background_color, c"^{CGColor=}16@0:8";
         "setBackgroundColor:" => set_background_color, c"v24@0:8^{CGColor=}16";
         "sublayers" => sublayers, c"@16@0:8";
@@ -3501,6 +3984,8 @@ pub(crate) fn install() {
         "removeFromSuperlayer" => remove_from_superlayer, c"v16@0:8";
         "masksToBounds" => masks_to_bounds, c"c16@0:8";
         "setMasksToBounds:" => set_masks_to_bounds, c"v20@0:8c16";
+        "edgeAntialiasingMask" => edge_antialiasing_mask, c"I16@0:8";
+        "setEdgeAntialiasingMask:" => set_edge_antialiasing_mask, c"v20@0:8I16";
         "cornerRadius" => corner_radius, c"d16@0:8";
         "setCornerRadius:" => set_corner_radius, c"v24@0:8d16";
         "zPosition" => z_position, c"d16@0:8";
@@ -3510,6 +3995,10 @@ pub(crate) fn install() {
         "opacity" => opacity, c"f16@0:8";
         "contents" => contents, c"@16@0:8";
         "setContents:" => set_contents, c"v24@0:8@16";
+        "setContentsChanged" => set_contents_changed, c"v16@0:8";
+        "reloadValueForKeyPath:" => reload_value_for_key_path, c"v24@0:8@16";
+        "contentsRect" => contents_rect_property, c"{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8";
+        "setContentsRect:" => set_contents_rect, c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
         "contentsGravity" => contents_gravity, c"@16@0:8";
         "setContentsGravity:" => set_contents_gravity, c"v24@0:8@16";
         "setOpacity:" => set_opacity, c"v20@0:8f16";
@@ -3587,6 +4076,100 @@ pub(crate) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sublayer_transform_round_trips_and_projects_about_the_parent_anchor() {
+        assert_eq!(std::mem::size_of::<CATransform3D>(), 16 * size_of::<f64>());
+        let layer = 0x01ca_1136_usize as Id;
+        let transform = CATransform3D {
+            m11: 2.0,
+            m22: 3.0,
+            m41: 7.0,
+            m42: -5.0,
+            ..TRANSFORM_3D_IDENTITY
+        };
+        unsafe {
+            set_sublayer_transform(layer, std::ptr::null(), transform);
+            assert_eq!(sublayer_transform(layer, std::ptr::null()), transform);
+        }
+        let affine = transform.affine_about(
+            NSRect {
+                origin: NSPoint { x: 10.0, y: 20.0 },
+                size: NSSize {
+                    width: 100.0,
+                    height: 80.0,
+                },
+            },
+            NSPoint { x: 0.5, y: 0.5 },
+        );
+        // The parent's anchor remains the scaling origin, then the explicit
+        // translation moves it.
+        assert_eq!(affine.apply(60.0, 60.0), (67.0, 55.0));
+        assert_eq!(affine.apply(10.0, 20.0), (-33.0, -65.0));
+    }
+
+    #[test]
+    fn sublayer_transform_methods_use_quartzcores_large_struct_abi() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"CALayer").unwrap();
+        let getter = class
+            .method(objc::sel::get("sublayerTransform"))
+            .expect("getter installed");
+        let setter = class
+            .method(objc::sel::get("setSublayerTransform:"))
+            .expect("setter installed");
+        assert_eq!(
+            unsafe { std::ffi::CStr::from_ptr(getter.types()) },
+            c"{CATransform3D=dddddddddddddddd}16@0:8"
+        );
+        assert_eq!(
+            unsafe { std::ffi::CStr::from_ptr(setter.types()) },
+            c"v144@0:8{CATransform3D=dddddddddddddddd}16"
+        );
+    }
+
+    #[test]
+    fn contents_rect_round_trips_and_selects_normalized_source_pixels() {
+        let layer = 0x01ca_1137_usize as Id;
+        assert_eq!(
+            unsafe { contents_rect_property(layer, std::ptr::null()) },
+            unit_contents_rect()
+        );
+        let rect = NSRect {
+            origin: NSPoint { x: 0.5, y: -0.25 },
+            size: NSSize {
+                width: 0.5,
+                height: 1.5,
+            },
+        };
+        unsafe {
+            set_contents_rect(layer, std::ptr::null(), rect);
+            assert_eq!(contents_rect_property(layer, std::ptr::null()), rect);
+        }
+        assert_eq!(source_index(0.5, 0.5, 0.25, 8), 5);
+        assert_eq!(source_index(0.5, 0.5, 0.75, 8), 7);
+        assert_eq!(source_index(-0.25, 1.5, 0.0, 8), 0);
+        assert_eq!(source_index(-0.25, 1.5, 1.0, 8), 7);
+    }
+
+    #[test]
+    fn edge_antialiasing_mask_defaults_to_all_edges_and_keeps_four_bits() {
+        let layer = 0x01ca_1138_usize as Id;
+        assert_eq!(
+            unsafe { edge_antialiasing_mask(layer, std::ptr::null()) },
+            0xF
+        );
+        unsafe { set_edge_antialiasing_mask(layer, std::ptr::null(), 0x12) };
+        assert_eq!(
+            unsafe { edge_antialiasing_mask(layer, std::ptr::null()) },
+            0x2
+        );
+        unsafe { set_edge_antialiasing_mask(layer, std::ptr::null(), 0) };
+        assert_eq!(
+            unsafe { edge_antialiasing_mask(layer, std::ptr::null()) },
+            0
+        );
+    }
 
     thread_local! {
         static SNAPSHOT_PAUSE: std::cell::RefCell<Option<(
@@ -3708,7 +4291,12 @@ mod tests {
     fn send<A, R>(receiver: Id, selector: &str, argument: A) -> R {
         // SAFETY: each test sends a selector whose prototype is `(id, SEL, A)`.
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, A) -> R = std::mem::transmute(objc::msg::entry());
+            let entry = if size_of::<R>() > 16 {
+                objc::msg::entry_stret()
+            } else {
+                objc::msg::entry()
+            };
+            let f: unsafe extern "C" fn(Id, Sel, A) -> R = std::mem::transmute(entry);
             f(receiver, objc::sel::get(selector), argument)
         }
     }
@@ -3988,14 +4576,23 @@ mod tests {
     }
 
     fn publish(surface: CFTypeRef, bytes: [u8; 8]) {
-        // SAFETY: this test owns a 2x1 surface and brackets its CPU writes.
+        // SAFETY: this test owns at least two BGRA pixels and brackets its writes.
         unsafe {
             assert_eq!(
                 iosurface::IOSurfaceLock(surface, 0, std::ptr::null_mut()),
                 0
             );
             let base = iosurface::IOSurfaceGetBaseAddress(surface) as *mut u8;
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), base, 8);
+            let width = iosurface::IOSurfaceGetWidth(surface);
+            let stride = iosurface::IOSurfaceGetBytesPerRow(surface);
+            assert!(width * iosurface::IOSurfaceGetHeight(surface) >= 2);
+            for pixel in 0..2 {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr().add(pixel * 4),
+                    base.add((pixel / width) * stride + (pixel % width) * 4),
+                    4,
+                );
+            }
             assert_eq!(
                 iosurface::IOSurfaceUnlock(surface, 0, std::ptr::null_mut()),
                 0
@@ -6055,6 +6652,142 @@ mod tests {
         objc::arc::pool_pop(pool);
     }
 
+    #[test]
+    fn resizing_layer_bounds_applies_native_springs_and_rounding_recursively() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let class = objc::class::ptr(objc::class::lookup(c"CALayer").unwrap()) as Id;
+        let root: Id = send(class, "layer", ());
+        let child: Id = send(class, "layer", ());
+        let grandchild: Id = send(class, "layer", ());
+        send::<NSRect, ()>(root, "setBounds:", rect(0., 0., 100., 100.));
+        send::<NSRect, ()>(child, "setFrame:", rect(10., 20., 30., 40.));
+        send::<NSRect, ()>(grandchild, "setFrame:", rect(1., 1., 5., 6.));
+        send::<u32, ()>(child, "setAutoresizingMask:", 0x1b);
+        send::<u32, ()>(grandchild, "setAutoresizingMask:", 0x12);
+        send::<Id, ()>(root, "addSublayer:", child);
+        send::<Id, ()>(child, "addSublayer:", grandchild);
+        send::<NSRect, ()>(root, "setBounds:", rect(0., 0., 130., 170.));
+        assert_eq!(
+            send::<(), NSRect>(child, "frame", ()),
+            rect(30., 66., 40., 64.)
+        );
+        assert_eq!(
+            send::<(), NSRect>(grandchild, "frame", ()),
+            rect(1., 1., 15., 30.)
+        );
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn unknown_autoresizing_bits_still_round_but_zero_mask_preserves_the_frame() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let class = objc::class::ptr(objc::class::lookup(c"CALayer").unwrap()) as Id;
+        let root: Id = send(class, "layer", ());
+        let child: Id = send(class, "layer", ());
+        send::<NSRect, ()>(root, "setBounds:", rect(0., 0., 100., 100.));
+        let fractional = rect(-2.25, 3.75, 4.5, 9.125);
+        send::<NSRect, ()>(child, "setFrame:", fractional);
+        send::<Id, ()>(root, "addSublayer:", child);
+        send::<NSRect, ()>(root, "setBounds:", rect(1., 0., 100., 100.));
+        assert_eq!(send::<(), NSRect>(child, "frame", ()), fractional);
+        send::<u32, ()>(child, "setAutoresizingMask:", 0x8000_0000);
+        assert_eq!(send::<(), u32>(child, "autoresizingMask", ()), 0x8000_0000);
+        send::<NSRect, ()>(root, "setBounds:", rect(2., 0., 100., 100.));
+        assert_eq!(
+            send::<(), NSRect>(child, "frame", ()),
+            rect(-3., 3., 6., 10.)
+        );
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn fractional_flipped_bounds_share_pixel_damage_extent_and_mask_coordinates() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let view: Id = send(
+            objc::object::create_instance(objc::class::lookup(c"NSView").unwrap(), 0),
+            "initWithFrame:",
+            rect(0., 0., 12., 12.),
+        );
+        send::<NSRect, ()>(view, "setBounds:", rect(1.25, -2.5, 12., 12.));
+        let ca = objc::class::ptr(objc::class::lookup(c"CALayer").unwrap()) as Id;
+        let metal = objc::class::ptr(objc::class::lookup(c"CAMetalLayer").unwrap()) as Id;
+        let root: Id = send(metal, "layer", ());
+        let container: Id = send(ca, "layer", ());
+        let child: Id = send(ca, "layer", ());
+        send::<Id, ()>(view, "setLayer:", root);
+        send::<NSRect, ()>(root, "setBounds:", rect(-0.5, 0.75, 12., 12.));
+        send::<NSRect, ()>(container, "setFrame:", rect(2.25, 3.5, 7.5, 6.25));
+        send::<NSRect, ()>(container, "setBounds:", rect(0.5, -1.25, 7.5, 6.25));
+        send::<NSRect, ()>(child, "setFrame:", rect(1.25, 0.5, 1.5, 2.25));
+        send::<Id, ()>(root, "addSublayer:", container);
+        send::<Id, ()>(container, "addSublayer:", child);
+        send::<u8, ()>(container, "setGeometryFlipped:", 1);
+        send::<u8, ()>(container, "setMasksToBounds:", 1);
+        let surface = surface();
+        publish(surface, [0, 0, 255, 255, 0, 0, 255, 255]);
+        send::<CFTypeRef, ()>(child, "setContents:", surface);
+        let viewport = Rect {
+            x: 0,
+            y: 0,
+            width: 18,
+            height: 18,
+        };
+        let expected = Rect {
+            x: 5,
+            y: 7,
+            width: 3,
+            height: 4,
+        };
+        let mut store = Store::for_tests(18, 18);
+        render_metal_sublayers_selected(view, &mut store, viewport, viewport, &[], &[]);
+        for y in 0..18 {
+            for x in 0..18 {
+                let pixel = &store.pixels[(y * 18 + x) * 4..(y * 18 + x + 1) * 4];
+                assert_eq!(
+                    pixel,
+                    if (5..8).contains(&x) && (7..11).contains(&y) {
+                        &[0, 0, 255, 255]
+                    } else {
+                        &[0, 0, 0, 0]
+                    },
+                    "pixel ({x}, {y})"
+                );
+            }
+        }
+        assert_eq!(
+            metal_sublayers_extent_selected(view, viewport, &[]),
+            Some(expected)
+        );
+        let now = darwin::mach::media_time();
+        let masks = scene_masks_below(child, root, now);
+        assert_eq!(masks, [(rect(2.25, 3.5, 7.5, 6.25), 0.)]);
+        assert_eq!(
+            project_view_layer_rect(view, viewport, masks[0].0),
+            Some(Rect {
+                x: 4,
+                y: 5,
+                width: 11,
+                height: 9,
+            })
+        );
+        publish(surface, [0, 255, 0, 255, 0, 255, 0, 255]);
+        let mut damage = Vec::new();
+        scan_surface_tree(
+            root,
+            &Mapping::for_view(view, viewport).unwrap(),
+            viewport,
+            now,
+            &mut damage,
+        );
+        assert_eq!(damage, [expected]);
+        unsafe { corefoundation::api::CFRelease(surface) };
+        objc::arc::release(view);
+        objc::arc::pool_pop(pool);
+    }
+
     /// A drawable larger than its layer, as a program that rounds its drawable
     /// size up allocates, shows at its own size from where the gravity puts
     /// it; under the default gravity it is scaled to the bounds.
@@ -6095,6 +6828,287 @@ mod tests {
             contents_rect(layer, bounds, (1., 1.), drawable),
             Some(halved)
         );
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn geometry_changes_request_layout_for_descendants_and_masks() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let class = objc::class::ptr(objc::class::lookup(c"CALayer").unwrap()) as Id;
+        let root: Id = send(class, "layer", ());
+        let child: Id = send(class, "layer", ());
+        let mask: Id = send(class, "layer", ());
+        assert_eq!(send::<(), u8>(root, "needsLayoutOnGeometryChange", ()), 1);
+        send::<Id, ()>(root, "addSublayer:", child);
+        send::<Id, ()>(root, "setMask:", mask);
+        send::<u8, ()>(child, "setNeedsLayoutOnGeometryChange:", 0);
+        send::<u8, ()>(root, "setGeometryFlipped:", 255);
+        assert_eq!(send::<(), u8>(root, "needsLayout", ()), 1);
+        assert_eq!(send::<(), u8>(child, "needsLayout", ()), 0);
+        assert_eq!(send::<(), u8>(mask, "needsLayout", ()), 1);
+        send::<(), ()>(root, "layoutIfNeeded", ());
+        send::<(), ()>(mask, "layoutIfNeeded", ());
+        send::<u8, ()>(root, "setGeometryFlipped:", 1);
+        assert_eq!(send::<(), u8>(root, "needsLayout", ()), 0);
+        assert_eq!(send::<(), u8>(mask, "needsLayout", ()), 0);
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn geometry_flip_moves_children_without_inverting_their_contents() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let view: Id = send(
+            objc::object::create_instance(objc::class::lookup(c"NSView").unwrap(), 0),
+            "initWithFrame:",
+            rect(0., 0., 12., 12.),
+        );
+        let ca = objc::class::ptr(objc::class::lookup(c"CALayer").unwrap()) as Id;
+        let metal = objc::class::ptr(objc::class::lookup(c"CAMetalLayer").unwrap()) as Id;
+        let root: Id = send(metal, "layer", ());
+        let container: Id = send(ca, "layer", ());
+        let child: Id = send(ca, "layer", ());
+        send::<Id, ()>(view, "setLayer:", root);
+        send::<NSRect, ()>(container, "setFrame:", rect(2., 2., 8., 8.));
+        send::<NSRect, ()>(child, "setFrame:", rect(1., 1., 1., 2.));
+        send::<Id, ()>(root, "addSublayer:", container);
+        send::<Id, ()>(container, "addSublayer:", child);
+        let surface = surface_sized(1, 2);
+        publish(surface, [0, 0, 255, 255, 0, 255, 0, 255]);
+        send::<CFTypeRef, ()>(child, "setContents:", surface);
+        let viewport = Rect {
+            x: 0,
+            y: 0,
+            width: 12,
+            height: 12,
+        };
+        let render = || {
+            let mut pixels = Store::for_tests(12, 12);
+            render_metal_sublayers_selected(view, &mut pixels, viewport, viewport, &[], &[]);
+            pixels
+        };
+        let before = render();
+        assert_eq!(
+            &before.pixels[(7 * 12 + 3) * 4..(7 * 12 + 4) * 4],
+            &[0, 0, 255, 255]
+        );
+        assert_eq!(
+            &before.pixels[(8 * 12 + 3) * 4..(8 * 12 + 4) * 4],
+            &[0, 255, 0, 255]
+        );
+        send::<u8, ()>(container, "setGeometryFlipped:", 1);
+        assert_eq!(send::<(), u8>(container, "isGeometryFlipped", ()), 1);
+        let after = render();
+        assert_eq!(
+            &after.pixels[(3 * 12 + 3) * 4..(3 * 12 + 4) * 4],
+            &[0, 0, 255, 255]
+        );
+        assert_eq!(
+            &after.pixels[(4 * 12 + 3) * 4..(4 * 12 + 4) * 4],
+            &[0, 255, 0, 255]
+        );
+        assert!(
+            after.pixels[(7 * 12 + 3) * 4..(7 * 12 + 4) * 4]
+                .iter()
+                .all(|v| *v == 0)
+        );
+        send::<u8, ()>(child, "setFlipped:", 255);
+        assert_eq!(send::<(), u8>(child, "isFlipped", ()), 1);
+        assert_eq!(render().pixels, after.pixels);
+        unsafe { corefoundation::api::CFRelease(surface) };
+        objc::arc::release(view);
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn flipped_masks_damage_and_extents_share_the_layer_projection() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let view: Id = send(
+            objc::object::create_instance(objc::class::lookup(c"NSView").unwrap(), 0),
+            "initWithFrame:",
+            rect(0., 0., 12., 12.),
+        );
+        let ca = objc::class::ptr(objc::class::lookup(c"CALayer").unwrap()) as Id;
+        let metal = objc::class::ptr(objc::class::lookup(c"CAMetalLayer").unwrap()) as Id;
+        let root: Id = send(metal, "layer", ());
+        let outer: Id = send(ca, "layer", ());
+        let mask: Id = send(ca, "layer", ());
+        let child: Id = send(ca, "layer", ());
+        send::<Id, ()>(view, "setLayer:", root);
+        send::<NSRect, ()>(outer, "setFrame:", rect(2., 2., 8., 8.));
+        send::<NSRect, ()>(mask, "setFrame:", rect(1., 1., 2., 2.));
+        send::<u8, ()>(mask, "setMasksToBounds:", 1);
+        send::<NSRect, ()>(child, "setFrame:", rect(0., 0., 1., 2.));
+        send::<Id, ()>(root, "addSublayer:", outer);
+        send::<Id, ()>(outer, "addSublayer:", mask);
+        send::<Id, ()>(mask, "addSublayer:", child);
+        send::<u8, ()>(outer, "setGeometryFlipped:", 1);
+        let surface = surface_sized(1, 2);
+        publish(surface, [0, 0, 255, 255, 0, 255, 0, 255]);
+        send::<CFTypeRef, ()>(child, "setContents:", surface);
+        let viewport = Rect {
+            x: 0,
+            y: 0,
+            width: 12,
+            height: 12,
+        };
+        let now = darwin::mach::media_time();
+        let masks = scene_masks_below(child, root, now);
+        assert_eq!(masks, [(rect(3., 7., 2., 2.), 0.)]);
+        assert_eq!(
+            project_view_layer_rect(view, viewport, masks[0].0),
+            Some(Rect {
+                x: 3,
+                y: 3,
+                width: 2,
+                height: 2
+            })
+        );
+        let expected = Rect {
+            x: 3,
+            y: 3,
+            width: 1,
+            height: 2,
+        };
+        assert_eq!(
+            metal_sublayers_extent_selected(view, viewport, &[]),
+            Some(expected)
+        );
+        let mut store = Store::for_tests(12, 12);
+        render_metal_sublayers_selected(view, &mut store, viewport, viewport, &[], &[]);
+        publish(surface, [255, 0, 0, 255, 0, 255, 0, 255]);
+        let mut damage = Vec::new();
+        scan_surface_tree(
+            root,
+            &Mapping::for_view(view, viewport).unwrap(),
+            viewport,
+            now,
+            &mut damage,
+        );
+        assert_eq!(damage, [expected]);
+        unsafe { corefoundation::api::CFRelease(surface) };
+        objc::arc::release(view);
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn fill_fast_paths_match_exact_per_channel_rounding() {
+        let mut store_fast = Store::for_tests(16, 8);
+        let mut store_ref = Store::for_tests(16, 8);
+        for (i, b) in store_fast.pixels.iter_mut().enumerate() {
+            *b = ((i * 37 + 11) & 0xff) as u8;
+        }
+        store_ref.pixels.clone_from(&store_fast.pixels);
+
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 16,
+            height: 8,
+        };
+        let color = [0.23, 0.61, 0.87, 0.73];
+        let opacity = 0.81;
+        fill(&mut store_fast, rect, color, opacity);
+
+        let alpha = (color[3] * opacity).clamp(0.0, 1.0);
+        let source = [color[2], color[1], color[0]].map(|c| c.clamp(0.0, 1.0) * alpha * 255.0);
+        let keep = 1.0 - alpha;
+        for pixel in store_ref.pixels.as_chunks_mut::<4>().0 {
+            for ch in 0..3 {
+                pixel[ch] = (source[ch] + f64::from(pixel[ch]) * keep).round() as u8;
+            }
+            pixel[3] = (alpha * 255.0 + f64::from(pixel[3]) * keep).round() as u8;
+        }
+        assert_eq!(store_fast.pixels, store_ref.pixels);
+
+        // Opaque fill (keep == 0.0)
+        fill(&mut store_fast, rect, [0.15, 0.45, 0.95, 1.0], 1.0);
+        let expected = [
+            (0.95_f64 * 255.0).round() as u8,
+            (0.45_f64 * 255.0).round() as u8,
+            (0.15_f64 * 255.0).round() as u8,
+            255,
+        ];
+        assert!(
+            store_fast
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| *px == expected)
+        );
+    }
+
+    #[test]
+    fn set_contents_changed_and_reload_value_revalidate_in_place_surface_edits() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let view = objc::object::create_instance(objc::class::lookup(c"NSView").unwrap(), 0);
+        let view: Id = send(view, "initWithFrame:", rect(0.0, 0.0, 2.0, 1.0));
+        send::<isize, ()>(view, "setLayerContentsPlacement:", 11);
+        send::<u8, ()>(view, "setWantsLayer:", 1);
+        let layer: Id = send(view, "layer", ());
+        let surface = surface();
+        publish(surface, [0, 0, 255, 255, 0, 255, 0, 255]);
+        send::<Id, ()>(layer, "setContents:", surface as Id);
+
+        let whole = Rect {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 1,
+        };
+        let mut store = Store::for_tests(2, 1);
+        render(view, &mut store, whole, whole, Pass::Background);
+        assert_eq!(store.pixels, [0, 0, 255, 255, 0, 255, 0, 255]);
+
+        // Mutate the surface directly through IOSurfaceGetBaseAddress without
+        // advancing the lock/unlock publication counter, then notify CALayer.
+        // SAFETY: test owns the surface and mutates 8 bytes within its 2x1 row.
+        unsafe {
+            let base = iosurface::IOSurfaceGetBaseAddress(surface).cast::<u8>();
+            std::ptr::copy_nonoverlapping([255u8, 0, 0, 255, 255, 255, 0, 255].as_ptr(), base, 8);
+        }
+        send::<(), ()>(layer, "setContentsChanged", ());
+        render(view, &mut store, whole, whole, Pass::Background);
+        assert_eq!(store.pixels, [255, 0, 0, 255, 255, 255, 0, 255]);
+        // SAFETY: live surface.
+        assert_eq!(unsafe { iosurface::IOSurfaceIsInUse(surface) }, 1);
+
+        // Repeat via `-reloadValueForKeyPath:@"contents"`.
+        // SAFETY: test owns the surface and mutates 8 bytes within its 2x1 row.
+        unsafe {
+            let base = iosurface::IOSurfaceGetBaseAddress(surface).cast::<u8>();
+            std::ptr::copy_nonoverlapping([10u8, 20, 30, 255, 40, 50, 60, 255].as_ptr(), base, 8);
+        }
+        let contents_key = foundation::string::from_str("contents");
+        send::<Id, ()>(layer, "reloadValueForKeyPath:", contents_key);
+        objc::arc::release(contents_key);
+        render(view, &mut store, whole, whole, Pass::Background);
+        assert_eq!(store.pixels, [10, 20, 30, 255, 40, 50, 60, 255]);
+
+        // Empty or nil key paths are no-ops; another property bumps revision.
+        let before_rev = native_scene_tree_revision(layer);
+        let empty_key = foundation::string::from_str("");
+        send::<Id, ()>(layer, "reloadValueForKeyPath:", std::ptr::null_mut());
+        send::<Id, ()>(layer, "reloadValueForKeyPath:", empty_key);
+        objc::arc::release(empty_key);
+        assert_eq!(native_scene_tree_revision(layer), before_rev);
+
+        let opacity_key = foundation::string::from_str("opacity");
+        send::<Id, ()>(layer, "reloadValueForKeyPath:", opacity_key);
+        objc::arc::release(opacity_key);
+        assert_ne!(native_scene_tree_revision(layer), before_rev);
+
+        send::<Id, ()>(layer, "setContents:", std::ptr::null_mut());
+        // SAFETY: live surface; release test ownership after layer let go.
+        unsafe {
+            assert_eq!(iosurface::IOSurfaceIsInUse(surface), 0);
+            corefoundation::api::CFRelease(surface);
+        }
+        objc::arc::release(view);
         objc::arc::pool_pop(pool);
     }
 }

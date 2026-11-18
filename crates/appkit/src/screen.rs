@@ -1749,6 +1749,10 @@ pub unsafe extern "C" fn CGWarpMouseCursorPosition(point: foundation::geometry::
 /// look keeps its deltas. Any other interval is reported once rather than kept.
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn CGSetLocalEventsSuppressionInterval(seconds: f64) -> i32 {
+    if !(0.0..=10.0).contains(&seconds) {
+        // kCGErrorIllegalArgument, including NaN.
+        return 1007;
+    }
     static TOLD: std::sync::Once = std::sync::Once::new();
     if seconds != 0.0 {
         TOLD.call_once(|| {

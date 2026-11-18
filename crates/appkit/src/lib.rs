@@ -259,6 +259,19 @@ exports::exports! {
         "CGSetLocalEventsSuppressionInterval" => screen::CGSetLocalEventsSuppressionInterval,
         "CGAssociateMouseAndMouseCursorPosition" => screen::CGAssociateMouseAndMouseCursorPosition,
         "CGEventSourceKeyState" => screen::CGEventSourceKeyState,
+        "CGEventSourceCreate" => cgevent::source::CGEventSourceCreate,
+        "CGEventSourceGetTypeID" => cgevent::source::CGEventSourceGetTypeID,
+        "CGEventSourceGetSourceStateID" => cgevent::source::CGEventSourceGetSourceStateID,
+        "CGEventSourceSetLocalEventsSuppressionInterval" => cgevent::source::CGEventSourceSetLocalEventsSuppressionInterval,
+        "CGEventSourceGetLocalEventsSuppressionInterval" => cgevent::source::CGEventSourceGetLocalEventsSuppressionInterval,
+        "CGEventSourceGetKeyboardType" => cgevent::source::CGEventSourceGetKeyboardType,
+        "CGEventSourceSetKeyboardType" => cgevent::source::CGEventSourceSetKeyboardType,
+        "CGEventSourceGetPixelsPerLine" => cgevent::source::CGEventSourceGetPixelsPerLine,
+        "CGEventSourceSetPixelsPerLine" => cgevent::source::CGEventSourceSetPixelsPerLine,
+        "CGEventSourceGetUserData" => cgevent::source::CGEventSourceGetUserData,
+        "CGEventSourceSetUserData" => cgevent::source::CGEventSourceSetUserData,
+        "CGEventSourceGetLocalEventsFilterDuringSuppressionState" => cgevent::source::CGEventSourceGetLocalEventsFilterDuringSuppressionState,
+        "CGEventSourceSetLocalEventsFilterDuringSuppressionState" => cgevent::source::CGEventSourceSetLocalEventsFilterDuringSuppressionState,
         "CGEventCreate" => cgevent::CGEventCreate,
         "CGEventGetLocation" => cgevent::CGEventGetLocation,
         "CGEventCreateMouseEvent" => cgevent::CGEventCreateMouseEvent,
@@ -405,12 +418,16 @@ exports::exports! {
 }
 
 pub fn ns_app_cell() -> u64 {
-    corefoundation::base::global_cell("_NSApp", 0)
+    application::global_cell()
 }
 
 // CoreGraphics exports these structures themselves, rather than pointers to
 // them. A guest loads their addresses from its GOT and copies the fields.
 static CG_AFFINE_TRANSFORM_IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+/// QuartzCore's 4x4 identity matrix, row-major in `CATransform3D` field order.
+static CA_TRANSFORM_3D_IDENTITY: [f64; 16] = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+];
 /// `{{-CGFLOAT_MAX / 2, -CGFLOAT_MAX / 2}, {CGFLOAT_MAX, CGFLOAT_MAX}}`.
 static CG_RECT_INFINITE: [f64; 4] = [f64::MAX / -2.0, f64::MAX / -2.0, f64::MAX, f64::MAX];
 
@@ -422,6 +439,10 @@ pub fn data_symbols() -> Vec<(String, u64)> {
     out.push((
         "_CGAffineTransformIdentity".to_string(),
         CG_AFFINE_TRANSFORM_IDENTITY.as_ptr() as usize as u64,
+    ));
+    out.push((
+        "_CATransform3DIdentity".to_string(),
+        CA_TRANSFORM_3D_IDENTITY.as_ptr() as usize as u64,
     ));
     out.push((
         "_CGRectInfinite".to_string(),
@@ -478,6 +499,7 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
     application::WILL_TERMINATE,
     application::WILL_BECOME_ACTIVE,
     application::DID_BECOME_ACTIVE,
+    application::DID_HIDE,
     application::WILL_RESIGN_ACTIVE,
     window::DID_RESIZE,
     window::DID_MOVE,
@@ -502,7 +524,11 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
     application::DID_CHANGE_SCREEN_PARAMETERS,
     screen::COLOR_SPACE_DID_CHANGE,
     workspace::WILL_SLEEP,
+    workspace::WILL_POWER_OFF,
+    workspace::ACCESSIBILITY_DISPLAY_CHANGED,
     workspace::DID_WAKE,
+    workspace::SESSION_DID_BECOME_ACTIVE,
+    workspace::SESSION_DID_RESIGN_ACTIVE,
     workspace::SCREENS_DID_SLEEP,
     workspace::SCREENS_DID_WAKE,
     view::FRAME_DID_CHANGE,
@@ -538,10 +564,10 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
     "NSOutlineViewItemDidCollapseNotification",
     "NSOutlineViewItemDidExpandNotification",
     "NSPopUpButtonWillPopUpNotification",
+    "NSPopUpButtonCellWillPopUpNotification",
     // Observed by Qt's font database; no font is ever installed while running.
     "NSFontSetChangedNotification",
-    // Observed by Qt's Cocoa platform plugin; no menu tracking or other
-    // application's activation posts them here.
+    // Observed by Qt's Cocoa platform plugin; menu tracking posts begin/end.
     "NSMenuDidBeginTrackingNotification",
     "NSMenuDidEndTrackingNotification",
     "NSWorkspaceDidActivateApplicationNotification",
@@ -727,6 +753,10 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ("_NSStringPboardType", "public.utf8-plain-text"),
     ("_NSPasteboardTypeColor", "com.apple.cocoa.pasteboard.color"),
     ("_NSPasteboardTypeFileURL", "public.file-url"),
+    (
+        "_NSPasteboardURLReadingFileURLsOnlyKey",
+        "NSPasteboardURLReadingFileURLsOnlyKey",
+    ),
     (
         "_NSPasteboardTypeFont",
         "com.apple.cocoa.pasteboard.character-formatting",
@@ -979,6 +1009,16 @@ pub const STRING_GLOBALS: &[(&str, &str)] = &[
     ("_NSAccessibilityShowMenuAction", "AXShowMenu"),
     ("_NSAccessibilityFocusedAttribute", "AXFocused"),
     ("_NSAccessibilityPriorityKey", "AXPriorityKey"),
+    ("_NSAccessibilityRowCollapsedNotification", "AXRowCollapsed"),
+    (
+        "_NSAccessibilityRowCountChangedNotification",
+        "AXRowCountChanged",
+    ),
+    ("_NSAccessibilityRowExpandedNotification", "AXRowExpanded"),
+    (
+        "_NSAccessibilitySelectedChildrenChangedNotification",
+        "AXSelectedChildrenChanged",
+    ),
     (
         "_NSAccessibilityFocusedUIElementChangedNotification",
         "AXFocusedUIElementChanged",
@@ -1144,6 +1184,21 @@ mod tests {
     }
 
     #[test]
+    fn the_file_url_reading_option_exports_its_native_key() {
+        let symbols = data_symbols();
+        let (_, cell) = symbols
+            .iter()
+            .find(|(name, _)| name == "_NSPasteboardURLReadingFileURLsOnlyKey")
+            .expect("pasteboard reading option is published");
+        // SAFETY: the symbol is a live cell holding this runtime's string.
+        let object = unsafe { *(*cell as *const objc::object::Id) };
+        assert_eq!(
+            unsafe { foundation::string::bytes(object) },
+            b"NSPasteboardURLReadingFileURLsOnlyKey"
+        );
+    }
+
+    #[test]
     fn core_graphics_structure_globals_point_at_their_fields() {
         let symbols = data_symbols();
         let (_, identity) = symbols
@@ -1153,5 +1208,18 @@ mod tests {
         // SAFETY: the symbol points at the six-double static above.
         let fields = unsafe { std::slice::from_raw_parts(*identity as *const f64, 6) };
         assert_eq!(fields, &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+
+        let (_, identity) = symbols
+            .iter()
+            .find(|(name, _)| name == "_CATransform3DIdentity")
+            .expect("published");
+        // SAFETY: the symbol points at the sixteen-double QuartzCore static.
+        let fields = unsafe { std::slice::from_raw_parts(*identity as *const f64, 16) };
+        assert_eq!(
+            fields,
+            &[
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ]
+        );
     }
 }

@@ -347,7 +347,10 @@ unsafe extern "C" fn draw_rect(receiver: Id, _sel: Sel, _dirty: NSRect) {
         chrome::Color::rgba(245, 245, 245, 1.0),
     );
     let enabled = crate::controls::is_enabled(receiver);
-    let font: Option<(Arc<chrome::Font>, f64)> = crate::label::chrome_font(control.font as Id);
+    let font: Option<(Arc<chrome::Font>, f64)> = crate::label::control_font(
+        control.font as Id,
+        crate::props::integer(receiver, "controlSize"),
+    );
     for (segment, (x, width)) in control
         .segments
         .iter()

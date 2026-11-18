@@ -1322,24 +1322,34 @@ fn pressed_view(window: Id, kind: u64, under_pointer: Id) -> Target {
 fn send_to_tracking_owner(area: Id, selector: &str, event: Id) {
     let sel = objc::sel::get(selector);
     let owner = crate::cursor::tracking_owner_of(area);
-    // SAFETY: null or a live object: an owner removes its areas before
-    // it goes, as AppKit requires.
-    let method = unsafe { objc::object::class_of(owner) }.and_then(|c| c.method(sel));
-    if tracing() {
-        eprintln!(
-            "rosemary: appkit: -{selector} to tracking area owner {owner:p}{}",
-            match method.is_some() {
-                true => "",
-                false => " - NOT implemented",
+    if !owner.is_null() {
+        let responds_sel = objc::sel::get("respondsToSelector:");
+        // SAFETY: `owner` is a live object (an owner removes its areas
+        // before deallocation), and `respondsToSelector:` is
+        // `BOOL (id, SEL, SEL)`.
+        let responds = unsafe {
+            let send: unsafe extern "C" fn(Id, objc::sel::Sel, objc::sel::Sel) -> u8 =
+                std::mem::transmute(objc::msg::entry());
+            darwin::call_as_darwin!(send(owner, responds_sel, sel)) != 0
+        };
+        if tracing() {
+            eprintln!(
+                "rosemary: appkit: -{selector} to tracking area owner {owner:p}{}",
+                match responds {
+                    true => "",
+                    false => " - NOT implemented",
+                }
+            );
+        }
+        if responds {
+            // SAFETY: every tracking method (`mouseEntered:`,
+            // `mouseExited:`, `mouseMoved:`, `cursorUpdate:`) is
+            // `void (id, SEL, NSEvent *)`.
+            unsafe {
+                let send: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
+                    std::mem::transmute(objc::msg::entry());
+                darwin::call_as_darwin!(send(owner, sel, event));
             }
-        );
-    }
-    if let Some(method) = method {
-        // SAFETY: every tracking method is `void (id, SEL, NSEvent *)`.
-        unsafe {
-            let f: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
-                std::mem::transmute(method.implementation());
-            f(owner, sel, event);
         }
     }
 }

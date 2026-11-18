@@ -497,25 +497,41 @@ fn autoreleased(text: &str) -> Id {
     objc::arc::autorelease(foundation::string::from_str(text))
 }
 
-/// `-mouseDown:`: the menu, under the button, with the selected item marked.
-unsafe extern "C" fn mouse_down(receiver: Id, _sel: Sel, _event: Id) {
-    if !crate::controls::is_enabled(receiver) {
+/// Open `button`'s menu anchored to `cell_frame` inside `control_view`, mark
+/// the selected item, and run modal menu tracking until the menu closes.
+pub(crate) fn pop_up_in_view(button: Id, cell_frame: NSRect, control_view: Id) {
+    if button.is_null() || control_view.is_null() || !view::is_view(control_view) {
         return;
     }
-    // SAFETY: a view of this crate's.
-    let window = unsafe { view::window_of(receiver) };
-    // SAFETY: as above.
-    let Some(frame) = (unsafe { view::presentation_frame(receiver) }) else {
+    // SAFETY: `control_view` is a live `NSView`.
+    let window = unsafe { view::window_of(control_view) };
+    if window.is_null() {
+        return;
+    }
+    // SAFETY: `-convertRect:toView:` is `NSRect (id, SEL, NSRect, id)`.
+    let window_rect = unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, NSRect, Id) -> NSRect =
+            std::mem::transmute(objc::msg::entry_stret());
+        f(
+            control_view,
+            objc::sel::get("convertRect:toView:"),
+            cell_frame,
+            std::ptr::null_mut(),
+        )
+    };
+    let Some(mapped) = crate::window::rect_to_surface(window, window_rect) else {
         return;
     };
-    let density = f64::from(frame.window_width)
-        / f64::from(sdl3::video::window_size(frame.window).map_or(1, |(w, _)| w.max(1)));
-    let density = if density > 0.0 { density } else { 1.0 };
-    let x = (f64::from(frame.x) / density) as f32;
-    let below = ((f64::from(frame.y) + f64::from(frame.height)) / density) as f32;
-    let popup = state(receiver);
+    let x = mapped.origin.x as f32;
+    let below = (mapped.origin.y + mapped.size.height) as f32;
+    let popup = state(button);
+    let menu = popup.menu as Id;
+    if menu.is_null() {
+        return;
+    }
+    let all_items = items(button);
     // The selected item checked, as a pop-up's menu shows it.
-    for (at, item) in items(receiver).into_iter().enumerate() {
+    for (at, item) in all_items.iter().copied().enumerate() {
         let on = !popup.pulls_down && at as isize == popup.selected;
         // SAFETY: `-setState:` is `void (id, SEL, NSInteger)` on an item.
         unsafe {
@@ -523,7 +539,55 @@ unsafe extern "C" fn mouse_down(receiver: Id, _sel: Sel, _event: Id) {
             f(item, objc::sel::get("setState:"), isize::from(on));
         }
     }
-    crate::decor::pop_up(window, popup.menu as Id, x, below, receiver);
+    let selected_item_obj = selected_item(button);
+    let shown = crate::menu::shown_items(menu);
+    let initial_highlight = (!popup.pulls_down && !selected_item_obj.is_null())
+        .then(|| {
+            shown
+                .iter()
+                .position(|&candidate| candidate == selected_item_obj)
+        })
+        .flatten();
+    // SAFETY: `-minimumWidth` is `CGFloat (id, SEL)` on `NSMenu`.
+    let menu_min_width = unsafe {
+        let f: unsafe extern "C" fn(Id, Sel) -> f64 = std::mem::transmute(objc::msg::entry());
+        f(menu, objc::sel::get("minimumWidth"))
+    };
+    let min_width = mapped.size.width.max(menu_min_width).max(0.0) as f32;
+    if let Some(result) =
+        crate::decor::pop_up(window, menu, x, below, min_width, initial_highlight, button)
+    {
+        crate::decor::track_open_menu(&result);
+    }
+}
+
+/// `-performClick:`: forwards to `[[self cell] performClickWithFrame:[self bounds] inView:self]`,
+/// matching AppKit (`-[NSPopUpButton performClick:]`).
+unsafe extern "C" fn perform_click(receiver: Id, _sel: Sel, _sender: Id) {
+    let cell = crate::cell::cell_of(receiver);
+    if cell.is_null() {
+        return;
+    }
+    let bounds = view::bounds_of(receiver);
+    // SAFETY: `-performClickWithFrame:inView:` is `void (id, SEL, NSRect, id)` on `NSPopUpButtonCell`.
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, NSRect, Id) = std::mem::transmute(objc::msg::entry());
+        f(
+            cell,
+            objc::sel::get("performClickWithFrame:inView:"),
+            bounds,
+            receiver,
+        );
+    }
+}
+
+/// `-mouseDown:`: the menu, under the button, with the selected item marked.
+unsafe extern "C" fn mouse_down(receiver: Id, sel: Sel, _event: Id) {
+    if !crate::controls::is_enabled(receiver) {
+        return;
+    }
+    // SAFETY: same receiver.
+    unsafe { perform_click(receiver, sel, receiver) };
 }
 
 /// An item of `button`'s menu was chosen in the tracker: select it, then send
@@ -568,7 +632,8 @@ unsafe extern "C" fn intrinsic_content_size(receiver: Id, _sel: Sel) -> NSSize {
         2 => 14.0,
         _ => 20.0,
     };
-    let Some((font, size)) = crate::label::chrome_font(send_get(receiver, "font")) else {
+    let Some((font, size)) = crate::label::control_font(send_get(receiver, "font"), control_size)
+    else {
         return NSSize {
             width: -1.0,
             height,
@@ -606,6 +671,7 @@ unsafe extern "C" fn draw_rect(receiver: Id, _sel: Sel, _dirty: NSRect) {
     let mut pixels = vec![0u8; width * height * 4];
     let mut canvas = chrome::Canvas::new(&mut pixels, width, height, width * 4, density as f32);
     let (w, h) = (bounds.size.width as f32, bounds.size.height as f32);
+    let control_size = crate::props::integer(receiver, "controlSize");
     // A borderless pop-up is its title and arrows on whatever is behind it,
     // in the appearance's label colour.
     // SAFETY: `-isBordered` is `BOOL (id, SEL)`.
@@ -614,14 +680,19 @@ unsafe extern "C" fn draw_rect(receiver: Id, _sel: Sel, _dirty: NSRect) {
         f(receiver, objc::sel::get("isBordered")) != 0
     };
     if bordered {
+        let radius = match control_size {
+            1 => 3.0,
+            2 => 2.5,
+            _ => 4.0,
+        };
         canvas.fill_rounded_rect(
             chrome::Rect::new(1.0, 1.0, w - 2.0, h - 3.0),
-            4.0,
+            radius,
             chrome::Color::rgba(255, 255, 255, 1.0),
         );
         canvas.stroke_rounded_rect(
             chrome::Rect::new(1.5, 1.5, w - 3.0, h - 4.0),
-            4.0,
+            radius,
             1.0,
             chrome::Color::rgba(0, 0, 0, 0.3),
         );
@@ -633,7 +704,7 @@ unsafe extern "C" fn draw_rect(receiver: Id, _sel: Sel, _dirty: NSRect) {
     let enabled = crate::controls::is_enabled(receiver);
     let alpha = if enabled { 0.85 } else { 0.35 };
     let font: Option<(Arc<chrome::Font>, f64)> =
-        crate::label::chrome_font(send_get(receiver, "font"));
+        crate::label::control_font(send_get(receiver, "font"), control_size);
     if let Some((font, size)) = font {
         let size = size as f32;
         let arrows = 16.0;
@@ -718,6 +789,7 @@ pub(crate) fn install() {
         "setAutoenablesItems:" => set_autoenables_items, c"v20@0:8c16";
         "autoenablesItems" => autoenables_items, c"c16@0:8";
         "synchronizeTitleAndSelectedItem" => synchronize_title, c"v16@0:8";
+        "performClick:" => perform_click, c"v24@0:8@16";
         "mouseDown:" => mouse_down, c"v24@0:8@16";
         "drawRect:" => draw_rect, c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
         "intrinsicContentSize" => intrinsic_content_size, c"{CGSize=dd}16@0:8";

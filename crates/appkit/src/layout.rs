@@ -887,6 +887,7 @@ pub(crate) fn forget(view: Id) {
     }
     crate::controls::forget(view);
     crate::label::forget(view);
+    crate::text::forget_field(view);
     CONTENT_PRIORITIES
         .lock()
         .unwrap_or_else(|e| e.into_inner())

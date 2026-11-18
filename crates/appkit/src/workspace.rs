@@ -7,7 +7,12 @@ static SHARED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 static CURRENT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
 pub const WILL_SLEEP: &str = "NSWorkspaceWillSleepNotification";
+pub const WILL_POWER_OFF: &str = "NSWorkspaceWillPowerOffNotification";
+pub const ACCESSIBILITY_DISPLAY_CHANGED: &str =
+    "NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification";
 pub const DID_WAKE: &str = "NSWorkspaceDidWakeNotification";
+pub const SESSION_DID_BECOME_ACTIVE: &str = "NSWorkspaceSessionDidBecomeActiveNotification";
+pub const SESSION_DID_RESIGN_ACTIVE: &str = "NSWorkspaceSessionDidResignActiveNotification";
 pub const SCREENS_DID_SLEEP: &str = "NSWorkspaceScreensDidSleepNotification";
 pub const SCREENS_DID_WAKE: &str = "NSWorkspaceScreensDidWakeNotification";
 
@@ -60,14 +65,22 @@ unsafe extern "C" fn shared_workspace(class: Id, _sel: Sel) -> Id {
     }) as Id
 }
 
-/// `-URLForApplicationToOpenURL:`.
-///
-/// Host desktop applications are not Mach-O bundles loaded by this runtime, so
-/// there is no truthful application URL to return. Cocoa callers use nil to
-/// mean that Launch Services has no registered handler and are required to
-/// handle that result.
-unsafe extern "C" fn application_url_for_url(_receiver: Id, _sel: Sel, _url: Id) -> Id {
-    std::ptr::null_mut()
+/// `-URLForApplicationToOpenURL:`: delegates to
+/// `LSCopyDefaultApplicationURLForURL` with `kLSRolesAll` and autoreleases the
+/// returned application URL, matching AppKit.
+unsafe extern "C" fn application_url_for_url(_receiver: Id, _sel: Sel, url: Id) -> Id {
+    // SAFETY: `url` is an `NSURL` or nil; null `out_error` asks for no error.
+    let found = unsafe {
+        crate::launchservices::LSCopyDefaultApplicationURLForURL(
+            url as corefoundation::base::CFTypeRef,
+            u32::MAX,
+            std::ptr::null_mut(),
+        )
+    };
+    match found.is_null() {
+        true => std::ptr::null_mut(),
+        false => objc::arc::autorelease(found as Id),
+    }
 }
 
 /// `-URLForApplicationWithBundleIdentifier:`; see
@@ -100,7 +113,7 @@ unsafe extern "C" fn open_url(_receiver: Id, _sel: Sel, url: Id) -> u8 {
     let Some(target) = open_target(url) else {
         return 0;
     };
-    u8::from(sdl3::open_url(&target))
+    u8::from(open_host_url(&target))
 }
 
 unsafe extern "C" fn open_file(_receiver: Id, _sel: Sel, path: Id) -> u8 {
@@ -116,11 +129,96 @@ unsafe extern "C" fn open_file(_receiver: Id, _sel: Sel, path: Id) -> u8 {
     let url = corefoundation::url::new_file_url(&host.to_string_lossy(), host.is_dir());
     let text = unsafe { corefoundation::url::as_url(url) }.map(|u| u.text.clone());
     unsafe { corefoundation::api::CFRelease(url) };
-    text.is_some_and(|text| sdl3::open_url(&text)).into()
+    text.is_some_and(|text| open_host_url(&text)).into()
 }
 
 unsafe extern "C" fn open_file_with(receiver: Id, sel: Sel, path: Id, _application: Id) -> u8 {
     unsafe { open_file(receiver, sel, path) }
+}
+
+/// `-[NSWorkspace openURLs:withAppBundleIdentifier:options:additionalEventParamDescriptor:launchIdentifiers:]`,
+/// matching AppKit (`-[NSWorkspace _openURLs:withAppPath:options:additionalEventParamDescriptor:launchIdentifiers:]`).
+unsafe extern "C" fn open_urls_with_bundle_identifier(
+    _receiver: Id,
+    _sel: Sel,
+    urls: Id,
+    bundle_identifier: Id,
+    options: usize,
+    _descriptor: Id,
+    identifiers: *mut Id,
+) -> u8 {
+    static NEXT_IDENTIFIER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let fail = || {
+        if !identifiers.is_null() {
+            // SAFETY: writable `NSArray **` per caller.
+            unsafe { identifiers.write(std::ptr::null_mut()) };
+        }
+        0
+    };
+    let app_url = if bundle_identifier.is_null() {
+        std::ptr::null()
+    } else {
+        // SAFETY: an `NSString`.
+        let id_bytes = unsafe { foundation::string::bytes(bundle_identifier) };
+        if id_bytes.is_empty() {
+            std::ptr::null()
+        } else {
+            let Some(url) = std::str::from_utf8(&id_bytes)
+                .ok()
+                .and_then(crate::launchservices::application_url)
+            else {
+                return fail();
+            };
+            url
+        }
+    };
+    // SAFETY: `urls` is an `NSArray` or nil.
+    let count =
+        unsafe { corefoundation::collections::array(urls as _) }.map_or(0, |a| a.values.len());
+    if app_url.is_null() && count == 0 {
+        return fail();
+    }
+    let spec = crate::launchservices::LaunchUrlSpec {
+        app_url,
+        item_urls: urls as corefoundation::base::CFTypeRef,
+        pass_thru_params: std::ptr::null(),
+        launch_flags: options as u32,
+        async_ref_con: std::ptr::null_mut(),
+    };
+    // SAFETY: `spec` is valid for the duration of the call.
+    let status = unsafe { crate::launchservices::LSOpenFromURLSpec(&spec, std::ptr::null_mut()) };
+    if !app_url.is_null() {
+        // SAFETY: `application_url` returned a +1 `CFURLRef`.
+        unsafe { corefoundation::api::CFRelease(app_url) };
+    }
+    if status != 0 {
+        return fail();
+    }
+    if !identifiers.is_null() {
+        let number_class =
+            objc::class::ptr(objc::class::lookup(c"NSNumber").expect("NSNumber")) as Id;
+        let needed = count.max(1);
+        let mut numbers = Vec::with_capacity(needed);
+        for _ in 0..needed {
+            let next = NEXT_IDENTIFIER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            // SAFETY: `+[NSNumber numberWithUnsignedInteger:]` is `id (Class, SEL, NSUInteger)`.
+            let num = unsafe {
+                let f: unsafe extern "C" fn(Id, Sel, usize) -> Id =
+                    std::mem::transmute(objc::msg::entry());
+                f(
+                    number_class,
+                    objc::sel::get("numberWithUnsignedInteger:"),
+                    next,
+                )
+            };
+            if !num.is_null() {
+                numbers.push(num);
+            }
+        }
+        // SAFETY: writable `NSArray **` per caller.
+        unsafe { identifiers.write(autoreleased_array(&numbers)) };
+    }
+    1
 }
 
 pub(crate) fn open_target(url: &corefoundation::url::Contents) -> Option<String> {
@@ -138,6 +236,153 @@ pub(crate) fn open_target(url: &corefoundation::url::Contents) -> Option<String>
         .clone();
     unsafe { corefoundation::api::CFRelease(file_url) };
     Some(text)
+}
+
+#[cfg(target_os = "linux")]
+const BUNDLE_ROOT_VAR: &str = "ROSEMARY_BUNDLE_ROOT";
+#[cfg(target_os = "linux")]
+const HOST_LIBRARY_PATH_VAR: &str = "ROSEMARY_HOST_LD_LIBRARY_PATH";
+const HOST_DESKTOP_APPLICATIONS_PREFIX: &str = "/Volumes/Host/usr/share/applications/";
+const HOST_XDG_OPEN_GUEST_PATH: &str = "/Volumes/Host/usr/bin/xdg-open";
+
+#[cfg(target_os = "linux")]
+fn sanitize_host_desktop_command(command: &mut std::process::Command) {
+    if std::env::var_os(BUNDLE_ROOT_VAR).is_some() {
+        match std::env::var_os(HOST_LIBRARY_PATH_VAR) {
+            Some(path) => {
+                command.env("LD_LIBRARY_PATH", path);
+            }
+            None => {
+                command.env_remove("LD_LIBRARY_PATH");
+            }
+        }
+    }
+}
+
+/// Hand `url` to the host desktop's URL opener under a host syscall context so
+/// guest `seccomp` worker threads do not trap `clone`/`execve` as Darwin calls,
+/// and strip bundle `LD_LIBRARY_PATH` entries on Linux.
+pub(crate) fn open_host_url(url: &str) -> bool {
+    let _host = darwin::syscall::ScopedHostSyscallContext::new();
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::{Command, Stdio};
+        let mut command = Command::new("xdg-open");
+        command
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        sanitize_host_desktop_command(&mut command);
+        if let Ok(mut child) = command.spawn() {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return true;
+        }
+    }
+    sdl3::open_url(url)
+}
+
+/// Whether `app_url` is a synthetic host desktop handler URL returned by
+/// [`host_scheme_handler_url`].
+pub(crate) fn is_host_handler_url(app_url: corefoundation::base::CFTypeRef) -> bool {
+    // SAFETY: `app_url` is a `CFURL` or null.
+    let Some(path) = (unsafe { corefoundation::url::as_url(app_url) }).and_then(|u| u.file_path())
+    else {
+        return false;
+    };
+    path == HOST_XDG_OPEN_GUEST_PATH || path.starts_with(HOST_DESKTOP_APPLICATIONS_PREFIX)
+}
+
+/// A +1 `CFURLRef` representing the host desktop's registered handler for
+/// `contents`, when one exists (for example `x-scheme-handler/https` via
+/// `xdg-mime`), or `None` when the scheme has no desktop handler.
+pub(crate) fn host_scheme_handler_url(
+    contents: &corefoundation::url::Contents,
+) -> Option<corefoundation::base::CFTypeRef> {
+    let scheme = contents.scheme().to_ascii_lowercase();
+    if scheme.is_empty() {
+        return None;
+    }
+    if scheme == "file" {
+        let path = contents.file_path()?;
+        let _host = darwin::syscall::ScopedHostSyscallContext::new();
+        return prefix::ns::host_path(&path)
+            .exists()
+            .then(|| corefoundation::url::new_file_url(HOST_XDG_OPEN_GUEST_PATH, false));
+    }
+    if !scheme
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_lowercase())
+        || !scheme.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.')
+        })
+    {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::collections::HashMap;
+        use std::process::{Command, Stdio};
+        use std::sync::Mutex;
+
+        static HANDLERS: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
+        if let Some(cached) = HANDLERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|map| map.get(&scheme))
+        {
+            return cached.as_ref().map(|desktop| {
+                corefoundation::url::new_file_url(
+                    &format!("{HOST_DESKTOP_APPLICATIONS_PREFIX}{desktop}"),
+                    false,
+                )
+            });
+        }
+        let desktop = {
+            let _host = darwin::syscall::ScopedHostSyscallContext::new();
+            let mut command = Command::new("xdg-mime");
+            command
+                .args(["query", "default", &format!("x-scheme-handler/{scheme}")])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null());
+            sanitize_host_desktop_command(&mut command);
+            command
+                .output()
+                .ok()
+                .and_then(|out| {
+                    out.status.success().then(|| {
+                        String::from_utf8_lossy(&out.stdout)
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned()
+                    })
+                })
+                .filter(|name| {
+                    !name.is_empty() && name.ends_with(".desktop") && !name.contains('/')
+                })
+        };
+        HANDLERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(scheme, desktop.clone());
+        desktop.map(|desktop| {
+            corefoundation::url::new_file_url(
+                &format!("{HOST_DESKTOP_APPLICATIONS_PREFIX}{desktop}"),
+                false,
+            )
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 /// `-[NSWorkspace notificationCenter]`.
@@ -566,6 +811,8 @@ pub(crate) fn install() {
         "URLForApplicationWithBundleIdentifier:" => application_url_for_identifier,
             c"@24@0:8@16";
         "openURL:" => open_url, c"c24@0:8@16";
+        "openURLs:withAppBundleIdentifier:options:additionalEventParamDescriptor:launchIdentifiers:" =>
+            open_urls_with_bundle_identifier, c"c56@0:8@16@24Q32@40^@48";
         "isVoiceOverEnabled" => voice_over_enabled, c"c16@0:8";
         "openFile:" => open_file, c"c24@0:8@16";
         "openFile:withApplication:" => open_file_with, c"c32@0:8@16@24";

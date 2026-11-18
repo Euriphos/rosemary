@@ -284,7 +284,7 @@ impl Dialog {
         let Some(url) = self.layout.link_url(index) else {
             return;
         };
-        if !sdl3::open_url(url) {
+        if !crate::workspace::open_host_url(url) {
             eprintln!("rosemary: appkit: could not open {url}: {}", sdl3::error());
         }
     }

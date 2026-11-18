@@ -6,6 +6,20 @@ use objc::object::Id;
 
 use crate::define::{class_methods, methods};
 
+mod object;
+
+pub(crate) use object::{INSTANCE_SIZE, instantiate_nib, new_nib};
+
+/// The NSNib initializer with the SDK-specific missing-resource behavior.
+/// Both execution backends use this IMP's identity to scope a raise to this
+/// method, even when a guest subclass inherits it.
+#[inline]
+pub fn named_initializer_imp() -> objc::class::Imp {
+    object::init_named as objc::class::Imp
+}
+
+unsafe extern "C" fn awake_from_nib(_receiver: Id, _sel: objc::sel::Sel) {}
+
 /// `-[NSBundle loadNibNamed:owner:topLevelObjects:]` is an AppKit category on
 /// Foundation's bundle class.
 unsafe extern "C" fn load_named(
@@ -15,10 +29,10 @@ unsafe extern "C" fn load_named(
     owner: Id,
     top_level: *mut Id,
 ) -> u8 {
-    if !top_level.is_null() {
-        // SAFETY: the caller passed a writable `NSArray **`.
-        unsafe { *top_level = std::ptr::null_mut() };
-    }
+    unsafe { load_named_impl(bundle, name, owner, top_level, false) }
+}
+
+unsafe fn load_named_impl(bundle: Id, name: Id, owner: Id, top_level: *mut Id, legacy: bool) -> u8 {
     // SAFETY: the name is an NSString or nil.
     let Ok(name) = String::from_utf8(unsafe { foundation::string::bytes(name) }) else {
         return 0;
@@ -28,7 +42,7 @@ unsafe extern "C" fn load_named(
     let Some(path) = path else {
         return 0;
     };
-    let loaded = match load(&path, owner) {
+    let loaded = match read(&path).and_then(|bytes| instantiate(&bytes, owner)) {
         Ok(loaded) => loaded,
         Err(why) => {
             eprintln!("rosemary: appkit: {}: {why}", path.display());
@@ -36,20 +50,26 @@ unsafe extern "C" fn load_named(
         }
     };
     loaded.report(&path);
-    if !top_level.is_null() {
+    if legacy {
+        for &object in &loaded.top_level {
+            objc::arc::retain(object);
+        }
+    } else {
         let objects: Vec<_> = loaded
-            .objects
-            .values()
-            .filter(|object| !object.is_null() && **object != owner)
+            .top_level
+            .iter()
             .map(|object| *object as corefoundation::base::CFTypeRef)
             .collect();
         let array = corefoundation::collections::new_array(
             &objects,
             corefoundation::callbacks::Policy::from_type_callbacks(),
-            false,
+            true,
         );
         // SAFETY: a fresh array and a writable output slot.
-        unsafe { *top_level = corefoundation::api::CFAutorelease(array) as Id };
+        let array = unsafe { corefoundation::api::CFAutorelease(array) as Id };
+        if !top_level.is_null() {
+            unsafe { *top_level = array };
+        }
     }
     1
 }
@@ -65,10 +85,10 @@ unsafe extern "C" fn load_named_class(class: Id, _sel: objc::sel::Sel, name: Id,
             .map_or(std::ptr::null_mut(), |c| objc::class::ptr(c) as Id);
         let f: unsafe extern "C" fn(Id, objc::sel::Sel, Id) -> Id =
             std::mem::transmute(objc::msg::entry());
-        f(class, objc::sel::get("bundleForClass:"), owner_class)
+        darwin::call_as_darwin!(f(class, objc::sel::get("bundleForClass:"), owner_class))
     };
     // SAFETY: the same arguments, with no top-level array asked for.
-    unsafe { load_named(bundle, _sel, name, owner, std::ptr::null_mut()) }
+    unsafe { load_named_impl(bundle, name, owner, std::ptr::null_mut(), true) }
 }
 
 /// `+[NSBundle loadNibFile:externalNameTable:withZone:]`, the oldest spelling:
@@ -115,7 +135,7 @@ unsafe extern "C" fn load_file(
     };
     loaded.report(&path);
     if !top_level.is_null() {
-        for object in loaded.objects.values() {
+        for object in &loaded.top_level {
             if object.is_null() || *object == owner {
                 continue;
             }
@@ -131,138 +151,11 @@ unsafe extern "C" fn load_file(
     1
 }
 
-/// A new `NSNib` of the archive `bytes` hold, retained.
-pub(crate) fn new_nib(bytes: &[u8]) -> Option<Id> {
-    let class = objc::class::lookup(c"NSNib")?;
-    let nib = objc::object::create_instance(class, 0);
-    let data = corefoundation::collections::new_data(bytes.to_vec()) as Id;
-    // SAFETY: the property setter, on a fresh nib.
-    unsafe { crate::props::set_retained(nib, objc::sel::get("setNibData:"), data) };
-    objc::arc::release(data);
-    Some(nib)
-}
-
-/// The archive an `NSNib` holds.
-fn nib_bytes(nib: Id) -> Vec<u8> {
-    let data = crate::props::object(nib, "nibData");
-    if data.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: the `NSData` the nib keeps.
-    unsafe {
-        let data = data as corefoundation::base::CFTypeRef;
-        let length = corefoundation::api::CFDataGetLength(data).max(0) as usize;
-        let bytes = corefoundation::api::CFDataGetBytePtr(data);
-        match bytes.is_null() {
-            true => Vec::new(),
-            false => std::slice::from_raw_parts(bytes, length).to_vec(),
-        }
-    }
-}
-
-/// `-[NSNib initWithNibData:bundle:]`.
-unsafe extern "C" fn nib_init_with_data(
-    receiver: Id,
-    _sel: objc::sel::Sel,
-    data: Id,
-    _bundle: Id,
-) -> Id {
-    if receiver.is_null() || data.is_null() {
-        return std::ptr::null_mut();
-    }
-    // SAFETY: the property setter.
-    unsafe { crate::props::set_retained(receiver, objc::sel::get("setNibData:"), data) };
-    receiver
-}
-
-/// `-[NSNib initWithNibNamed:bundle:]`: the nib of that name in the bundle,
-/// or the main bundle; nil if there is none.
-unsafe extern "C" fn nib_init_with_name(
-    receiver: Id,
-    _sel: objc::sel::Sel,
-    name: Id,
-    bundle: Id,
-) -> Id {
-    let bundle = match bundle.is_null() {
-        // SAFETY: `+[NSBundle mainBundle]` is `id (Class, SEL)`.
-        true => unsafe {
-            let class = objc::class::lookup(c"NSBundle").expect("Foundation registered NSBundle");
-            let f: unsafe extern "C" fn(Id, objc::sel::Sel) -> Id =
-                std::mem::transmute(objc::msg::entry());
-            f(objc::class::ptr(class) as Id, objc::sel::get("mainBundle"))
-        },
-        false => bundle,
-    };
-    // SAFETY: the name is an NSString or nil.
-    let name = String::from_utf8_lossy(&unsafe { foundation::string::bytes(name) }).into_owned();
-    // SAFETY: an `NSBundle` of Foundation's.
-    let path = unsafe { foundation::bundle::resource_for_object(bundle, &name, "nib") };
-    let bytes = path.and_then(|path| {
-        let file = match path.is_dir() {
-            true => archive_in(&path),
-            false => path,
-        };
-        std::fs::read(file).ok()
-    });
-    let Some(bytes) = bytes else {
-        objc::arc::release(receiver);
-        return std::ptr::null_mut();
-    };
-    let data = corefoundation::collections::new_data(bytes) as Id;
-    // SAFETY: the property setter.
-    unsafe { crate::props::set_retained(receiver, objc::sel::get("setNibData:"), data) };
-    objc::arc::release(data);
-    receiver
-}
-
-/// The nib's objects, wired to `owner`; its top-level objects, or `None` for
-/// an archive that is not a nib.
-pub(crate) fn instantiate_nib(nib: Id, owner: Id) -> Option<Vec<Id>> {
-    match load_bytes(&nib_bytes(nib), owner) {
-        Ok(loaded) => {
-            loaded.report(Path::new("<NSNib>"));
-            Some(loaded.top_level)
-        }
-        Err(why) => {
-            eprintln!("rosemary: appkit: <NSNib>: {why}");
-            None
-        }
-    }
-}
-
-/// `-[NSNib instantiateWithOwner:topLevelObjects:]`.
-unsafe extern "C" fn nib_instantiate(
-    receiver: Id,
-    _sel: objc::sel::Sel,
-    owner: Id,
-    top_level: *mut Id,
-) -> u8 {
-    let Some(objects) = instantiate_nib(receiver, owner) else {
-        return 0;
-    };
-    if !top_level.is_null() {
-        let objects: Vec<_> = objects
-            .iter()
-            .map(|object| *object as corefoundation::base::CFTypeRef)
-            .collect();
-        let array = corefoundation::collections::new_array(
-            &objects,
-            corefoundation::callbacks::Policy::from_type_callbacks(),
-            false,
-        );
-        // SAFETY: a fresh array and the caller's writable `NSArray **`.
-        unsafe { *top_level = corefoundation::api::CFAutorelease(array) as Id };
-    }
-    1
-}
-
 pub(crate) fn install() {
-    let nib = objc::class::lookup(c"NSNib").expect("declared before its methods");
-    methods!(nib, {
-        "initWithNibData:bundle:" => nib_init_with_data, c"@32@0:8@16@24";
-        "initWithNibNamed:bundle:" => nib_init_with_name, c"@32@0:8@16@24";
-        "instantiateWithOwner:topLevelObjects:" => nib_instantiate, c"B32@0:8@16^@24";
-        "instantiateNibWithOwner:topLevelObjects:" => nib_instantiate, c"B32@0:8@16^@24";
+    object::install();
+    let object = objc::class::lookup(c"NSObject").expect("Foundation registered NSObject");
+    methods!(object, {
+        "awakeFromNib" => awake_from_nib, c"v16@0:8";
     });
     let bundle = objc::class::lookup(c"NSBundle").expect("Foundation registered NSBundle");
     methods!(bundle, {
@@ -286,6 +179,14 @@ pub struct Loaded {
     pub placeholders: Vec<String>,
     /// Connections that were not made, each as a sentence naming why.
     pub unwired: Vec<String>,
+}
+
+impl Drop for Loaded {
+    fn drop(&mut self) {
+        for &object in self.objects.values() {
+            objc::arc::release(object);
+        }
+    }
 }
 
 impl Loaded {
@@ -335,16 +236,23 @@ fn archive_in(directory: &Path) -> std::path::PathBuf {
 /// `path` may be a file or a `.nib` directory, which is how a modern Xcode
 /// writes one - see [`archive_in`] for which file in it is read.
 pub fn load(path: &Path, owner: Id) -> Result<Loaded, String> {
+    let loaded = instantiate(&read(path)?, owner)?;
+    // Legacy nib loading gives each top-level object a caller-owned reference.
+    for &object in &loaded.top_level {
+        objc::arc::retain(object);
+    }
+    Ok(loaded)
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, String> {
     let file = match path.is_dir() {
         true => archive_in(path),
         false => path.to_path_buf(),
     };
-    let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    load_bytes(&bytes, owner)
+    std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))
 }
 
-/// Wire the nib `bytes` hold, with `owner` standing in for File's Owner.
-pub(crate) fn load_bytes(bytes: &[u8], owner: Id) -> Result<Loaded, String> {
+fn instantiate(bytes: &[u8], owner: Id) -> Result<Loaded, String> {
     let archive = Archive::parse(bytes).map_err(|e| e.to_string())?;
 
     // `IB.objectdata` is where Interface Builder files the object data; `root`
@@ -367,6 +275,7 @@ pub(crate) fn load_bytes(bytes: &[u8], owner: Id) -> Result<Loaded, String> {
         file_owner: archive.field_object(root, "NSRoot"),
         decoding: None,
         building: Vec::new(),
+        instances: Vec::new(),
         loaded: Loaded {
             objects: BTreeMap::new(),
             top_level: Vec::new(),
@@ -374,12 +283,13 @@ pub(crate) fn load_bytes(bytes: &[u8], owner: Id) -> Result<Loaded, String> {
             unwired: Vec::new(),
         },
     };
+    builder.build_objects(root);
     builder.build_menus(root);
-    builder.build_top_level(root);
     builder.connect(root);
-    builder.show_visible_windows(root);
     builder.install_constraints();
+    builder.finish_connections();
     builder.awake();
+    builder.show_visible_windows(root);
     Ok(builder.loaded)
 }
 
@@ -437,10 +347,53 @@ struct Builder<'a> {
     /// The entries being built, outermost first. An archive whose references
     /// lead back to one of these is a cycle the decoders cannot finish.
     building: Vec<Uid>,
+    instances: Vec<Id>,
     loaded: Loaded,
 }
 
 impl Builder<'_> {
+    fn build_objects(&mut self, root: Uid) {
+        let Some(keys) = self.archive.field_object(root, "NSObjectsKeys") else {
+            return;
+        };
+        let parents = self
+            .archive
+            .field_object(root, "NSObjectsValues")
+            .map(|uid| self.archive.array(uid))
+            .unwrap_or_default();
+        for (index, uid) in self.archive.array(keys).into_iter().enumerate() {
+            let Some(object) = self.instantiate(uid) else {
+                continue;
+            };
+            if !object.is_null() && !self.instances.contains(&object) {
+                self.instances.push(object);
+            }
+            if !object.is_null()
+                && Some(uid) != self.file_owner
+                && self
+                    .file_owner
+                    .is_some_and(|owner| parents.get(index) == Some(&owner))
+            {
+                self.loaded.top_level.push(object);
+            }
+        }
+    }
+
+    fn finish_connections(&self) {
+        let sel = objc::sel::get("_finishedMakingConnections");
+        for &object in &self.instances {
+            // SAFETY: the instantiated graph owns this object until loading finishes.
+            if unsafe { objc::object::class_of(object) }
+                .is_some_and(|class| class.method(sel).is_some())
+            {
+                unsafe {
+                    let send: unsafe extern "C" fn(Id, objc::sel::Sel) =
+                        std::mem::transmute(objc::msg::entry());
+                    darwin::call_as_darwin!(send(object, sel));
+                }
+            }
+        }
+    }
     /// Walk `NSConnections` and apply each one.
     fn connect(&mut self, root: Uid) {
         let Some(connections) = self.archive.field_object(root, "NSConnections") else {
@@ -542,26 +495,6 @@ impl Builder<'_> {
         objc::arc::release(key_path);
     }
 
-    /// Build the objects File's Owner is the parent of, which a nib holds for
-    /// its caller even when nothing in it refers to them.
-    fn build_top_level(&mut self, root: Uid) {
-        let (Some(objects), Some(parents)) = (
-            self.archive.field_object(root, "NSObjectsKeys"),
-            self.archive.field_object(root, "NSObjectsValues"),
-        ) else {
-            return;
-        };
-        let parents = self.archive.array(parents);
-        for (entry, parent) in self.archive.array(objects).into_iter().zip(parents) {
-            if Some(parent) != self.file_owner || Some(entry) == self.file_owner {
-                continue;
-            }
-            if let Some(object) = self.instantiate(entry) {
-                self.loaded.top_level.push(object);
-            }
-        }
-    }
-
     /// Build the menus the nib names for the application - its menu bar
     /// above all - which nothing else in the nib refers to.
     fn build_menus(&mut self, root: Uid) {
@@ -610,10 +543,14 @@ impl Builder<'_> {
         unsafe {
             let set_action: unsafe extern "C" fn(Id, objc::sel::Sel, objc::sel::Sel) =
                 std::mem::transmute(objc::msg::entry());
-            set_action(object, objc::sel::get("setAction:"), objc::sel::get(label));
+            darwin::call_as_darwin!(set_action(
+                object,
+                objc::sel::get("setAction:"),
+                objc::sel::get(label)
+            ));
             let set_target: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
                 std::mem::transmute(objc::msg::entry());
-            set_target(object, objc::sel::get("setTarget:"), target);
+            darwin::call_as_darwin!(set_target(object, objc::sel::get("setTarget:"), target));
         }
     }
 
@@ -633,16 +570,16 @@ impl Builder<'_> {
             let Some(window) = self.instantiate(entry) else {
                 continue;
             };
-            // SAFETY: `-makeKeyAndOrderFront:` is `void (id, SEL, id)`, which
+            // SAFETY: `-orderFront:` is `void (id, SEL, id)`, which
             // every window this loader built answers.
             unsafe {
                 let f: unsafe extern "C" fn(Id, objc::sel::Sel, Id) =
                     std::mem::transmute(objc::msg::entry());
-                f(
+                darwin::call_as_darwin!(f(
                     window,
-                    objc::sel::get("makeKeyAndOrderFront:"),
+                    objc::sel::get("orderFront:"),
                     std::ptr::null_mut(),
-                );
+                ));
             }
         }
     }
@@ -697,13 +634,21 @@ impl Builder<'_> {
     /// window exists, and the runner prints `Nil context detected` and never
     /// draws.
     ///
-    /// Only objects that implement it, and the owner only if it does: Apple
-    /// sends it to whatever responds, and `-[NSObject awakeFromNib]` does not
-    /// exist to inherit.
+    /// NSObject provides an empty default; the owner follows the graph objects.
     fn awake(&mut self) {
         let sel = objc::sel::get("awakeFromNib");
-        let mut targets: Vec<Id> = self.loaded.objects.values().copied().collect();
-        if !self.owner.is_null() && !targets.contains(&self.owner) {
+        let app = crate::application::shared();
+        let mut targets: Vec<Id> = Vec::new();
+        for object in self.instances.iter().copied() {
+            if !object.is_null()
+                && object != self.owner
+                && object != app
+                && !targets.contains(&object)
+            {
+                targets.push(object);
+            }
+        }
+        if !self.owner.is_null() {
             targets.push(self.owner);
         }
         for object in targets {
@@ -717,7 +662,7 @@ impl Builder<'_> {
             unsafe {
                 let f: unsafe extern "C" fn(Id, objc::sel::Sel) =
                     std::mem::transmute(objc::msg::entry());
-                f(object, sel);
+                darwin::call_as_darwin!(f(object, sel));
             }
         }
     }
@@ -760,7 +705,7 @@ impl Builder<'_> {
         unsafe {
             let f: unsafe extern "C" fn(Id, objc::sel::Sel, Id, Id) =
                 std::mem::transmute(objc::msg::entry());
-            f(from, objc::sel::get("setValue:forKey:"), to, key);
+            darwin::call_as_darwin!(f(from, objc::sel::get("setValue:forKey:"), to, key));
         }
     }
 
@@ -824,7 +769,9 @@ impl Builder<'_> {
             return Some(*existing);
         }
         if Some(uid) == self.file_owner {
-            self.loaded.objects.insert(uid, self.owner);
+            self.loaded
+                .objects
+                .insert(uid, objc::arc::retain(self.owner));
             return Some(self.owner);
         }
         // An object is remembered only once it is built, so a reference back
@@ -842,7 +789,6 @@ impl Builder<'_> {
         let object = self.create(uid);
         self.building.pop();
         let object = object?;
-        objc::arc::retain(object);
         self.loaded.objects.insert(uid, object);
         Some(object)
     }
@@ -906,12 +852,7 @@ impl Builder<'_> {
             }
             Some("NSCustomObject") => {
                 let name = self.custom_class_name(uid)?;
-                // The application placeholder is the application, as AppKit's
-                // `NSCustomObject` answers, never a second instance of it.
-                if let Some(app) = shared_application_for(&name) {
-                    return Some(app);
-                }
-                self.build(&name)
+                self.build_custom(&name)
             }
             // A swapper of a plain object - an "Object" given a custom class in
             // Interface Builder - archives nothing but the class, and AppKit
@@ -950,6 +891,37 @@ impl Builder<'_> {
         Some(objc::arc::retain(number))
     }
 
+    fn build_custom(&mut self, name: &str) -> Id {
+        let lookup = |name: &str| {
+            std::ffi::CString::new(name)
+                .ok()
+                .and_then(|name| objc::class::look_up(&name))
+        };
+        if let Some(app) = shared_application_for(name) {
+            return objc::arc::retain(app);
+        }
+        let class = lookup(name);
+        let class = class
+            .or_else(|| lookup(&name.replace('.', "/")))
+            .unwrap_or_else(|| {
+                self.note(name);
+                objc::class::lookup(c"NSObject").expect("runtime NSObject")
+            });
+        // SAFETY: NSObject allocation and initialization contracts, including overrides.
+        unsafe {
+            let alloc: unsafe extern "C" fn(Id, objc::sel::Sel, *mut std::ffi::c_void) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let init: unsafe extern "C" fn(Id, objc::sel::Sel) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let object = darwin::call_as_darwin!(alloc(
+                objc::class::ptr(class) as Id,
+                objc::sel::get("allocWithZone:"),
+                std::ptr::null_mut()
+            ));
+            darwin::call_as_darwin!(init(object, objc::sel::get("init")))
+        }
+    }
+
     /// An instance of `name`, or of a class invented for it.
     ///
     /// `-init` is *sent* rather than skipped for a class this process has, since
@@ -965,7 +937,7 @@ impl Builder<'_> {
             return self
                 .decoding
                 .take()
-                .and_then(|uid| crate::decode::build(self, uid, name))
+                .and_then(|uid| darwin::call_as_darwin!(crate::decode::build(self, uid, name)))
                 .unwrap_or(std::ptr::null_mut());
         }
         let known = implemented(name)
@@ -988,7 +960,7 @@ impl Builder<'_> {
             unsafe {
                 let f: unsafe extern "C" fn(Id, objc::sel::Sel) -> Id =
                     std::mem::transmute(objc::msg::entry());
-                return f(object, objc::sel::get("init"));
+                return darwin::call_as_darwin!(f(object, objc::sel::get("init")));
             }
         }
         object
@@ -1012,6 +984,240 @@ impl crate::decode::Builder for Builder<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const OWNED_NIB: &str = r#"<?xml version="1.0"?><plist version="1.0"><dict>
+<key>$archiver</key><string>NSKeyedArchiver</string><key>$version</key><integer>100000</integer>
+<key>$top</key><dict><key>IB.objectdata</key><dict><key>CF$UID</key><integer>1</integer></dict></dict>
+<key>$objects</key><array>
+<string>$null</string>
+<dict><key>$class</key><dict><key>CF$UID</key><integer>6</integer></dict>
+<key>NSRoot</key><dict><key>CF$UID</key><integer>2</integer></dict>
+<key>NSObjectsKeys</key><dict><key>CF$UID</key><integer>3</integer></dict>
+<key>NSObjectsValues</key><dict><key>CF$UID</key><integer>4</integer></dict>
+<key>NSVisibleWindows</key><dict><key>CF$UID</key><integer>3</integer></dict></dict>
+<dict><key>$class</key><dict><key>CF$UID</key><integer>7</integer></dict><key>NSClassName</key><dict><key>CF$UID</key><integer>8</integer></dict></dict>
+<dict><key>$class</key><dict><key>CF$UID</key><integer>10</integer></dict><key>NS.objects</key><array><dict><key>CF$UID</key><integer>5</integer></dict><dict><key>CF$UID</key><integer>9</integer></dict></array></dict>
+<dict><key>$class</key><dict><key>CF$UID</key><integer>10</integer></dict><key>NS.objects</key><array><dict><key>CF$UID</key><integer>2</integer></dict><dict><key>CF$UID</key><integer>5</integer></dict></array></dict>
+<dict><key>$class</key><dict><key>CF$UID</key><integer>7</integer></dict><key>NSClassName</key><dict><key>CF$UID</key><integer>11</integer></dict></dict>
+<dict><key>$classname</key><string>NSIBObjectData</string><key>$classes</key><array><string>NSIBObjectData</string></array></dict>
+<dict><key>$classname</key><string>NSCustomObject</string><key>$classes</key><array><string>NSCustomObject</string></array></dict>
+<string>NSObject</string>
+<dict><key>$class</key><dict><key>CF$UID</key><integer>7</integer></dict><key>NSClassName</key><dict><key>CF$UID</key><integer>11</integer></dict></dict>
+<dict><key>$classname</key><string>NSArray</string><key>$classes</key><array><string>NSArray</string></array></dict>
+<string>RosemaryNibOwnedProbe</string>
+</array></dict></plist>"#;
+
+    static OWNED_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static DROPPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static EVENTS: std::sync::Mutex<Vec<(&str, usize)>> = std::sync::Mutex::new(Vec::new());
+
+    #[test]
+    fn autoreleased_decoder_factories_remain_owned_by_each_archive_entry() {
+        crate::bootstrap();
+        let archive = Archive::parse(br#"<?xml version="1.0"?><plist version="1.0"><dict>
+<key>$archiver</key><string>NSKeyedArchiver</string><key>$top</key><dict><key>root</key><dict><key>CF$UID</key><integer>1</integer></dict></dict>
+<key>$objects</key><array><string>$null</string>
+<dict><key>$class</key><dict><key>CF$UID</key><integer>3</integer></dict><key>NSColorSpace</key><integer>1</integer><key>NSRGB</key><string>0.2 0.4 0.6 1</string></dict>
+<dict><key>$class</key><dict><key>CF$UID</key><integer>3</integer></dict><key>NSColorSpace</key><integer>6</integer><key>NSColor</key><dict><key>CF$UID</key><integer>1</integer></dict></dict>
+<dict><key>$classname</key><string>NSColor</string><key>$classes</key><array><string>NSColor</string></array></dict>
+</array></dict></plist>"#).unwrap();
+        let mut builder = Builder {
+            archive: &archive,
+            owner: std::ptr::null_mut(),
+            file_owner: None,
+            decoding: None,
+            building: Vec::new(),
+            instances: Vec::new(),
+            loaded: Loaded {
+                objects: BTreeMap::new(),
+                top_level: Vec::new(),
+                placeholders: Vec::new(),
+                unwired: Vec::new(),
+            },
+        };
+        let pool = objc::arc::pool_push();
+        let color = builder.instantiate(Uid(1)).unwrap();
+        assert_eq!(builder.instantiate(Uid(2)), Some(color));
+        objc::arc::pool_pop(pool);
+        // SAFETY: both archive entries own a reference beyond the factory's pool.
+        assert_eq!(
+            unsafe { crate::color::components(color) },
+            (0.2, 0.4, 0.6, 1.0)
+        );
+        assert_eq!(objc::arc::retain_count(color), 2);
+        drop(builder);
+    }
+
+    fn probe_class() -> &'static objc::class::Class {
+        crate::bootstrap();
+        let class = corefoundation::base::register(
+            c"RosemaryNibOwnedProbe",
+            None,
+            size_of::<usize>(),
+            false,
+        );
+        unsafe extern "C" fn dealloc(object: Id, _sel: objc::sel::Sel) {
+            DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            objc::arc::finalize(object);
+        }
+        unsafe extern "C" fn awake(object: Id, _sel: objc::sel::Sel) {
+            EVENTS.lock().unwrap().push(("awake", object as usize));
+        }
+        unsafe extern "C" fn front(object: Id, _sel: objc::sel::Sel, _sender: Id) {
+            EVENTS.lock().unwrap().push(("front", object as usize));
+        }
+        methods!(class, {
+            "dealloc" => dealloc, c"v16@0:8";
+            "awakeFromNib" => awake, c"v16@0:8";
+            "orderFront:" => front, c"v24@0:8@16";
+        });
+        DROPPED.store(0, std::sync::atomic::Ordering::SeqCst);
+        EVENTS.lock().unwrap().clear();
+        class
+    }
+
+    #[test]
+    fn only_parent_map_roots_are_top_level_and_legacy_roots_remain_caller_owned() {
+        let _serial = OWNED_LOCK.lock().unwrap();
+        probe_class();
+        let path = write("owned-root", OWNED_NIB);
+        let loaded = load(&path, std::ptr::null_mut()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(loaded.top_level, vec![loaded.objects[&Uid(5)]]);
+        assert!(loaded.objects.contains_key(&Uid(9)));
+        let root = loaded.top_level[0];
+        drop(loaded);
+        assert_eq!(DROPPED.load(std::sync::atomic::Ordering::SeqCst), 1);
+        objc::arc::release(root);
+        assert_eq!(DROPPED.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn awake_finishes_with_the_owner_before_visible_objects_are_ordered_front() {
+        let _serial = OWNED_LOCK.lock().unwrap();
+        let class = probe_class();
+        let owner = objc::object::create_instance(class, 0);
+        let loaded = instantiate(OWNED_NIB.as_bytes(), owner).unwrap();
+        let events = EVENTS.lock().unwrap().clone();
+        assert_eq!(events.len(), 5);
+        assert!(events[..3].iter().all(|event| event.0 == "awake"));
+        assert_eq!(events[2], ("awake", owner as usize));
+        assert!(events[3..].iter().all(|event| event.0 == "front"));
+        drop(loaded);
+        objc::arc::release(owner);
+        assert_eq!(DROPPED.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn nsnib_copies_its_data_and_each_instantiation_makes_a_fresh_owned_graph() {
+        let _serial = OWNED_LOCK.lock().unwrap();
+        probe_class();
+        let pool = objc::arc::pool_push();
+        // SAFETY: this test owns all objects and uses the public method prototypes.
+        unsafe {
+            let data = corefoundation::api::CFDataCreateMutable(std::ptr::null(), 0);
+            corefoundation::api::CFDataAppendBytes(
+                data,
+                OWNED_NIB.as_ptr(),
+                OWNED_NIB.len() as isize,
+            );
+            let class = objc::class::lookup(c"NSNib").unwrap();
+            let nib = objc::object::create_instance(class, 0);
+            let init: unsafe extern "C" fn(Id, objc::sel::Sel, Id, Id) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let nib = darwin::call_as_darwin!(init(
+                nib,
+                objc::sel::get("initWithNibData:bundle:"),
+                data as Id,
+                std::ptr::null_mut()
+            ));
+            assert!(!nib.is_null());
+            corefoundation::api::CFDataSetLength(data, 0);
+            corefoundation::api::CFRelease(data);
+            let instantiate: unsafe extern "C" fn(Id, objc::sel::Sel, Id, *mut Id) -> u8 =
+                std::mem::transmute(objc::msg::entry());
+            let mut roots = Vec::new();
+            for _ in 0..2 {
+                let mut top = std::ptr::null_mut();
+                assert_eq!(
+                    darwin::call_as_darwin!(instantiate(
+                        nib,
+                        objc::sel::get("instantiateWithOwner:topLevelObjects:"),
+                        std::ptr::null_mut(),
+                        &mut top
+                    )),
+                    1
+                );
+                assert_eq!(corefoundation::api::CFArrayGetCount(top as _), 1);
+                roots.push(corefoundation::api::CFArrayGetValueAtIndex(top as _, 0));
+            }
+            assert_ne!(roots[0], roots[1]);
+            objc::arc::release(nib);
+            assert_eq!(DROPPED.load(std::sync::atomic::Ordering::SeqCst), 2);
+        }
+        objc::arc::pool_pop(pool);
+        assert_eq!(DROPPED.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn named_nib_accepts_the_extension_and_keeps_the_initial_file_snapshot() {
+        let _serial = OWNED_LOCK.lock().unwrap();
+        probe_class();
+        let directory =
+            std::env::temp_dir().join(format!("rosemary-named-nib-{}.app", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let resources = directory.join("Contents/Resources");
+        std::fs::create_dir_all(&resources).unwrap();
+        std::fs::write(directory.join("Contents/Info.plist"), b"<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundlePackageType</key><string>APPL</string></dict></plist>").unwrap();
+        let path = resources.join("Probe.nib");
+        std::fs::write(&path, OWNED_NIB).unwrap();
+        let pool = objc::arc::pool_push();
+        // SAFETY: public Objective-C method prototypes and test-owned objects.
+        unsafe {
+            let bundle_class = objc::class::lookup(c"NSBundle").unwrap();
+            let send: unsafe extern "C" fn(Id, objc::sel::Sel, Id) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let bundle_path = foundation::string::from_str(directory.to_str().unwrap());
+            let bundle = darwin::call_as_darwin!(send(
+                objc::class::ptr(bundle_class) as Id,
+                objc::sel::get("bundleWithPath:"),
+                bundle_path
+            ));
+            objc::arc::release(bundle_path);
+            assert!(!bundle.is_null());
+            let class = objc::class::lookup(c"NSNib").unwrap();
+            let nib = objc::object::create_instance(class, 0);
+            let name = foundation::string::from_str("Probe.nib");
+            let init: unsafe extern "C" fn(Id, objc::sel::Sel, Id, Id) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let nib = darwin::call_as_darwin!(init(
+                nib,
+                objc::sel::get("initWithNibNamed:bundle:"),
+                name,
+                bundle
+            ));
+            objc::arc::release(name);
+            assert!(!nib.is_null());
+            std::fs::write(path, b"replaced after init").unwrap();
+            let mut roots = std::ptr::null_mut();
+            let instantiate: unsafe extern "C" fn(Id, objc::sel::Sel, Id, *mut Id) -> u8 =
+                std::mem::transmute(objc::msg::entry());
+            assert_eq!(
+                darwin::call_as_darwin!(instantiate(
+                    nib,
+                    objc::sel::get("instantiateWithOwner:topLevelObjects:"),
+                    std::ptr::null_mut(),
+                    &mut roots
+                )),
+                1
+            );
+            assert_eq!(corefoundation::api::CFArrayGetCount(roots as _), 1);
+            objc::arc::release(nib);
+        }
+        objc::arc::pool_pop(pool);
+        std::fs::remove_dir_all(directory).unwrap();
+        assert_eq!(DROPPED.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
 
     /// A nib with the one connection that matters - File's Owner's `delegate`
     /// outlet, wired to a custom object the archive names by class - and one
@@ -1199,7 +1405,8 @@ mod tests {
             "init",
         );
         let path = write("constraints", &nib);
-        load(&path, owner).expect("a nib");
+        // The owner's next-key-view outlet is weak, and the fixture lists no roots.
+        let loaded = load(&path, owner).expect("a nib");
         let _ = std::fs::remove_file(&path);
 
         let outer: Id = send(owner, "nextKeyView");
@@ -1221,6 +1428,7 @@ mod tests {
             constants.contains(&42.0) && constants.contains(&20.0),
             "{constants:?}"
         );
+        drop(loaded);
     }
 
     /// A table makes a cell view from the nib registered for its identifier:
@@ -1546,6 +1754,7 @@ mod tests {
             file_owner: None,
             decoding: None,
             building: Vec::new(),
+            instances: Vec::new(),
             loaded: Loaded {
                 objects: BTreeMap::new(),
                 top_level: Vec::new(),

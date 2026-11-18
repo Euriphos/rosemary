@@ -9,6 +9,10 @@ use objc::sel::Sel;
 
 use crate::define::methods;
 
+#[path = "view_key_view.rs"]
+mod key_view;
+use key_view::{next_key_view, next_valid_key_view, set_next_key_view};
+
 #[repr(C)]
 pub struct View {
     isa: *const c_void,
@@ -705,34 +709,29 @@ pub(crate) fn native_scene_ca_opacity(view: Id, now: f64) -> f32 {
 /// into the same physical pixel coordinate system as the Metal compositor.
 fn project_ca_mask(ancestor_view: Id, rect: NSRect) -> Option<Frame> {
     let ancestor = unsafe { presentation_frame(ancestor_view) }?;
-    let bounds = bounds_of(ancestor_view);
-    if bounds.size.width <= 0.0 || bounds.size.height <= 0.0 {
-        return None;
-    }
-    let sx = f64::from(ancestor.width) / bounds.size.width;
-    let sy = f64::from(ancestor.height) / bounds.size.height;
-    let left = f64::from(ancestor.x) + (rect.origin.x - bounds.origin.x) * sx;
-    let top = if is_flipped(ancestor_view) {
-        f64::from(ancestor.y) + (rect.origin.y - bounds.origin.y) * sy
-    } else {
-        f64::from(ancestor.y)
-            + (bounds.origin.y + bounds.size.height - rect.origin.y - rect.size.height) * sy
-    };
-    let right = left + rect.size.width * sx;
-    let bottom = top + rect.size.height * sy;
-    if ![left, top, right, bottom].iter().all(|f| f.is_finite()) {
-        return None;
-    }
-    let clamp = |n: f64| n.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
-    let (x0, y0, x1, y1) = (clamp(left), clamp(top), clamp(right), clamp(bottom));
+    let projected = crate::coreanimation::project_view_layer_rect(
+        ancestor_view,
+        crate::backing::Rect {
+            x: i64::from(ancestor.x),
+            y: i64::from(ancestor.y),
+            width: i64::from(ancestor.width),
+            height: i64::from(ancestor.height),
+        },
+        rect,
+    )?;
+    let clamp = |value: i64| value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    let x = clamp(projected.x);
+    let y = clamp(projected.y);
+    let right = clamp(projected.x.saturating_add(projected.width));
+    let bottom = clamp(projected.y.saturating_add(projected.height));
     Some(Frame {
-        x: x0,
-        y: y0,
-        width: i64::from(x1)
-            .saturating_sub(i64::from(x0))
+        x,
+        y,
+        width: i64::from(right)
+            .saturating_sub(i64::from(x))
             .clamp(0, i64::from(u32::MAX)) as u32,
-        height: i64::from(y1)
-            .saturating_sub(i64::from(y0))
+        height: i64::from(bottom)
+            .saturating_sub(i64::from(y))
             .clamp(0, i64::from(u32::MAX)) as u32,
         ..ancestor
     })
@@ -1389,15 +1388,14 @@ fn notify_metal_scene(view: Id) {
 
 /// Post the frame and bounds notifications a resized view owes its observers.
 ///
-/// Both, because this tree's `-bounds` is the frame's size at the origin: a
-/// change to one *is* a change to the other, and a guest watching only the
-/// bounds - which is what `-setPostsBoundsChangedNotifications:` asks for -
-/// would otherwise never hear that the view resized.
+/// Both, because changing a frame size recomputes the bounds through the
+/// view's fixed draw-matrix scale, as AppKit does.
 fn note_geometry_change(receiver: Id, before: NSRect) {
     let view = view_of(receiver);
     if view.frame == before {
         return;
     }
+    crate::window::set_key_view_loop_dirty(unsafe { window_of(receiver) });
     if view.frame.size != before.size {
         // Sent, as AppKit sends it: a split view lays its panes out here, and
         // a guest's override is how it lays out its own.
@@ -1416,6 +1414,7 @@ fn note_geometry_change(receiver: Id, before: NSRect) {
     if !layer.is_null() {
         crate::layer::set_geometry_of(layer, bounds_of(receiver), view_of(receiver).frame);
     }
+    sync_layer_geometry(receiver);
     crate::layout::solve();
     let view = view_of(receiver);
     let quiet = view.quiet;
@@ -1693,6 +1692,7 @@ unsafe extern "C" fn set_layer(receiver: Id, _sel: Sel, layer: Id) {
     // A hosted layer is kept where the view is, as a backing one is.
     crate::layer::set_geometry_of(layer, bounds_of(receiver), view_of(receiver).frame);
     objc::arc::release(previous);
+    sync_layer_geometry(receiver);
     notify_metal_scene(receiver);
 }
 
@@ -1738,6 +1738,7 @@ unsafe extern "C" fn set_wants_layer(receiver: Id, _sel: Sel, wants: u8) {
     if view.layer == layer {
         view.layer_backing |= BACKING_LAYER;
     }
+    sync_layer_geometry(receiver);
 }
 
 fn send_object(receiver: Id, name: &str, object: Id) {
@@ -1846,6 +1847,55 @@ pub(crate) fn layer_of(view: Id) -> Id {
     match is_view(view) {
         true => view_of(view).layer,
         false => std::ptr::null_mut(),
+    }
+}
+
+fn ancestor_with_layer(view: Id) -> Id {
+    let mut parent = if is_view(view) {
+        view_of(view).superview
+    } else {
+        std::ptr::null_mut()
+    };
+    while is_view(parent) {
+        if !layer_of(parent).is_null() {
+            return parent;
+        }
+        parent = view_of(parent).superview;
+    }
+    std::ptr::null_mut()
+}
+
+pub(crate) fn ancestor_layer(view: Id) -> Id {
+    layer_of(ancestor_with_layer(view))
+}
+
+fn sync_layer_geometry(view: Id) {
+    if !is_view(view) {
+        return;
+    }
+    // Guest geometry setters may remove a view while this traversal is live.
+    let children: Vec<_> = unsafe { children(view) }
+        .into_iter()
+        .map(objc::arc::retain)
+        .collect();
+    let layer = layer_of(view);
+    if !layer.is_null() {
+        let layer = objc::arc::retain(layer);
+        let flipped = is_flipped(view) ^ is_flipped(ancestor_with_layer(view));
+        // SAFETY: a retained layer; the setter is void (id, SEL, BOOL).
+        unsafe {
+            let send: unsafe extern "C" fn(Id, Sel, u8) = std::mem::transmute(objc::msg::entry());
+            darwin::call_as_darwin!(send(
+                layer,
+                objc::sel::get("setGeometryFlipped:"),
+                u8::from(flipped),
+            ));
+        }
+        objc::arc::release(layer);
+    }
+    for child in children {
+        sync_layer_geometry(child);
+        objc::arc::release(child);
     }
 }
 
@@ -2067,7 +2117,7 @@ pub fn is_flipped(view: Id) -> bool {
     // SAFETY: a live view; the selector is `BOOL (id, SEL)`.
     unsafe {
         let send: unsafe extern "C" fn(Id, Sel) -> u8 = std::mem::transmute(objc::msg::entry());
-        send(view, objc::sel::get("isFlipped")) != 0
+        darwin::call_as_darwin!(send(view, objc::sel::get("isFlipped"))) != 0
     }
 }
 
@@ -2819,6 +2869,7 @@ fn bounds_did_change(receiver: Id) {
     if !layer.is_null() {
         crate::layer::set_bounds_of(layer, bounds_of(receiver));
     }
+    sync_layer_geometry(receiver);
     crate::backing::needs_display(receiver);
     if view_of(receiver).quiet & POSTS_BOUNDS == 0 {
         foundation::notification::post(BOUNDS_DID_CHANGE, receiver, std::ptr::null_mut());
@@ -3040,61 +3091,6 @@ unsafe extern "C" fn convert_size_from_view(
     .size
 }
 
-/// `(view, next key view)`, unretained as Apple's are. Kept for the keyboard
-/// loop a program wires and reads back; nothing here tabs through it yet.
-fn key_views() -> &'static std::sync::Mutex<Vec<(usize, usize)>> {
-    static KEY_VIEWS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
-    &KEY_VIEWS
-}
-
-unsafe extern "C" fn set_next_key_view(receiver: Id, _sel: Sel, next: Id) {
-    let mut views = key_views().lock().unwrap_or_else(|e| e.into_inner());
-    views.retain(|(view, _)| *view != receiver as usize);
-    if !next.is_null() {
-        views.push((receiver as usize, next as usize));
-    }
-}
-
-unsafe extern "C" fn next_key_view(receiver: Id, _sel: Sel) -> Id {
-    let views = key_views().lock().unwrap_or_else(|e| e.into_inner());
-    views
-        .iter()
-        .find(|(view, _)| *view == receiver as usize)
-        .map_or(std::ptr::null_mut(), |(_, next)| *next as Id)
-}
-
-/// The first view after `receiver` in the key view loop that can become key,
-/// or nil when the loop returns to `receiver` or ends first.
-unsafe extern "C" fn next_valid_key_view(receiver: Id, _sel: Sel) -> Id {
-    // SAFETY: `-nextKeyView` is `id (id, SEL)`, `-canBecomeKeyView` is `BOOL (id, SEL)`.
-    let (next, can_become_key): (
-        unsafe extern "C" fn(Id, Sel) -> Id,
-        unsafe extern "C" fn(Id, Sel) -> u8,
-    ) = unsafe {
-        (
-            std::mem::transmute(objc::msg::entry()),
-            std::mem::transmute(objc::msg::entry()),
-        )
-    };
-    let (next_sel, can_become_key_sel) = (
-        objc::sel::get("nextKeyView"),
-        objc::sel::get("canBecomeKeyView"),
-    );
-    // A loop that never comes back to `receiver` still ends: stop at a view
-    // already visited.
-    let mut visited = Vec::new();
-    // SAFETY: each candidate is a live view the loop links to.
-    let mut candidate = unsafe { next(receiver, next_sel) };
-    while !candidate.is_null() && candidate != receiver && !visited.contains(&candidate) {
-        if unsafe { can_become_key(candidate, can_become_key_sel) } != 0 {
-            return candidate;
-        }
-        visited.push(candidate);
-        candidate = unsafe { next(candidate, next_sel) };
-    }
-    std::ptr::null_mut()
-}
-
 /// `(view, retained tool tip)`. Kept for `-toolTip`; nothing here shows one.
 fn tool_tips() -> &'static std::sync::Mutex<Vec<(usize, usize)>> {
     static TIPS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
@@ -3221,6 +3217,46 @@ unsafe extern "C" fn subviews(receiver: Id, _sel: Sel) -> Id {
     view.subviews
 }
 
+type SubviewComparator = unsafe extern "C" fn(Id, Id, *mut c_void) -> isize;
+
+unsafe extern "C" fn sort_subviews(
+    receiver: Id,
+    _sel: Sel,
+    compare: Option<SubviewComparator>,
+    context: *mut c_void,
+) {
+    let list = objc::arc::retain(view_of(receiver).subviews);
+    if list.is_null() {
+        return;
+    }
+    // Retain the original members across guest comparison callbacks.
+    let before: Vec<_> = unsafe { children(receiver) }
+        .into_iter()
+        .map(objc::arc::retain)
+        .collect();
+    // SAFETY: NSMutableArray's comparator and context argument types.
+    unsafe {
+        let sort: unsafe extern "C" fn(Id, Sel, Option<SubviewComparator>, *mut c_void) =
+            std::mem::transmute(objc::msg::entry());
+        darwin::call_as_darwin!(sort(
+            list,
+            objc::sel::get("sortUsingFunction:context:"),
+            compare,
+            context
+        ));
+    }
+    if before != unsafe { children(receiver) } {
+        // FIXME (ACCURACY): Native hierarchy locks are unmodeled.
+        crate::window::set_key_view_loop_dirty(unsafe { window_of(receiver) });
+        crate::backing::needs_display_in_tree(receiver, 0);
+        notify_metal_scene(receiver);
+    }
+    for child in before {
+        objc::arc::release(child);
+    }
+    objc::arc::release(list);
+}
+
 /// Send `selector`, taking one object, to `view` and every view under it.
 fn tell_tree(view: Id, selector: &str, argument: Id) {
     if !is_view(view) {
@@ -3278,13 +3314,32 @@ pub(crate) fn will_move_to_window(view: Id, old: Id, new: Id) {
 
 /// ...and the did-move ones, once the move is made.
 pub(crate) fn did_move_to_window(view: Id, old: Id, new: Id) {
+    crate::window::set_key_view_loop_dirty(old);
+    crate::window::set_key_view_loop_dirty(new);
     if old != new {
+        if !old.is_null() {
+            forget_automatic_key_views(view);
+        }
         crate::layout::note_tree_changed();
         tell_tree_bare(view, "viewDidMoveToWindow");
     }
     // Reparenting also changes the presentation frame when the window is unchanged.
     // Retire Metal views from the old SDL window after the hierarchy is updated.
     notify_metal_view_tree(view);
+}
+
+fn forget_automatic_key_views(view: Id) {
+    if !is_view(view) {
+        return;
+    }
+    key_view::forget_automatic(view);
+    for child in subviews_of(view) {
+        forget_automatic_key_views(child);
+    }
+}
+
+pub(crate) fn set_default_key_view_loop(root: Id, views: &[Id], ordered: &[Id]) {
+    key_view::default_loop(root, views, ordered);
 }
 
 fn notify_metal_view_tree(view: Id) {
@@ -3361,12 +3416,13 @@ unsafe extern "C" fn add_subview(receiver: Id, sel: Sel, subview: Id) {
     tell_bare(subview, "viewDidMoveToSuperview");
     tell(receiver, "didAddSubview:", subview);
     did_move_to_window(subview, old_window, new_window);
-    objc::arc::release(subview);
+    sync_layer_geometry(subview);
     // SAFETY: a view this crate made, now in a window.
     unsafe { update_tracking_areas(subview) };
     crate::backing::needs_display_in_tree(subview, 0);
     crate::layout::solve();
     notify_metal_scene(receiver);
+    objc::arc::release(subview);
 }
 
 /// `NSWindowOrderingMode`'s `NSWindowBelow`; `NSWindowAbove` is everything else.
@@ -3462,6 +3518,7 @@ unsafe extern "C" fn remove_from_superview(receiver: Id, _sel: Sel) {
     detach_from_superview(receiver);
     tell_bare(receiver, "viewDidMoveToSuperview");
     did_move_to_window(receiver, old_window, std::ptr::null_mut());
+    sync_layer_geometry(receiver);
     objc::arc::release(receiver);
 }
 
@@ -3499,6 +3556,10 @@ fn detach_from_superview(receiver: Id) {
 /// retains them is released: a subview something else still holds would
 /// otherwise walk its ancestors into freed memory.
 unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
+    unsafe {
+        let send: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc::msg::entry());
+        darwin::call_as_darwin!(send(receiver, objc::sel::get("_removeFromKeyViewLoop")));
+    }
     let view = view_of(receiver);
     objc::arc::release(std::mem::replace(
         &mut view.appearance,
@@ -3702,6 +3763,7 @@ unsafe extern "C" fn set_hidden(receiver: Id, _sel: Sel, hidden: u8) {
         crate::backing::needs_display_in_tree(receiver, 0);
     }
     if was != (hidden != 0) {
+        crate::window::set_key_view_loop_dirty(unsafe { window_of(receiver) });
         notify_metal_scene(receiver);
         // A stack detaches its hidden views, so the others move.
         if crate::controls::is_arranged(receiver) {
@@ -3828,6 +3890,13 @@ pub(crate) fn install() {
         "toolTip" => tool_tip, c"@16@0:8";
         "nextKeyView" => next_key_view, c"@16@0:8";
         "nextValidKeyView" => next_valid_key_view, c"@16@0:8";
+        "previousKeyView" => key_view::previous_key_view, c"@16@0:8";
+        "previousValidKeyView" => key_view::previous_valid_key_view, c"@16@0:8";
+        "_primitiveSetNextKeyView:" => key_view::primitive_set_next, c"v24@0:8@16";
+        "_primitiveSetPreviousKeyView:" => key_view::primitive_set_previous, c"v24@0:8@16";
+        "_removeFromKeyViewLoop" => key_view::remove_from_loop, c"v16@0:8";
+        "_removeNextPointersToMe" => key_view::remove_next_pointers, c"v16@0:8";
+        "_removePreviousPointersToMe" => key_view::remove_previous_pointers, c"v16@0:8";
         "viewWithTag:" => view_with_tag, c"@24@0:8q16";
         "window" => window, c"@16@0:8";
         "isInFullScreenMode" => is_in_full_screen_mode, c"c16@0:8";
@@ -3836,6 +3905,7 @@ pub(crate) fn install() {
         "setNextResponder:" => set_next_responder, c"v24@0:8@16";
         "setSubviews:" => set_subviews, c"v24@0:8@16";
         "subviews" => subviews, c"@16@0:8";
+        "sortSubviewsUsingFunction:context:" => sort_subviews, c"v32@0:8^?16^v24";
         "hitTest:" => hit_test_method, c"@32@0:8{CGPoint=dd}16";
         "addSubview:" => add_subview, c"v24@0:8@16";
         "addSubview:positioned:relativeTo:" => add_subview_positioned, c"v40@0:8@16q24@32";
@@ -4265,6 +4335,86 @@ mod tests {
         let object = objc::object::create_instance(class, 0);
         // SAFETY: the object has `View` storage.
         unsafe { init_with_frame(object, objc::sel::get("initWithFrame:"), frame) }
+    }
+
+    #[test]
+    fn sorting_subviews_is_stable_and_changes_the_topmost_hit_without_reparenting() {
+        struct Context {
+            ids: [Id; 3],
+            calls: usize,
+        }
+        unsafe extern "C" fn compare(left: Id, right: Id, context: *mut c_void) -> isize {
+            let context = unsafe { &mut *context.cast::<Context>() };
+            context.calls += 1;
+            let priority = |view| if view == context.ids[2] { 0 } else { 1 };
+            match priority(left).cmp(&priority(right)) {
+                std::cmp::Ordering::Less => -(1isize << 40),
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1isize << 40,
+            }
+        }
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let class = objc::class::lookup(c"NSView").unwrap();
+        let make = || {
+            let view = objc::object::create_instance(class, 0);
+            unsafe {
+                init_with_frame(
+                    view,
+                    objc::sel::get("initWithFrame:"),
+                    rect(0., 0., 10., 10.),
+                )
+            }
+        };
+        let parent = make();
+        let ids = [make(), make(), make()];
+        for child in ids {
+            unsafe { add_subview(parent, objc::sel::get("addSubview:"), child) };
+        }
+        let counts = ids.map(objc::arc::retain_count);
+        let mut context = Context { ids, calls: 0 };
+        unsafe {
+            sort_subviews(
+                parent,
+                objc::sel::get("sortSubviewsUsingFunction:context:"),
+                Some(compare),
+                (&mut context as *mut Context).cast(),
+            );
+        }
+        assert!(context.calls > 0);
+        assert_eq!(children(parent), [ids[2], ids[0], ids[1]]);
+        assert_eq!(ids.map(objc::arc::retain_count), counts);
+        for child in ids {
+            assert_eq!(view_of(child).superview, parent);
+        }
+        assert_eq!(unsafe { hit(parent, NSPoint { x: 5., y: 5. }, 0) }, ids[1]);
+        for child in ids {
+            objc::arc::release(child);
+        }
+        objc::arc::release(parent);
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn layer_geometry_flip_is_relative_to_the_nearest_layered_ancestor() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let parent = flipped_view(rect(0., 0., 100., 100.));
+        let child = flipped_view(rect(5., 5., 20., 20.));
+        let sel = objc::sel::get("layer");
+        unsafe {
+            add_subview(parent, sel, child);
+            set_wants_layer(child, sel, 1);
+        }
+        assert!(crate::coreanimation::geometry_flipped(layer_of(child)));
+        unsafe { set_wants_layer(parent, sel, 1) };
+        assert!(crate::coreanimation::geometry_flipped(layer_of(parent)));
+        assert!(!crate::coreanimation::geometry_flipped(layer_of(child)));
+        unsafe { set_wants_layer(parent, sel, 0) };
+        assert!(crate::coreanimation::geometry_flipped(layer_of(child)));
+        objc::arc::release(child);
+        objc::arc::release(parent);
+        objc::arc::pool_pop(pool);
     }
 
     #[test]
@@ -5581,7 +5731,7 @@ mod tests {
             ((visible_frame.y as usize * 160 + visible_frame.x as usize) * 4) as usize;
         assert_eq!(
             &bottom.pixels[underlay_at_label..underlay_at_label + 4],
-            &[237, 237, 237, 255],
+            &[236, 236, 236, 255],
             "visible native foreground was incorrectly baked into the Metal underlay"
         );
         assert!(
@@ -5842,7 +5992,7 @@ mod tests {
         let pixel = &underneath.pixels[(old.y as usize * 320 + old.x as usize) * 4..][..4];
         assert_eq!(
             pixel,
-            &[237, 237, 237, 255],
+            &[236, 236, 236, 255],
             "translucent top native pixels were incorrectly baked under Metal"
         );
         unsafe {
@@ -7615,7 +7765,7 @@ mod tests {
             start.elapsed(),
             initial.pixels.len()
         );
-        assert_eq!(&initial.pixels[0..4], &[237, 237, 237, 255]);
+        assert_eq!(&initial.pixels[0..4], &[236, 236, 236, 255]);
         crate::backing::set_native_view_pixels_for_tests(
             content,
             3840,

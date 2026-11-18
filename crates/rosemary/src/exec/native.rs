@@ -350,6 +350,7 @@ impl Execution for Native {
         #[cfg(target_os = "macos")]
         crate::gui::install();
         if crate::frameworks::using_builtin() {
+            crate::objcexc::install_nib_boundary();
             return self.realize_objc();
         }
         // Registering the image's classes with the host's Objective-C runtime, which

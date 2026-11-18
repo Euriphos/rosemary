@@ -6,6 +6,39 @@ use machish::error::Result;
 use machish::exports::ExportTable;
 use machish::report::LinkReport;
 
+mod native;
+pub(crate) use native::install_nib_boundary;
+
+/// Keep the thrown object alive until libc++abi destroys the payload.
+pub(crate) fn destructor() -> u64 {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    let address = release_payload as *const () as u64;
+    REGISTER.call_once(|| {
+        crate::dyld::describe_host_function(address, "rosemary_release_objc_exception");
+    });
+    address
+}
+
+unsafe extern "C" fn release_payload_impl(payload: *const objc::object::Id) {
+    // SAFETY: libc++abi owns a retained object in the first word of the payload.
+    objc::arc::release(unsafe { payload.read() });
+}
+
+#[cfg(target_arch = "x86_64")]
+use release_payload_impl as release_payload;
+
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn release_payload(_payload: *const objc::object::Id) {
+    core::arch::naked_asm!(
+        "stp x18, x30, [sp, #-16]!",
+        "bl {release}",
+        "ldp x18, x30, [sp], #16",
+        "ret",
+        release = sym release_payload_impl,
+    );
+}
+
 /// `__cxxabiv1::__si_class_type_info`, which is `{ vtable, name, base }`.
 ///
 /// A root class uses the same three words with `base` zero and the *no-bases*
@@ -225,6 +258,7 @@ pub fn bind<M: machish::memory::Regions>(
 
     NO_BASES.store(no_bases, Ordering::Release);
     ONE_BASE.store(one_base, Ordering::Release);
+    let native_catch = native::bind(&at);
 
     let mut bound = 0;
     // The type records this runtime publishes, and out of `missing` rather than `bindings`: a
@@ -274,6 +308,11 @@ pub fn bind<M: machish::memory::Regions>(
         for binding in &mut image.bindings {
             let addr = if binding.symbol == "___objc_personality_v0" {
                 personality
+            } else if binding.symbol == "_objc_begin_catch" {
+                match native_catch {
+                    Some(addr) => addr,
+                    None => continue,
+                }
             } else if let Some((_, cxx)) = aliases.iter().find(|(objc, _)| *objc == binding.symbol)
             {
                 // Unconditionally, over whatever provider answered: this

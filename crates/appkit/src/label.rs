@@ -132,8 +132,11 @@ pub(crate) fn forget(receiver: Id) {
 }
 
 /// The font a field draws with, and its size in points.
-fn font_of(look: &Look) -> Option<(Arc<chrome::Font>, f64)> {
-    chrome_font(look.font as Id)
+fn font_of(receiver: Id, look: &Look) -> Option<(Arc<chrome::Font>, f64)> {
+    control_font(
+        look.font as Id,
+        crate::props::integer(receiver, "controlSize"),
+    )
 }
 
 /// An `NSFont` as the face and point size chrome draws with; the system font
@@ -145,6 +148,19 @@ pub(crate) fn chrome_font(font: Id) -> Option<(Arc<chrome::Font>, f64)> {
         return Some((Arc::new(font), if size > 0.0 { size } else { SYSTEM_SIZE }));
     }
     Some((chrome::Font::system(400)?, SYSTEM_SIZE))
+}
+
+pub(crate) fn control_font(font: Id, control_size: usize) -> Option<(Arc<chrome::Font>, f64)> {
+    let (font_face, point_size) = chrome_font(font)?;
+    let point_size = match font.is_null() {
+        false => point_size,
+        true => match control_size {
+            1 => 11.0,
+            2 => 9.0,
+            _ => 13.0,
+        },
+    };
+    Some((font_face, point_size))
 }
 
 pub(crate) fn color_of(color: usize, default: chrome::Color) -> chrome::Color {
@@ -208,7 +224,7 @@ pub(crate) fn intrinsic_size(receiver: Id) -> Option<NSSize> {
         return None;
     }
     let look = look(receiver);
-    let (font, size) = font_of(&look)?;
+    let (font, size) = font_of(receiver, &look)?;
     let text = crate::text::field_text(receiver);
     let (ascent, descent) = font.metrics(size as f32);
     let (lead, trail) = text_insets(receiver);
@@ -243,7 +259,7 @@ fn sized(receiver: Id, width: f64, limited: bool) -> Option<NSSize> {
     if !look.wraps() || natural.width <= width {
         return Some(natural);
     }
-    let (font, size) = font_of(&look)?;
+    let (font, size) = font_of(receiver, &look)?;
     let room = (width - 2.0 * PADDING).max(0.0) as f32;
     let text = crate::text::field_text(receiver);
     let mut lines = match look.line_break {
@@ -311,7 +327,7 @@ fn baselines(receiver: Id) -> (f64, f64) {
     let look = look(receiver);
     let bounds = view::bounds_of(receiver);
     let height = bounds.size.height as f32;
-    let Some((font, size)) = font_of(&look) else {
+    let Some((font, size)) = font_of(receiver, &look) else {
         return (0.0, 0.0);
     };
     let size = size as f32;
@@ -346,6 +362,24 @@ unsafe extern "C" fn last_baseline_offset_from_bottom(receiver: Id, _sel: Sel) -
 unsafe extern "C" fn draw_rect(receiver: Id, _sel: Sel, _dirty: NSRect) {
     let look = look(receiver);
     let bounds = view::bounds_of(receiver);
+    let search = is_search_field(receiver);
+    let bezeled = !search && crate::props::integer(receiver, "bezeled") != 0;
+    let rounded = crate::props::integer(receiver, "bezelStyle") == 1;
+    if bezeled
+        && let Some((port, flipped)) = crate::cell::current_port()
+        && let Some(painter) = crate::aqua::Painter::new(port, bounds, flipped)
+    {
+        match rounded {
+            true => {
+                crate::aqua::round_field_fill(&painter, bounds);
+                crate::aqua::round_field(&painter, bounds, false);
+            }
+            false => {
+                crate::aqua::text_field_fill(&painter, bounds);
+                crate::aqua::text_field(&painter, bounds, false);
+            }
+        }
+    }
     let density = crate::backing::focus_density();
     let width = (bounds.size.width * density).ceil() as usize;
     let height = (bounds.size.height * density).ceil() as usize;
@@ -355,7 +389,6 @@ unsafe extern "C" fn draw_rect(receiver: Id, _sel: Sel, _dirty: NSRect) {
     let mut pixels = vec![0u8; width * height * 4];
     let mut canvas = chrome::Canvas::new(&mut pixels, width, height, width * 4, density as f32);
     let (w, h) = (bounds.size.width as f32, bounds.size.height as f32);
-    let search = is_search_field(receiver);
     if search
         && let Some((port, flipped)) = crate::cell::current_port()
         && let Some(painter) = crate::aqua::Painter::new(port, bounds, flipped)
@@ -364,9 +397,18 @@ unsafe extern "C" fn draw_rect(receiver: Id, _sel: Sel, _dirty: NSRect) {
     }
     if look.draws_background && look.background != 0 && !search {
         let fill = color_of(look.background, chrome::Color::rgba(0, 0, 0, 0.0));
-        canvas.fill_rect(chrome::Rect::new(0.0, 0.0, w, h), fill);
+        let inset = if bezeled { 1.0 } else { 0.0 };
+        canvas.fill_rect(
+            chrome::Rect::new(
+                inset,
+                inset,
+                (w - 2.0 * inset).max(0.0),
+                (h - 2.0 * inset).max(0.0),
+            ),
+            fill,
+        );
     }
-    if look.bordered && !search {
+    if look.bordered && !search && !bezeled {
         let edge = chrome::Color::rgba(0, 0, 0, 0.25);
         canvas.stroke_rounded_rect(
             chrome::Rect::new(0.5, 0.5, w - 1.0, h - 1.0),
@@ -385,7 +427,7 @@ unsafe extern "C" fn draw_rect(receiver: Id, _sel: Sel, _dirty: NSRect) {
         }
         _ => (text, color),
     };
-    if let Some((font, size)) = font_of(&look)
+    if let Some((font, size)) = font_of(receiver, &look)
         && !text.is_empty()
     {
         let size = size as f32;
@@ -529,6 +571,27 @@ unsafe extern "C" fn is_bordered(receiver: Id, _sel: Sel) -> u8 {
     u8::from(look(receiver).bordered)
 }
 
+unsafe extern "C" fn set_bezeled(receiver: Id, _sel: Sel, flag: u8) {
+    crate::props::set_integer_of(receiver, "bezeled", usize::from(flag != 0));
+    if flag != 0 {
+        update(receiver, |look| look.draws_background = true);
+    }
+    crate::backing::needs_display(receiver);
+}
+
+unsafe extern "C" fn is_bezeled(receiver: Id, _sel: Sel) -> u8 {
+    u8::from(crate::props::integer(receiver, "bezeled") != 0)
+}
+
+unsafe extern "C" fn set_bezel_style(receiver: Id, _sel: Sel, style: isize) {
+    crate::props::set_integer_of(receiver, "bezelStyle", style as usize);
+    crate::backing::needs_display(receiver);
+}
+
+unsafe extern "C" fn bezel_style(receiver: Id, _sel: Sel) -> isize {
+    crate::props::integer(receiver, "bezelStyle") as isize
+}
+
 unsafe extern "C" fn set_alignment(receiver: Id, _sel: Sel, alignment: isize) {
     update(receiver, |look| look.alignment = alignment);
 }
@@ -561,16 +624,14 @@ pub(crate) fn install() {
         "drawsBackground" => draws_background, c"c16@0:8";
         "setBordered:" => set_bordered, c"v20@0:8c16";
         "isBordered" => is_bordered, c"c16@0:8";
-        // FIXME (ACCURACY): kept, and not drawn: a field here draws its border
-        // the same way bezeled or not.
-        "isBezeled" => crate::props::get_bool, c"c16@0:8";
         "placeholderString" => crate::props::get_object, c"@16@0:8";
         "setPlaceholderString:" => set_placeholder_string, c"v24@0:8@16";
         "placeholderAttributedString" => crate::props::get_object, c"@16@0:8";
         "setPlaceholderAttributedString:" => set_placeholder_attributed_string, c"v24@0:8@16";
-        "setBezeled:" => crate::props::set_bool, c"v20@0:8c16";
-        "bezelStyle" => crate::props::get_integer, c"q16@0:8";
-        "setBezelStyle:" => crate::props::set_integer, c"v24@0:8q16";
+        "isBezeled" => is_bezeled, c"c16@0:8";
+        "setBezeled:" => set_bezeled, c"v20@0:8c16";
+        "bezelStyle" => bezel_style, c"q16@0:8";
+        "setBezelStyle:" => set_bezel_style, c"v24@0:8q16";
         "setAlignment:" => set_alignment, c"v24@0:8q16";
         "alignment" => alignment, c"q16@0:8";
         "setLineBreakMode:" => set_line_break_mode, c"v24@0:8q16";
@@ -667,5 +728,43 @@ mod tests {
         assert_eq!(first + last, 22.0);
         let view = make(c"NSView", frame);
         assert_eq!(send_f64(view, "firstBaselineOffsetFromTop"), 0.0);
+    }
+
+    #[test]
+    fn bezeled_fields_draw_their_square_or_rounded_field_frame() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSTextField").expect("NSTextField");
+        let field = objc::object::create_instance(class, 0);
+        let frame = NSRect {
+            origin: NSPoint::default(),
+            size: NSSize {
+                width: 20.0,
+                height: 10.0,
+            },
+        };
+        unsafe { view::init_with_frame(field, objc::sel::get("initWithFrame:"), frame) };
+        let render = |key| {
+            crate::backing::begin_offscreen(key, 20, 10, 1.0, true);
+            unsafe { draw_rect(field, objc::sel::get("drawRect:"), frame) };
+            crate::backing::end_offscreen(key)
+                .expect("field store")
+                .pixels
+        };
+        let plain = render(0xbe2e_1000);
+        assert!(plain.iter().all(|byte| *byte == 0));
+
+        unsafe { set_bezeled(field, objc::sel::get("setBezeled:"), 1) };
+        assert_eq!(
+            unsafe { draws_background(field, objc::sel::get("drawsBackground")) },
+            1
+        );
+        let square = render(0xbe2e_1001);
+        assert!(square.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
+
+        unsafe { set_bezel_style(field, objc::sel::get("setBezelStyle:"), 1) };
+        let rounded = render(0xbe2e_1002);
+        assert!(rounded[3] < square[3]);
+        assert_ne!(rounded[(5 * 20 + 10) * 4 + 3], 0);
+        objc::arc::release(field);
     }
 }

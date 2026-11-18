@@ -6,6 +6,11 @@ use objc::sel::Sel;
 
 use crate::define::{class_methods, methods};
 
+#[path = "window_cascade.rs"]
+mod cascade;
+#[path = "window_key_view.rs"]
+mod key_view;
+
 #[repr(C)]
 pub struct Window {
     isa: *const c_void,
@@ -29,6 +34,9 @@ pub struct Window {
     /// `-initialFirstResponder`, a nib outlet and so weak, not retained: made
     /// the first responder when the window is first ordered front without one.
     initial_first_responder: Id,
+    key_view_selection_direction: usize,
+    autorecalculates_key_view_loop: bool,
+    key_view_loop_dirty: bool,
     /// `-setNextResponder:`, unretained; a window has none until given one.
     next_responder: Id,
     minimum: NSSize,
@@ -2411,21 +2419,33 @@ unsafe extern "C" fn display_window(receiver: Id, _sel: Sel) {
     }
 }
 
-/// A window coming onto the screen with no first responder gets its initial
-/// first responder, or else the first view of its key view loop that takes
-/// it, before it becomes key. Qt ignores becoming key unless its view is
-/// already first responder by then.
-///
-/// FIXME (ACCURACY): the key view loop is only the one a program wired;
-/// AppKit's automatic loop over every subview is not computed.
+/// A window coming onto the screen finds its first responder before becoming
+/// key. Qt ignores becoming key unless its view is already first responder.
 fn set_up_first_responder(receiver: Id) {
     let window = window_of(receiver);
     if !window.first_responder.is_null() {
         return;
     }
-    let initial = match window.initial_first_responder {
-        initial if !initial.is_null() => initial,
-        _ => default_first_responder(receiver),
+    let initial = window.initial_first_responder;
+    if initial.is_null() {
+        let content = window.content_view;
+        // SAFETY: this window and its content view have the selector's types.
+        unsafe {
+            let set: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
+            darwin::call_as_darwin!(set(
+                receiver,
+                objc::sel::get("setInitialFirstResponder:"),
+                content
+            ));
+        }
+        window_of(receiver).key_view_loop_dirty = true;
+    }
+    // The first loop is built even when subsequent automatic updates are off.
+    key_view::recalculate_if_dirty(receiver);
+    let initial = if initial.is_null() {
+        default_first_responder(receiver)
+    } else {
+        initial
     };
     if !initial.is_null() {
         // SAFETY: this window, and a responder in it.
@@ -2441,9 +2461,9 @@ fn default_first_responder(receiver: Id) -> Id {
     // SAFETY: `-nextValidKeyView` is `NSView *(id, SEL)`.
     let next = unsafe {
         let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(content, objc::sel::get("nextValidKeyView"))
+        darwin::call_as_darwin!(f(content, objc::sel::get("nextValidKeyView")))
     };
-    match crate::event::accepts_first_responder(next) {
+    match crate::event::accepts_first_responder(next) || key_view::can_tab_to(next) {
         true => next,
         false => std::ptr::null_mut(),
     }
@@ -2888,32 +2908,195 @@ unsafe extern "C" fn can_become_key(receiver: Id, _sel: Sel) -> u8 {
     (window_of(receiver).style_mask & (style::TITLED | style::RESIZABLE) != 0) as u8
 }
 
-/// Keep a titled window's top edge on `screen`'s visible frame, shrinking a
-/// resizable one that is taller than it. A nil screen leaves `rect` alone.
+fn constrain_frame_geometry(
+    mut rect: NSRect,
+    visible: NSRect,
+    resizable: bool,
+    hidden: bool,
+    minimum: NSSize,
+    maximum: NSSize,
+    drag: NSRect,
+) -> NSRect {
+    if drag.size.height == 0.0 {
+        return rect;
+    }
+    let right = visible.origin.x + visible.size.width;
+    let top = visible.origin.y + visible.size.height;
+    if hidden {
+        // Preserve AppKit's delta arithmetic at fractional coordinates.
+        if rect.origin.x + rect.size.width >= right {
+            rect.origin.x += right - (rect.origin.x + rect.size.width);
+        }
+        if rect.origin.y <= visible.origin.y {
+            rect.origin.y += visible.origin.y - rect.origin.y;
+        }
+        if rect.origin.x <= visible.origin.x {
+            rect.origin.x += visible.origin.x - rect.origin.x;
+        }
+        if rect.origin.y + rect.size.height >= top {
+            rect.origin.y += top - (rect.origin.y + rect.size.height);
+        }
+    } else {
+        let width =
+            (drag.origin.x + drag.size.width).min(right) - drag.origin.x.max(visible.origin.x);
+        let height =
+            (drag.origin.y + drag.size.height).min(top) - drag.origin.y.max(visible.origin.y);
+        if width <= 0.0 || height <= 0.0 || height < drag.size.height {
+            if visible.origin.y >= drag.origin.y {
+                rect.origin.y += visible.origin.y - drag.origin.y;
+            } else if drag.origin.y + drag.size.height >= top {
+                rect.origin.y += top - (drag.origin.y + drag.size.height);
+            }
+            // AppKit keeps forty points of an otherwise offscreen drag region reachable.
+            const REACHABLE_DRAG_WIDTH: f64 = 40.0;
+            if visible.origin.x >= drag.origin.x + drag.size.width {
+                rect.origin.x +=
+                    visible.origin.x - (drag.origin.x + drag.size.width) + REACHABLE_DRAG_WIDTH;
+            } else if drag.origin.x >= right {
+                rect.origin.x += right - drag.origin.x - REACHABLE_DRAG_WIDTH;
+            }
+        }
+    }
+    let confirm = |size: NSSize| {
+        let axis = |value: f64, minimum: f64, maximum: f64| {
+            let maximum = if maximum > 0.0 {
+                maximum
+            } else {
+                f64::INFINITY
+            };
+            value.min(maximum).max(minimum.max(0.0))
+        };
+        NSSize {
+            width: axis(size.width, minimum.width, maximum.width),
+            height: axis(size.height, minimum.height, maximum.height),
+        }
+    };
+    if resizable && rect.size.height > visible.size.height {
+        rect.size = confirm(NSSize {
+            width: rect.size.width,
+            height: visible.size.height,
+        });
+        let divisor = if rect.size.height > visible.size.height {
+            1.0
+        } else {
+            2.0
+        };
+        rect.origin.y = visible.origin.y
+            + cascade::snap((visible.size.height - rect.size.height) / divisor).floor();
+    }
+    if hidden && resizable && rect.size.width > visible.size.width {
+        rect.size = confirm(NSSize {
+            width: visible.size.width,
+            height: rect.size.height,
+        });
+        rect.origin.x = visible.origin.x;
+        if rect.size.width <= visible.size.width {
+            rect.origin.x += cascade::snap((visible.size.width - rect.size.width) * 0.5).floor();
+        }
+    }
+    rect
+}
+
+unsafe extern "C" fn drag_rect_for_frame(receiver: Id, _sel: Sel, rect: NSRect) -> NSRect {
+    let height = content_inset(receiver);
+    NSRect {
+        origin: NSPoint {
+            x: rect.origin.x,
+            y: rect.origin.y + rect.size.height - height,
+        },
+        size: NSSize {
+            width: rect.size.width,
+            height,
+        },
+    }
+}
+
+/// Hidden document windows constrain their whole frame; visible ones keep the top onscreen.
 unsafe extern "C" fn constrain_frame_rect(
     receiver: Id,
     _sel: Sel,
-    mut rect: NSRect,
-    screen: Id,
+    rect: NSRect,
+    mut screen: Id,
 ) -> NSRect {
     let mask = window_of(receiver).style_mask;
-    if screen.is_null() || mask & style::TITLED == 0 {
+    if mask & style::TITLED == 0 {
         return rect;
     }
-    // SAFETY: `-visibleFrame` is `NSRect (id, SEL)`, returned through a buffer.
-    let visible = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> NSRect =
+    let panel = objc::class::lookup(c"NSPanel");
+    // SAFETY: the receiver is this runtime's live NSWindow or a subclass.
+    let mut class = unsafe { objc::object::class_of(receiver) };
+    let mut is_panel = false;
+    while let Some(current) = class {
+        if panel.is_some_and(|panel| std::ptr::eq(current, panel)) {
+            is_panel = true;
+            break;
+        }
+        class = current.superclass();
+    }
+    if is_panel {
+        // Preserve the existing panel policy; native panels use separate menu-bar avoidance.
+        if screen.is_null() {
+            return rect;
+        }
+        // SAFETY: a live NSScreen's registered NSRect getter.
+        let visible = unsafe {
+            let get: unsafe extern "C" fn(Id, Sel) -> NSRect =
+                std::mem::transmute(objc::msg::entry_stret());
+            darwin::call_as_darwin!(get(screen, objc::sel::get("visibleFrame")))
+        };
+        let mut rect = rect;
+        if mask & style::RESIZABLE != 0 && rect.size.height > visible.size.height {
+            rect.size.height = visible.size.height;
+        }
+        if rect.origin.y + rect.size.height > visible.origin.y + visible.size.height {
+            rect.origin.y = visible.origin.y + visible.size.height - rect.size.height;
+        }
+        return rect;
+    }
+    // SAFETY: registered BOOL and NSRect-returning getters on this live window.
+    let (shown, drag) = unsafe {
+        let shown: unsafe extern "C" fn(Id, Sel) -> u8 = std::mem::transmute(objc::msg::entry());
+        let drag: unsafe extern "C" fn(Id, Sel, NSRect) -> NSRect =
             std::mem::transmute(objc::msg::entry_stret());
-        f(screen, objc::sel::get("visibleFrame"))
+        (
+            darwin::call_as_darwin!(shown(receiver, objc::sel::get("isVisible"))),
+            darwin::call_as_darwin!(drag(
+                receiver,
+                objc::sel::get("dragRectForFrameRect:"),
+                rect
+            )),
+        )
     };
-    let top = visible.origin.y + visible.size.height;
-    if mask & style::RESIZABLE != 0 && rect.size.height > visible.size.height {
-        rect.size.height = visible.size.height;
+    if drag.size.height == 0.0 {
+        return rect;
     }
-    if rect.origin.y + rect.size.height > top {
-        rect.origin.y = top - rect.size.height;
+    if screen.is_null() {
+        // SAFETY: selection uses the registered NSScreen geometry selectors.
+        screen = unsafe { cascade::screen_for_rect(if shown == 0 { rect } else { drag }, true) };
     }
-    rect
+    if screen.is_null() {
+        return rect;
+    }
+    // SAFETY: the registered NSRect getter on a live NSScreen.
+    let visible = unsafe {
+        let get: unsafe extern "C" fn(Id, Sel) -> NSRect =
+            std::mem::transmute(objc::msg::entry_stret());
+        darwin::call_as_darwin!(get(screen, objc::sel::get("visibleFrame")))
+    };
+    let (minimum, maximum) = {
+        let window = window_of(receiver);
+        (window.minimum, window.maximum)
+    };
+    // FIXME (ACCURACY): private size-confirmation overrides and native Space/tiling rules are not modeled.
+    constrain_frame_geometry(
+        rect,
+        visible,
+        mask & style::RESIZABLE != 0,
+        shown == 0,
+        minimum,
+        maximum,
+        drag,
+    )
 }
 
 /// An attached sheet is visible whether or not it has a window of its own:
@@ -3183,6 +3366,13 @@ pub(crate) fn is_window(object: Id) -> bool {
     })
 }
 
+pub(crate) fn set_key_view_loop_dirty(window: Id) {
+    if is_window(window) {
+        // SAFETY: the class check identifies a live NSWindow.
+        unsafe { key_view::set_needs_recalculation(window, Sel::default(), 1) };
+    }
+}
+
 unsafe extern "C" fn next_responder(receiver: Id, _sel: Sel) -> Id {
     window_of(receiver).next_responder
 }
@@ -3197,52 +3387,6 @@ unsafe extern "C" fn set_initial_first_responder(receiver: Id, _sel: Sel, respon
 
 unsafe extern "C" fn initial_first_responder(receiver: Id, _sel: Sel) -> Id {
     window_of(receiver).initial_first_responder
-}
-
-/// `-recalculateKeyViewLoop`: every visible view under the content view that
-/// accepts first responder, linked into a loop in reading order - top to
-/// bottom, then left to right, in the window's coordinates.
-unsafe extern "C" fn recalculate_key_view_loop(receiver: Id, _sel: Sel) {
-    fn collect(view: Id, out: &mut Vec<Id>) {
-        for child in crate::view::subviews_of(view) {
-            if crate::view::is_hidden_itself(child) {
-                continue;
-            }
-            out.push(child);
-            collect(child, out);
-        }
-    }
-    let mut views = Vec::new();
-    collect(content_view_of(receiver), &mut views);
-    // SAFETY: `-acceptsFirstResponder` is `BOOL (id, SEL)`, and
-    // `-setNextKeyView:` is `void (id, SEL, id)`, on any view.
-    let (accepts, set_next): (
-        unsafe extern "C" fn(Id, Sel) -> u8,
-        unsafe extern "C" fn(Id, Sel, Id),
-    ) = unsafe {
-        (
-            std::mem::transmute(objc::msg::entry()),
-            std::mem::transmute(objc::msg::entry()),
-        )
-    };
-    let accepts_sel = objc::sel::get("acceptsFirstResponder");
-    // SAFETY: live views of this window.
-    views.retain(|view| unsafe { accepts(*view, accepts_sel) } != 0);
-    let top_then_left = |view: &Id| {
-        let rect = crate::view::rect_in_window(*view);
-        (-(rect.origin.y + rect.size.height), rect.origin.x)
-    };
-    views.sort_by(|a, b| {
-        top_then_left(a)
-            .partial_cmp(&top_then_left(b))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let set_next_sel = objc::sel::get("setNextKeyView:");
-    for (i, view) in views.iter().enumerate() {
-        let next = views[(i + 1) % views.len()];
-        // SAFETY: as above.
-        unsafe { set_next(*view, set_next_sel, next) };
-    }
 }
 
 unsafe extern "C" fn make_first_responder(receiver: Id, _sel: Sel, responder: Id) -> u8 {
@@ -3391,14 +3535,16 @@ unsafe fn responder_agrees(responder: Id, selector: &str) -> bool {
         return true;
     }
     let sel = objc::sel::get(selector);
-    let Some(method) = unsafe { objc::object::class_of(responder) }.and_then(|c| c.method(sel))
-    else {
+    if unsafe { objc::object::class_of(responder) }
+        .and_then(|c| c.method(sel))
+        .is_none()
+    {
         return true;
-    };
+    }
     // SAFETY: both messages are `BOOL (id, SEL)`.
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> u8 = std::mem::transmute(method.implementation());
-        f(responder, sel) != 0
+        let f: unsafe extern "C" fn(Id, Sel) -> u8 = std::mem::transmute(objc::msg::entry());
+        darwin::call_as_darwin!(f(responder, sel)) != 0
     }
 }
 
@@ -4086,6 +4232,9 @@ pub(crate) fn install() {
         "setFrame:display:animate:" => set_frame_display_animate, c"v52@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16c48c49";
         "setFrameOrigin:" => set_frame_origin, c"v32@0:8{CGPoint=dd}16";
         "setFrameTopLeftPoint:" => set_frame_top_left_point, c"v32@0:8{CGPoint=dd}16";
+        "cascadeTopLeftFromPoint:" => cascade::cascade_top_left, c"{CGPoint=dd}32@0:8{CGPoint=dd}16";
+        "cascadingReferenceFrame" => cascade::reference_frame, c"{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8";
+        "_inFullScreen" => is_full_screen, c"c16@0:8";
         "hasShadow" => has_shadow, c"c16@0:8";
         "showsResizeIndicator" => shows_resize_indicator, c"c16@0:8";
         "addChildWindow:ordered:" => add_child_window, c"v32@0:8@16q24";
@@ -4134,6 +4283,7 @@ pub(crate) fn install() {
         "currentEvent" => crate::application::current_event, c"@16@0:8";
         "canBecomeKeyWindow" => can_become_key, c"c16@0:8";
         "canBecomeMainWindow" => can_become_key, c"c16@0:8";
+        "dragRectForFrameRect:" => drag_rect_for_frame, c"{CGRect={CGPoint=dd}{CGSize=dd}}48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
         "constrainFrameRect:toScreen:" => constrain_frame_rect,
             c"{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
         "isMainWindow" => is_main_window, c"c16@0:8";
@@ -4234,7 +4384,19 @@ pub(crate) fn install() {
         "firstResponder" => first_responder, c"@16@0:8";
         "makeFirstResponder:" => make_first_responder, c"c24@0:8@16";
         "initialFirstResponder" => initial_first_responder, c"@16@0:8";
-        "recalculateKeyViewLoop" => recalculate_key_view_loop, c"v16@0:8";
+        "keyViewSelectionDirection" => key_view::selection_direction, c"Q16@0:8";
+        "autorecalculatesKeyViewLoop" => key_view::autorecalculates, c"c16@0:8";
+        "setAutorecalculatesKeyViewLoop:" => key_view::set_autorecalculates, c"v20@0:8c16";
+        "_setKeyViewLoopNeedsRecalc:" => key_view::set_needs_recalculation, c"v20@0:8c16";
+        "recalculateKeyViewLoop" => key_view::recalculate, c"v16@0:8";
+        "_recalculateKeyViewLoopIfNeeded" => key_view::recalculate_if_needed, c"v16@0:8";
+        "selectNextKeyView:" => key_view::select_next, c"v24@0:8@16";
+        "selectPreviousKeyView:" => key_view::select_previous, c"v24@0:8@16";
+        "insertTab:" => key_view::select_next, c"v24@0:8@16";
+        "insertBacktab:" => key_view::select_previous, c"v24@0:8@16";
+        "selectKeyViewFollowingView:" => key_view::select_following, c"v24@0:8@16";
+        "selectKeyViewPrecedingView:" => key_view::select_preceding, c"v24@0:8@16";
+        "_keyViewLoopsMayCrossWindows" => key_view::may_cross_windows, c"c16@0:8";
         "nextResponder" => next_responder, c"@16@0:8";
         "setNextResponder:" => set_next_responder, c"v24@0:8@16";
         "setInitialFirstResponder:" => set_initial_first_responder, c"v24@0:8@16";

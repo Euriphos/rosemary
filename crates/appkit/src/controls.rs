@@ -1,5 +1,7 @@
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use foundation::geometry::{NSPoint, NSRect, NSSize};
 use objc::object::Id;
@@ -103,6 +105,7 @@ pub(crate) fn is_arranged(v: Id) -> bool {
 
 /// Drop a view that is going away, as a stack or as something arranged in one.
 pub(crate) fn forget(object: Id) {
+    remove_indicator_timer(object);
     crate::cell::forget(object);
     crate::matrix::forget(object);
     crate::tab::forget(object);
@@ -635,6 +638,65 @@ fn indicators() -> &'static Mutex<HashMap<usize, Vec<usize>>> {
     TABLE.get_or_init(Default::default)
 }
 
+fn indicator_timers()
+-> &'static Mutex<HashMap<usize, std::sync::Arc<corefoundation::runloop::Timer>>> {
+    static TABLE: OnceLock<Mutex<HashMap<usize, std::sync::Arc<corefoundation::runloop::Timer>>>> =
+        OnceLock::new();
+    TABLE.get_or_init(Default::default)
+}
+
+unsafe extern "C" fn indicator_tick(_timer: corefoundation::base::CFTypeRef, info: *mut c_void) {
+    let receiver = info as Id;
+    let active = indicator_timers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&(receiver as usize));
+    if !active {
+        return;
+    }
+    let phase = (read(indicators(), receiver, slot::ANIMATION_PHASE) + 1) % 12;
+    write(indicators(), receiver, slot::ANIMATION_PHASE, phase);
+    crate::backing::needs_display(receiver);
+}
+
+fn install_indicator_timer(receiver: Id) {
+    let delay = unsafe { indicator_animation_delay(receiver, objc::sel::get("animationDelay")) };
+    let delay = match delay.is_finite() && delay > 0.0 {
+        true => delay,
+        false => 0.0001,
+    };
+    let interval = Duration::from_secs_f64(delay);
+    let timer = corefoundation::runloop::new_timer(
+        interval,
+        Some(interval),
+        Some(indicator_tick),
+        receiver as usize,
+    );
+    let mode =
+        corefoundation::base::interned_name(corefoundation::runloop::DEFAULT_MODE) as *const c_void;
+    unsafe {
+        corefoundation::api::CFRunLoopAddTimer(
+            corefoundation::api::CFRunLoopGetCurrent(),
+            std::sync::Arc::as_ptr(&timer).cast(),
+            mode,
+        )
+    };
+    indicator_timers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(receiver as usize, timer);
+}
+
+fn remove_indicator_timer(receiver: Id) {
+    if let Some(timer) = indicator_timers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(receiver as usize))
+    {
+        timer.invalidate();
+    }
+}
+
 fn buttons() -> &'static Mutex<HashMap<usize, Vec<usize>>> {
     static TABLE: OnceLock<Mutex<HashMap<usize, Vec<usize>>>> = OnceLock::new();
     TABLE.get_or_init(Default::default)
@@ -682,6 +744,9 @@ mod slot {
     pub const MAX_VALUE: usize = 5;
     /// Nonzero once `-setMaxValue:` was called, before which it is 100.
     pub const MAX_VALUE_SET: usize = 6;
+    /// An `f64`'s bits, inverted so zero means the native 0.03 default.
+    pub const ANIMATION_DELAY: usize = 7;
+    pub const ANIMATION_PHASE: usize = 8;
 
     pub const IMAGE: usize = 0;
     pub const TARGET: usize = 1;
@@ -772,6 +837,32 @@ fn write_object(table: &Mutex<HashMap<usize, Vec<usize>>>, receiver: Id, at: usi
     let old = read(table, receiver, at);
     write(table, receiver, at, objc::arc::retain(value) as usize);
     objc::arc::release(old as Id);
+}
+
+/// `-[NSBox initWithFrame:]`: AppKit creates the title cell here with its
+/// localized `"Title"` string.  This implementation keeps the observable
+/// title directly, while the drawing code supplies the cell-like appearance.
+unsafe extern "C" fn box_init_with_frame(receiver: Id, sel: Sel, frame: NSRect) -> Id {
+    // `NSView`'s designated initialiser, reached by its class rather than by
+    // sending: a send would find this override again.
+    let Some(method) = objc::class::lookup(c"NSView")
+        .and_then(|class| class.method(objc::sel::get("initWithFrame:")))
+    else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: `-initWithFrame:` is `id (id, SEL, NSRect)`.
+    let receiver = unsafe {
+        let f: unsafe extern "C" fn(Id, Sel, NSRect) -> Id =
+            std::mem::transmute(method.implementation());
+        f(receiver, sel, frame)
+    };
+    if receiver.is_null() {
+        return receiver;
+    }
+    let title = foundation::string::from_str("Title");
+    write_object(boxes(), receiver, slot::BOX_TITLE, title);
+    objc::arc::release(title);
+    receiver
 }
 
 unsafe extern "C" fn box_set_box_type(receiver: Id, _sel: Sel, value: usize) {
@@ -1027,7 +1118,7 @@ unsafe extern "C" fn box_set_title(receiver: Id, _sel: Sel, value: Id) {
     crate::backing::needs_display(receiver);
 }
 
-/// `-title`: the empty string for a box with none.
+/// `-title`: the string retained by `-initWithFrame:` or `-setTitle:`.
 unsafe extern "C" fn box_title(receiver: Id, _sel: Sel) -> Id {
     match read(boxes(), receiver, slot::BOX_TITLE) as Id {
         title if title.is_null() => empty_string(),
@@ -1095,9 +1186,6 @@ fn draw_separator(receiver: Id) {
 
 /// A titled group: the title, and a lightly filled, rounded frame around the
 /// rest.
-///
-/// FIXME (ACCURACY): a box with no title set draws none, where AppKit's says
-/// "Title" until a program changes it.
 fn draw_group_box(receiver: Id) {
     let title = read(boxes(), receiver, slot::BOX_TITLE) as Id;
     // SAFETY: a string this box retained, or nil.
@@ -1189,6 +1277,10 @@ fn draw_pixels(receiver: Id, paint: impl FnOnce(&mut chrome::Canvas, NSPoint)) {
 }
 
 unsafe extern "C" fn indicator_set_indeterminate(receiver: Id, _sel: Sel, value: u8) {
+    if (read(indicators(), receiver, slot::INDETERMINATE) == 0) == (value != 0) {
+        return;
+    }
+    unsafe { indicator_stop_animation(receiver, objc::sel::get("stopAnimation:"), receiver) };
     // Stored inverted: a fresh indicator is indeterminate.
     write(
         indicators(),
@@ -1196,6 +1288,7 @@ unsafe extern "C" fn indicator_set_indeterminate(receiver: Id, _sel: Sel, value:
         slot::INDETERMINATE,
         usize::from(value == 0),
     );
+    crate::backing::needs_display(receiver);
 }
 
 unsafe extern "C" fn indicator_is_indeterminate(receiver: Id, _sel: Sel) -> u8 {
@@ -1204,20 +1297,47 @@ unsafe extern "C" fn indicator_is_indeterminate(receiver: Id, _sel: Sel) -> u8 {
 
 unsafe extern "C" fn indicator_set_style(receiver: Id, _sel: Sel, value: usize) {
     write(indicators(), receiver, slot::STYLE, value);
+    crate::backing::needs_display(receiver);
 }
 
 unsafe extern "C" fn indicator_style(receiver: Id, _sel: Sel) -> usize {
     read(indicators(), receiver, slot::STYLE)
 }
 
-/// `-startAnimation:`. Nothing animates; the state is kept
-/// for `-isAnimating`-style reads a program makes of its own indicator.
 unsafe extern "C" fn indicator_start_animation(receiver: Id, _sel: Sel, _sender: Id) {
+    if read(indicators(), receiver, slot::ANIMATING) != 0 {
+        return;
+    }
     write(indicators(), receiver, slot::ANIMATING, 1);
+    if read(indicators(), receiver, slot::INDETERMINATE) == 0 {
+        install_indicator_timer(receiver);
+    }
+    crate::backing::needs_display(receiver);
 }
 
 unsafe extern "C" fn indicator_stop_animation(receiver: Id, _sel: Sel, _sender: Id) {
+    if read(indicators(), receiver, slot::ANIMATING) == 0 {
+        return;
+    }
+    remove_indicator_timer(receiver);
     write(indicators(), receiver, slot::ANIMATING, 0);
+    crate::backing::needs_display(receiver);
+}
+
+unsafe extern "C" fn indicator_set_animation_delay(receiver: Id, _sel: Sel, value: f64) {
+    write(
+        indicators(),
+        receiver,
+        slot::ANIMATION_DELAY,
+        !value.to_bits() as usize,
+    );
+}
+
+unsafe extern "C" fn indicator_animation_delay(receiver: Id, _sel: Sel) -> f64 {
+    match read(indicators(), receiver, slot::ANIMATION_DELAY) {
+        0 => 0.03,
+        value => f64::from_bits(!(value as u64)),
+    }
 }
 
 unsafe extern "C" fn indicator_set_double_value(receiver: Id, _sel: Sel, value: f64) {
@@ -1266,12 +1386,13 @@ unsafe extern "C" fn indicator_max_value(receiver: Id, _sel: Sel) -> f64 {
 }
 
 /// `-[NSProgressIndicator drawRect:]`: a bar over the bounds, filled to the
-/// value's share of the range, or half filled while indeterminate.
-// FIXME (ACCURACY): the spinning style and the indeterminate animation are
-// not drawn.
+/// value's share of the range, or an animated indeterminate bar or spinner.
 unsafe extern "C" fn indicator_draw_rect(receiver: Id, sel: Sel, _dirty: NSRect) {
     /// `NSProgressIndicatorStyleSpinning`.
     const SPINNING: usize = 1;
+    if !indicator_should_draw(receiver) {
+        return;
+    }
     // SAFETY: the getters take only the receiver and selector.
     let (style, indeterminate, value, min, max) = unsafe {
         (
@@ -1282,9 +1403,6 @@ unsafe extern "C" fn indicator_draw_rect(receiver: Id, sel: Sel, _dirty: NSRect)
             indicator_max_value(receiver, sel),
         )
     };
-    if style == SPINNING {
-        return;
-    }
     let Some((port, flipped)) = crate::cell::current_port() else {
         return;
     };
@@ -1292,13 +1410,19 @@ unsafe extern "C" fn indicator_draw_rect(receiver: Id, sel: Sel, _dirty: NSRect)
     let Some(p) = crate::aqua::Painter::new(port, bounds, flipped) else {
         return;
     };
+    let size = crate::aqua::Size::from_control_size(crate::props::integer(receiver, "controlSize"));
+    let phase = read(indicators(), receiver, slot::ANIMATION_PHASE);
+    if style == SPINNING {
+        return crate::aqua::progress_spinner(&p, bounds, phase, size);
+    }
     let fraction = match indeterminate || max <= min {
         true => None,
         false => Some((value - min) / (max - min)),
     };
-    let size = crate::aqua::Size::from_control_size(crate::props::integer(receiver, "controlSize"));
     let horizontal = bounds.size.width >= bounds.size.height;
-    crate::aqua::progress_bar(&p, bounds, horizontal, fraction, size);
+    let animation = (indeterminate && read(indicators(), receiver, slot::ANIMATING) != 0)
+        .then_some(phase as f64 / 12.0);
+    crate::aqua::progress_bar(&p, bounds, horizontal, fraction, animation, size);
 }
 
 unsafe extern "C" fn button_set_image(receiver: Id, _sel: Sel, value: Id) {
@@ -1564,6 +1688,7 @@ fn button_surface(
     let pressed = read(buttons(), receiver, slot::HIGHLIGHTED) != 0;
     let enabled = read(buttons(), receiver, slot::DISABLED) == 0;
     let dark = crate::appearance::is_dark();
+    let control_size = crate::props::integer(receiver, "controlSize");
     if bordered {
         let bezel_color = read(buttons(), receiver, slot::BEZEL_COLOR) as Id;
         let face = match (dark, pressed) {
@@ -1582,16 +1707,21 @@ fn button_surface(
             (true, false) => chrome::Color::rgba(101, 101, 101, 1.0),
         };
         let inset = chrome::Rect::new(1.0, 1.0, w - 2.0, h - 3.0);
-        canvas.fill_rounded_rect(inset, 3.0, face);
+        let radius = match control_size {
+            1 => 2.5,
+            2 => 2.0,
+            _ => 3.0,
+        };
+        canvas.fill_rounded_rect(inset, radius, face);
         canvas.stroke_rounded_rect(
             chrome::Rect::new(1.5, 1.5, w - 3.0, h - 4.0),
-            3.0,
+            radius,
             1.0,
             chrome::Color::rgba(0, 0, 0, 0.35),
         );
     }
     if !title.is_empty()
-        && let Some((font, size)) = crate::label::chrome_font(title_font(receiver))
+        && let Some((font, size)) = crate::label::control_font(title_font(receiver), control_size)
     {
         let size = size as f32;
         let alpha = if enabled { 0.85 } else { 0.35 };
@@ -1619,26 +1749,64 @@ fn button_surface(
 }
 
 /// A check box or radio button: its box, its mark and its title beside it.
-///
-/// FIXME (ACCURACY): drawn with the system font, whatever font the button
-/// names, like the toolkit's own check box.
 fn draw_check(receiver: Id, radio: bool) {
-    use chrome::View;
     let bounds = view::bounds_of(receiver);
     let port = crate::backing::current_port();
     let density = port.map_or_else(crate::backing::focus_density, |(port, _)| {
         crate::text::port_density(port)
     });
+    let Some((pixels, width, height)) = check_surface(receiver, radio, bounds, density) else {
+        return;
+    };
+    crate::backing::draw_image(
+        &pixels,
+        width,
+        height,
+        bounds.size,
+        bounds,
+        NSRect {
+            origin: NSPoint::default(),
+            size: bounds.size,
+        },
+        // Source-over.
+        2,
+        1.0,
+        true,
+    );
+}
+
+fn check_surface(
+    receiver: Id,
+    radio: bool,
+    bounds: NSRect,
+    density: f64,
+) -> Option<(Vec<u8>, usize, usize)> {
+    use chrome::View;
     let width = (bounds.size.width * density).ceil() as usize;
     let height = (bounds.size.height * density).ceil() as usize;
     if width == 0 || height == 0 {
-        return;
+        return None;
     }
     let mut pixels = vec![0u8; width * height * 4];
     let mut canvas = chrome::Canvas::new(&mut pixels, width, height, width * 4, density as f32);
-    let theme = chrome::Theme::for_appearance(crate::appearance::is_dark());
+    let control_size = crate::props::integer(receiver, "controlSize");
+    let mut theme = chrome::Theme::for_appearance(crate::appearance::is_dark());
+    match control_size {
+        1 => {
+            theme.checkbox_size = 12.0;
+            theme.checkbox_height = 18.0;
+            theme.checkbox_gap = 5.0;
+        }
+        2 => {
+            theme.checkbox_size = 10.0;
+            theme.checkbox_height = 16.0;
+            theme.checkbox_gap = 4.0;
+        }
+        _ => {}
+    }
+    let title = button_text(receiver);
     let check = chrome::checkbox::Checkbox {
-        title: button_text(receiver),
+        title: String::new(),
         state: match read(buttons(), receiver, slot::BUTTON_STATE) as isize {
             0 => chrome::menu::State::Off,
             -1 => chrome::menu::State::Mixed,
@@ -1656,21 +1824,21 @@ fn draw_check(receiver: Id, radio: bool) {
     );
     let layout = check.layout(rect, &theme);
     check.paint(&mut canvas, &layout, &theme);
-    crate::backing::draw_image(
-        &pixels,
-        width,
-        height,
-        bounds.size,
-        bounds,
-        NSRect {
-            origin: NSPoint::default(),
-            size: bounds.size,
-        },
-        // Source-over.
-        2,
-        1.0,
-        true,
-    );
+    if !title.is_empty()
+        && let Some((font, size)) = crate::label::control_font(title_font(receiver), control_size)
+    {
+        let size = size as f32;
+        let x = layout.box_rect.right() + theme.checkbox_gap;
+        let available = (layout.bounds.right() - x).max(0.0);
+        let line = font.truncate(&title, size, available);
+        let baseline = font.centered_baseline(size, layout.bounds.y, layout.bounds.height);
+        let color = match check.enabled {
+            true => theme.checkbox_text,
+            false => theme.checkbox_disabled_text,
+        };
+        canvas.draw_text(&line, &font, size, chrome::Point::new(x, baseline), color);
+    }
+    Some((pixels, width, height))
 }
 
 /// `NSButtonType`.
@@ -2447,10 +2615,20 @@ unsafe extern "C" fn stack_with_views(class: Id, _sel: Sel, views: Id) -> Id {
     stack
 }
 
+/// Whether AppKit draws this indicator in its current animation state.
+fn indicator_should_draw(receiver: Id) -> bool {
+    read(indicators(), receiver, slot::INDETERMINATE) != 0
+        || read(indicators(), receiver, slot::ANIMATING) != 0
+        || crate::props::integer(receiver, "hiddenWhenStopped") == 0
+}
+
 /// `-isDisplayedWhenStopped`, stored inverted: AppKit's default is YES.
-/// FIXME (ACCURACY): kept only; an indicator here draws nothing either way.
 unsafe extern "C" fn indicator_set_displayed_when_stopped(receiver: Id, _sel: Sel, value: u8) {
-    crate::props::set_integer_of(receiver, "hiddenWhenStopped", usize::from(value == 0));
+    let hidden = usize::from(value == 0);
+    if crate::props::integer(receiver, "hiddenWhenStopped") != hidden {
+        crate::props::set_integer_of(receiver, "hiddenWhenStopped", hidden);
+        crate::backing::needs_display(receiver);
+    }
 }
 
 unsafe extern "C" fn indicator_is_displayed_when_stopped(receiver: Id, _sel: Sel) -> u8 {
@@ -2808,6 +2986,20 @@ unsafe extern "C" fn control_send_action_on(_receiver: Id, _sel: Sel, _mask: u64
     1 << 2
 }
 
+unsafe extern "C" fn control_set_size(receiver: Id, _sel: Sel, size: usize) {
+    crate::props::set_integer_of(receiver, "controlSize", size);
+    crate::backing::needs_display(receiver);
+}
+
+unsafe extern "C" fn control_size(receiver: Id, _sel: Sel) -> usize {
+    crate::props::integer(receiver, "controlSize")
+}
+
+unsafe extern "C" fn control_set_formatter(receiver: Id, sel: Sel, formatter: Id) {
+    unsafe { crate::props::set_retained(receiver, sel, formatter) };
+    crate::text::formatter_changed(receiver);
+}
+
 pub(crate) fn install() {
     let class = objc::class::lookup(c"NSStackView").expect("declared before its methods");
     methods!(class, {
@@ -2834,6 +3026,7 @@ pub(crate) fn install() {
 
     let class = objc::class::lookup(c"NSBox").expect("declared before its methods");
     methods!(class, {
+        "initWithFrame:" => box_init_with_frame, c"@48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
         "setBoxType:" => box_set_box_type, c"v24@0:8Q16";
         "setContentView:" => box_set_content_view, c"v24@0:8@16";
         "contentView" => box_content_view, c"@16@0:8";
@@ -2876,9 +3069,11 @@ pub(crate) fn install() {
         "drawRect:" => indicator_draw_rect, c"v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16";
         "setDisplayedWhenStopped:" => indicator_set_displayed_when_stopped, c"v20@0:8c16";
         "isDisplayedWhenStopped" => indicator_is_displayed_when_stopped, c"c16@0:8";
-        "controlSize" => crate::props::get_integer, c"Q16@0:8";
-        "setControlSize:" => crate::props::set_integer, c"v24@0:8Q16";
-        // Kept only: nothing animates, on any thread.
+        "setAnimationDelay:" => indicator_set_animation_delay, c"v24@0:8d16";
+        "animationDelay" => indicator_animation_delay, c"d16@0:8";
+        "controlSize" => control_size, c"Q16@0:8";
+        "setControlSize:" => control_set_size, c"v24@0:8Q16";
+        // Kept for reading back; this renderer animates on the main run loop.
         "usesThreadedAnimation" => crate::props::get_bool, c"c16@0:8";
         "setUsesThreadedAnimation:" => crate::props::set_bool, c"v20@0:8c16";
     });
@@ -2900,14 +3095,10 @@ pub(crate) fn install() {
         "setContinuous:" => control_ignored_flag, c"v20@0:8c16";
         "isContinuous" => control_no, c"c16@0:8";
         "sendActionOn:" => control_send_action_on, c"q24@0:8Q16";
-        // FIXME (ACCURACY): kept, and not drawn: controls here draw at the
-        // regular size.
-        "controlSize" => crate::props::get_integer, c"Q16@0:8";
-        "setControlSize:" => crate::props::set_integer, c"v24@0:8Q16";
-        // FIXME (ACCURACY): kept, not applied: a field shows its string value
-        // as set, unformatted.
+        "controlSize" => control_size, c"Q16@0:8";
+        "setControlSize:" => control_set_size, c"v24@0:8Q16";
         "formatter" => crate::props::get_object, c"@16@0:8";
-        "setFormatter:" => crate::props::set_retained, c"v24@0:8@16";
+        "setFormatter:" => control_set_formatter, c"v24@0:8@16";
         // FIXME (ACCURACY): kept, not applied: a control here truncates its
         // title at the end on one line, whatever these say. `NSTextField`
         // has its own, which are.
@@ -3105,6 +3296,181 @@ mod tests {
             set(view, objc::sel::get("setBorderWidth:"), 2.5);
             assert_eq!(get(view, objc::sel::get("borderWidth")), 2.5);
         }
+    }
+
+    #[test]
+    fn box_initializes_and_replaces_its_native_default_title() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSBox").expect("NSBox");
+        let view = objc::object::create_instance(class, 0);
+        // SAFETY: these selectors take a CGRect, return an object, or take and
+        // return an NSString as declared by NSBox.
+        unsafe {
+            let init: unsafe extern "C" fn(Id, Sel, NSRect) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let view = init(view, objc::sel::get("initWithFrame:"), NSRect::default());
+            let get: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+            assert_eq!(
+                foundation::string::bytes(get(view, objc::sel::get("title"))),
+                b"Title"
+            );
+
+            let replacement = foundation::string::from_str("Results");
+            let set: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
+            set(view, objc::sel::get("setTitle:"), replacement);
+            objc::arc::release(replacement);
+            assert_eq!(
+                foundation::string::bytes(get(view, objc::sel::get("title"))),
+                b"Results"
+            );
+            objc::arc::release(view);
+        }
+    }
+
+    #[test]
+    fn progress_indicator_visibility_tracks_animation_and_indeterminate_state() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSProgressIndicator").expect("indicator class");
+        let indicator = objc::object::create_instance(class, 0);
+        assert!(indicator_should_draw(indicator));
+        unsafe {
+            indicator_set_displayed_when_stopped(
+                indicator,
+                objc::sel::get("setDisplayedWhenStopped:"),
+                0,
+            );
+        }
+        assert!(!indicator_should_draw(indicator));
+        unsafe {
+            indicator_start_animation(indicator, objc::sel::get("startAnimation:"), indicator);
+        }
+        assert!(indicator_should_draw(indicator));
+        assert!(
+            indicator_timers()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&(indicator as usize))
+        );
+        unsafe { indicator_tick(std::ptr::null(), indicator.cast()) };
+        assert_eq!(read(indicators(), indicator, slot::ANIMATION_PHASE), 1);
+        unsafe {
+            indicator_stop_animation(indicator, objc::sel::get("stopAnimation:"), indicator);
+        }
+        assert!(!indicator_should_draw(indicator));
+        assert!(
+            !indicator_timers()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&(indicator as usize))
+        );
+        unsafe {
+            indicator_set_indeterminate(indicator, objc::sel::get("setIndeterminate:"), 0);
+        }
+        assert!(indicator_should_draw(indicator));
+        objc::arc::release(indicator);
+    }
+
+    #[test]
+    fn progress_indicator_animation_delay_has_the_native_default() {
+        crate::bootstrap();
+        let class = objc::class::lookup(c"NSProgressIndicator").expect("indicator class");
+        let indicator = objc::object::create_instance(class, 0);
+        assert_eq!(
+            unsafe { indicator_animation_delay(indicator, objc::sel::get("animationDelay")) },
+            0.03
+        );
+        unsafe {
+            indicator_set_animation_delay(indicator, objc::sel::get("setAnimationDelay:"), 0.0);
+        }
+        assert_eq!(
+            unsafe { indicator_animation_delay(indicator, objc::sel::get("animationDelay")) },
+            0.0
+        );
+        objc::arc::release(indicator);
+    }
+
+    #[test]
+    fn checkbox_title_uses_the_buttons_font_size() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let class = objc::class::lookup(c"NSButton").expect("button class");
+        let button = objc::object::create_instance(class, 0);
+        let title = foundation::string::from_str("Remember");
+        unsafe { button_set_title(button, objc::sel::get("setTitle:"), title) };
+        objc::arc::release(title);
+        let font_class = objc::class::lookup(c"NSFont").expect("font class");
+        let font: unsafe extern "C" fn(Id, Sel, f64) -> Id =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let bounds = NSRect {
+            origin: NSPoint::default(),
+            size: NSSize {
+                width: 120.0,
+                height: 30.0,
+            },
+        };
+        let rows = |pixels: &[u8], width: usize, height: usize| {
+            (0..height)
+                .filter(|row| (24..width).any(|column| pixels[(row * width + column) * 4 + 3] != 0))
+                .count()
+        };
+        let render = |size| {
+            let font = unsafe {
+                font(
+                    objc::class::ptr(font_class) as Id,
+                    objc::sel::get("systemFontOfSize:"),
+                    size,
+                )
+            };
+            unsafe { button_set_font(button, objc::sel::get("setFont:"), font) };
+            check_surface(button, false, bounds, 1.0).expect("checkbox surface")
+        };
+        let (small, width, height) = render(8.0);
+        let (large, _, _) = render(20.0);
+        assert!(rows(&large, width, height) > rows(&small, width, height));
+        objc::arc::release(button);
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn checkbox_control_size_changes_default_font_and_glyph_metrics() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let class = objc::class::lookup(c"NSButton").expect("button class");
+        let button = objc::object::create_instance(class, 0);
+        let title = foundation::string::from_str("Remember");
+        unsafe { button_set_title(button, objc::sel::get("setTitle:"), title) };
+        objc::arc::release(title);
+        let bounds = NSRect {
+            origin: NSPoint::default(),
+            size: NSSize {
+                width: 120.0,
+                height: 30.0,
+            },
+        };
+        let render = |size| {
+            unsafe { control_set_size(button, objc::sel::get("setControlSize:"), size) };
+            check_surface(button, false, bounds, 1.0).expect("checkbox surface")
+        };
+        let (regular, width, height) = render(0);
+        let (mini, _, _) = render(2);
+        let label_rows = |pixels: &[u8]| {
+            (0..height)
+                .filter(|row| (24..width).any(|column| pixels[(row * width + column) * 4 + 3] != 0))
+                .count()
+        };
+        let glyph_pixels = |pixels: &[u8]| {
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(at, pixel)| at % width < 20 && pixel[3] != 0)
+                .count()
+        };
+        assert!(label_rows(&mini) < label_rows(&regular));
+        assert!(glyph_pixels(&mini) < glyph_pixels(&regular));
+        objc::arc::release(button);
+        objc::arc::pool_pop(pool);
     }
 
     #[test]

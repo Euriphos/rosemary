@@ -112,7 +112,7 @@ pub(crate) trait Builder {
     fn note_missing(&mut self, name: &str);
 }
 
-/// Build the object an archived entry stands for, or `None` for a class this
+/// Build an owned object for an archived entry, or `None` for a class this
 /// module does not decode.
 pub(crate) fn build(builder: &mut dyn Builder, uid: Uid, class_name: &str) -> Option<Id> {
     match class_name {
@@ -123,10 +123,10 @@ pub(crate) fn build(builder: &mut dyn Builder, uid: Uid, class_name: &str) -> Op
         "NSMenu" => menu(builder, uid),
         "NSMenuItem" => menu_item(builder, uid),
         "NSImageView" => image_view(builder, uid),
-        "NSCustomResource" => custom_resource(builder, uid),
+        "NSCustomResource" => custom_resource(builder, uid).map(objc::arc::retain),
         "NSBox" => box_view(builder, uid),
-        "NSColor" => color(builder, uid),
-        "NSFont" => font(builder, uid),
+        "NSColor" => color(builder, uid).map(objc::arc::retain),
+        "NSFont" => font(builder, uid).map(objc::arc::retain),
         "NSButton" => button(builder, uid),
         "NSPopUpButton" => pop_up_button(builder, uid),
         "NSScrollView" => scroll_view(builder, uid),

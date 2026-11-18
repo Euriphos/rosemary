@@ -1041,11 +1041,13 @@ unsafe extern "C" fn make_view(receiver: Id, _sel: Sel, identifier: Id, owner: I
     if nib.is_null() {
         return std::ptr::null_mut();
     }
-    let Some(objects) = crate::nib::instantiate_nib(nib, owner) else {
+    let Some(loaded) = crate::nib::instantiate_nib(nib, owner) else {
         return std::ptr::null_mut();
     };
-    let views: Vec<Id> = objects
-        .into_iter()
+    let views: Vec<Id> = loaded
+        .top_level
+        .iter()
+        .copied()
         .filter(|object| view::is_view(*object))
         .collect();
     let same = |view: Id| {
@@ -1524,7 +1526,7 @@ fn make_rows(receiver: Id) {
                     // so a subclass's placement is used.
                     let frame = unsafe {
                         let f: unsafe extern "C" fn(Id, Sel, isize, isize) -> NSRect =
-                            std::mem::transmute(objc::msg::entry());
+                            std::mem::transmute(objc::msg::entry_stret());
                         f(
                             receiver,
                             objc::sel::get("frameOfCellAtColumn:row:"),

@@ -1583,4 +1583,137 @@ mod tests {
         assert_eq!(arrow, again);
         assert_ne!(arrow, beam);
     }
+
+    #[test]
+    fn tracking_area_routes_mouse_moved_through_owner_proxy_invocation_forwarding() {
+        #[repr(C)]
+        struct OwnerProxy {
+            isa: *const c_void,
+            owner: Id,
+            owner_class: Id,
+            alive: u8,
+        }
+
+        static MOVED_EVENTS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+
+        unsafe extern "C" fn target_mouse_moved(_self: Id, _sel: Sel, event: Id) {
+            assert!(!event.is_null());
+            MOVED_EVENTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        unsafe extern "C" fn proxy_responds(receiver: Id, _sel: Sel, asked: Sel) -> bool {
+            let owner_class = unsafe { (*(receiver as *const OwnerProxy)).owner_class };
+            let inst_responds = objc::sel::get("instancesRespondToSelector:");
+            unsafe {
+                let send: unsafe extern "C" fn(Id, Sel, Sel) -> u8 =
+                    std::mem::transmute(objc::msg::entry());
+                send(owner_class, inst_responds, asked) != 0
+            }
+        }
+
+        unsafe extern "C" fn proxy_method_sig(receiver: Id, _sel: Sel, asked: Sel) -> Id {
+            let owner_class = unsafe { (*(receiver as *const OwnerProxy)).owner_class };
+            let inst_sig = objc::sel::get("instanceMethodSignatureForSelector:");
+            unsafe {
+                let send: unsafe extern "C" fn(Id, Sel, Sel) -> Id =
+                    std::mem::transmute(objc::msg::entry());
+                send(owner_class, inst_sig, asked)
+            }
+        }
+
+        unsafe extern "C" fn proxy_forward(receiver: Id, _sel: Sel, invocation: Id) {
+            let proxy = unsafe { &*(receiver as *const OwnerProxy) };
+            if proxy.alive != 0 {
+                let invoke_sel = objc::sel::get("invokeWithTarget:");
+                unsafe {
+                    let send: unsafe extern "C" fn(Id, Sel, Id) =
+                        std::mem::transmute(objc::msg::entry());
+                    send(invocation, invoke_sel, proxy.owner);
+                }
+            }
+        }
+
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let nsobject = objc::class::lookup(c"NSObject").expect("NSObject");
+        let target_cls =
+            objc::class::allocate_pair(Some(nsobject), c"RosemaryTrackingProxyTarget", 0).unwrap();
+        target_cls.add_method(
+            objc::sel::get("mouseMoved:"),
+            target_mouse_moved as objc::class::Imp,
+            c"v24@0:8@16",
+        );
+        objc::class::register_pair(target_cls);
+
+        let proxy_cls = objc::class::allocate_pair(
+            Some(nsobject),
+            c"RosemaryCrTrackingAreaOwnerProxy",
+            std::mem::size_of::<OwnerProxy>() - std::mem::size_of::<*const c_void>(),
+        )
+        .unwrap();
+        proxy_cls.add_method(
+            objc::sel::get("respondsToSelector:"),
+            proxy_responds as objc::class::Imp,
+            c"B24@0:8:16",
+        );
+        proxy_cls.add_method(
+            objc::sel::get("methodSignatureForSelector:"),
+            proxy_method_sig as objc::class::Imp,
+            c"@24@0:8:16",
+        );
+        proxy_cls.add_method(
+            objc::sel::get("forwardInvocation:"),
+            proxy_forward as objc::class::Imp,
+            c"v24@0:8@16",
+        );
+        objc::class::register_pair(proxy_cls);
+
+        let target = objc::object::create_instance(target_cls, 0);
+        let proxy = objc::object::create_instance(proxy_cls, 0);
+        unsafe {
+            (*(proxy as *mut OwnerProxy)).owner = target;
+            (*(proxy as *mut OwnerProxy)).owner_class = objc::class::ptr(target_cls) as Id;
+            (*(proxy as *mut OwnerProxy)).alive = 1;
+        }
+
+        let area = objc::object::create_instance(
+            objc::class::lookup(c"NSTrackingArea").expect("NSTrackingArea"),
+            0,
+        );
+        unsafe {
+            init_tracking_area(
+                area,
+                objc::sel::get("initWithRect:options:owner:userInfo:"),
+                NSRect {
+                    origin: NSPoint { x: 0.0, y: 0.0 },
+                    size: foundation::geometry::NSSize {
+                        width: 100.0,
+                        height: 100.0,
+                    },
+                },
+                tracking::MOUSE_MOVED | tracking::ACTIVE_ALWAYS,
+                proxy,
+                std::ptr::null_mut(),
+            )
+        };
+        MOVED_EVENTS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let event = crate::nsevent::make(crate::nsevent::Fields {
+            kind: crate::nsevent::kind::MOUSE_MOVED,
+            tracking_area: area,
+            ..Default::default()
+        });
+        crate::event::route(std::ptr::null_mut(), event);
+        assert_eq!(MOVED_EVENTS.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Clearing `alive` stops forwarding, matching `-[CrTrackingArea clearOwner]`.
+        unsafe { (*(proxy as *mut OwnerProxy)).alive = 0 };
+        crate::event::route(std::ptr::null_mut(), event);
+        assert_eq!(MOVED_EVENTS.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        objc::arc::release(area);
+        objc::arc::pool_pop(pool);
+        objc::arc::release(proxy);
+        objc::arc::release(target);
+    }
 }

@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_void};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::thread::ThreadId;
 
 use objc::class::Class;
 use objc::object::Id;
@@ -45,11 +46,27 @@ pub const DID_FINISH_LAUNCHING: &str = "NSApplicationDidFinishLaunchingNotificat
 pub const WILL_TERMINATE: &str = "NSApplicationWillTerminateNotification";
 pub const WILL_BECOME_ACTIVE: &str = "NSApplicationWillBecomeActiveNotification";
 pub const DID_BECOME_ACTIVE: &str = "NSApplicationDidBecomeActiveNotification";
+pub const DID_HIDE: &str = "NSApplicationDidHideNotification";
 pub const WILL_RESIGN_ACTIVE: &str = "NSApplicationWillResignActiveNotification";
 /// Posted when a display is added, removed or resized.
 pub const DID_CHANGE_SCREEN_PARAMETERS: &str = "NSApplicationDidChangeScreenParametersNotification";
 
-static SHARED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static NS_APP: AtomicUsize = AtomicUsize::new(0);
+
+struct Startup {
+    owner: Option<ThreadId>,
+    complete: bool,
+}
+
+static STARTUP: Mutex<Startup> = Mutex::new(Startup {
+    owner: None,
+    complete: false,
+});
+static STARTED: Condvar = Condvar::new();
+
+pub(crate) fn global_cell() -> u64 {
+    NS_APP.as_ptr() as usize as u64
+}
 
 /// Events posted through `-postEvent:atStart:`. AppKit owns a reference while
 /// an event is queued; the application object itself is process-global, so the
@@ -68,16 +85,69 @@ static CURRENT_EVENT: AtomicUsize = AtomicUsize::new(0);
 static POSTED_SOURCE: std::sync::OnceLock<std::sync::Arc<corefoundation::runloop::Source>> =
     std::sync::OnceLock::new();
 
-/// Nothing to do: the events are sent by `turn`, or taken by
-/// `-nextEventMatchingMask:`, once the loop returns for this source.
-unsafe extern "C" fn posted_source_fired(_info: *mut c_void) {}
+/// Stop the current run-loop slice so `turn`, or `-nextEventMatchingMask:`,
+/// delivers the newly posted event immediately rather than waiting out the
+/// slice.
+unsafe extern "C" fn posted_source_fired(_info: *mut c_void) {
+    if !posted_events().is_empty() {
+        corefoundation::runloop::main().stop();
+    }
+}
 
 fn posted_events() -> std::sync::MutexGuard<'static, VecDeque<usize>> {
     POSTED_EVENTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub fn shared() -> Id {
-    SHARED.load(std::sync::atomic::Ordering::Acquire) as Id
+    NS_APP.load(Ordering::Acquire) as Id
+}
+
+fn wait_for_startup(thread: ThreadId) -> MutexGuard<'static, Startup> {
+    let state = STARTUP.lock().unwrap_or_else(|error| error.into_inner());
+    STARTED
+        .wait_while(state, |state| {
+            state.owner.is_some_and(|owner| owner != thread)
+        })
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+fn complete_startup(app: Id) {
+    if !app.is_null() {
+        // `NSApp` is unowned from the guest's perspective.
+        objc::arc::make_immortal(app);
+        register_application_fonts();
+    }
+    NS_APP.store(app as usize, Ordering::Release);
+    let mut state = STARTUP.lock().unwrap_or_else(|error| error.into_inner());
+    state.owner = None;
+    state.complete = !app.is_null();
+    STARTED.notify_all();
+}
+
+unsafe extern "C" fn init_application(receiver: Id, _sel: Sel) -> Id {
+    if receiver.is_null() {
+        return receiver;
+    }
+    let thread = std::thread::current().id();
+    let mut state = wait_for_startup(thread);
+    let existing = shared();
+    if !existing.is_null() {
+        drop(state);
+        // FIXME (ACCURACY): NSAssertionHandler raises an Objective-C exception.
+        eprintln!("rosemary: cannot create more than one NSApplication");
+        if receiver != existing {
+            objc::arc::release(receiver);
+        }
+        return std::ptr::null_mut();
+    }
+    // The principal subclass can consult NSApp after its call to super.
+    NS_APP.store(receiver as usize, Ordering::Release);
+    if state.owner.is_none() {
+        state.owner = Some(thread);
+        drop(state);
+        complete_startup(receiver);
+    }
+    receiver
 }
 
 /// `+sharedApplication`, on whichever class it was sent to.
@@ -87,40 +157,32 @@ pub fn shared() -> Id {
 /// `YYApplication` expects `NSApp` to be a `YYApplication` - its own overrides
 /// are the reason it declared one.
 unsafe extern "C" fn shared_application(class: Id, _sel: Sel) -> Id {
+    let thread = std::thread::current().id();
+    let mut state = wait_for_startup(thread);
     let existing = shared();
-    if !existing.is_null() {
+    if state.complete || state.owner == Some(thread) {
         return existing;
     }
     // SAFETY: the receiver of a class method is a class this runtime knows.
-    let Some(class) = (unsafe { objc::class::from_ptr(class as *const Class) }) else {
+    if unsafe { objc::class::from_ptr(class as *const Class) }.is_none() {
         return std::ptr::null_mut();
-    };
-    let app = objc::object::create_instance(class, 0);
-    publish(app);
-    // `[[self alloc] init]`, so a subclass's `-init` runs. `NSApp` is already
-    // set, as Apple sets it inside `-[NSApplication init]`, for an `-init`
-    // that reaches for it.
-    let sel = objc::sel::get("init");
-    // SAFETY: `-init` is `id (id, SEL)`.
-    let initialized = unsafe {
-        let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-        f(app, sel)
-    };
-    if !initialized.is_null() && initialized != app {
-        publish(initialized);
     }
-    register_application_fonts();
-    shared()
-}
-
-/// Make `app` the shared application and `NSApp`.
-fn publish(app: Id) {
-    // Retained forever: `NSApp` is a process-lifetime global, and an application
-    // a guest can release is one it can make dangle.
-    objc::arc::make_immortal(app);
-    SHARED.store(app as usize, std::sync::atomic::Ordering::Release);
-    // SAFETY: the cell is this crate's own, and the guest reads it as `NSApp`.
-    unsafe { *(crate::ns_app_cell() as *mut u64) = app as usize as u64 };
+    state.owner = Some(thread);
+    drop(state);
+    let pool = objc::arc::pool_push();
+    // SAFETY: subclass startup dispatches `[[self allocWithZone:zone] init]`.
+    let app = unsafe {
+        let alloc: unsafe extern "C" fn(Id, Sel, *mut c_void) -> Id =
+            std::mem::transmute(objc::msg::entry());
+        let init: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+        let zone = darwin::malloc::malloc_default_zone().cast();
+        let allocated =
+            darwin::call_as_darwin!(alloc(class, objc::sel::get("allocWithZone:"), zone));
+        darwin::call_as_darwin!(init(allocated, objc::sel::get("init")))
+    };
+    objc::arc::pool_pop(pool);
+    complete_startup(app);
+    app
 }
 
 /// The fonts `ATSApplicationFontsPath` names, which a Mac makes available to
@@ -575,9 +637,14 @@ unsafe fn turn_in_pool(receiver: Id, mode: &str) {
 ///
 /// Called on the main thread, from a place a run loop callback may reenter.
 unsafe fn service_run_loop(mode: &str, seconds: f64) {
-    // Returning after a source lets an event posted from another thread be sent
-    // now rather than when the slice ends - see `POSTED_SOURCE`.
-    let result = corefoundation::runloop::main().run_in_mode(mode, seconds, true);
+    // In `kCFRunLoopDefaultMode`, keep servicing ready non-event `CFRunLoopSource`
+    // callbacks across the slice (as AppKit's `-run` / `_DPSNextEvent` does) so a
+    // burst of toolkit work-source tasks does not re-run window compositing per
+    // task; `POSTED_SOURCE`, `-stop:`, and window/termination state changes call
+    // `RunLoop::stop()` to break out immediately. Modal and tracking modes still
+    // return after each source so their inner state checks run at once.
+    let return_after_source = mode != corefoundation::runloop::DEFAULT_MODE;
+    let result = corefoundation::runloop::main().run_in_mode(mode, seconds, return_after_source);
     if result == corefoundation::runloop::result::FINISHED && seconds > 0.0 {
         // Nothing scheduled: a program with no display link and no source is
         // waiting to be told to stop, and spinning on that would be a core at a
@@ -810,6 +877,7 @@ unsafe extern "C" fn reply_to_application_should_terminate(receiver: Id, _sel: S
             true => termination::APPROVED,
             false => termination::CANCELLED,
         };
+        corefoundation::runloop::main().stop();
     }
 }
 
@@ -821,6 +889,7 @@ static WINDOW_CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// close it is in the middle of before `-terminate:` can end the process.
 pub(crate) fn window_closed() {
     WINDOW_CLOSED.store(true, Ordering::Release);
+    corefoundation::runloop::main().stop();
 }
 
 /// Terminate if a window closed, none is left on screen, and the delegate's
@@ -1416,6 +1485,7 @@ pub(crate) fn install() {
         "sharedApplication" => shared_application, c"@16@0:8";
     });
     methods!(class, {
+        "init" => init_application, c"@16@0:8";
         "appearance" => appearance, c"@16@0:8";
         "setAppearance:" => set_appearance, c"v24@0:8@16";
         "delegate" => delegate, c"@16@0:8";
@@ -1682,6 +1752,26 @@ mod tests {
     /// reads `NSApp` by loading through the symbol rather than using it.
     #[test]
     fn the_shared_application_is_the_class_it_was_asked_for_and_is_what_ns_app_holds() {
+        static STEPS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+        unsafe extern "C" fn alloc_subclass(class: Id, _sel: Sel, zone: *mut c_void) -> Id {
+            assert_eq!(zone, darwin::malloc::malloc_default_zone().cast());
+            STEPS.lock().expect("no panic").push("allocWithZone:");
+            let class = unsafe { objc::class::from_ptr(class as *const Class) }.expect("a class");
+            objc::object::create_instance(class, 0)
+        }
+        unsafe extern "C" fn init_subclass(receiver: Id, sel: Sel) -> Id {
+            let initialized = unsafe { init_application(receiver, sel) };
+            let held = unsafe { *(crate::ns_app_cell() as *const u64) };
+            assert_eq!(held, initialized as usize as u64);
+            let class = unsafe { objc::object::class_of(receiver) }.unwrap();
+            assert_eq!(
+                unsafe { shared_application(objc::class::ptr(class).cast(), Sel::default()) },
+                initialized
+            );
+            STEPS.lock().expect("no panic").push("init");
+            initialized
+        }
+
         crate::bootstrap();
         let subclass = corefoundation::base::register(
             c"RosemaryTestApplicationSubclass",
@@ -1689,6 +1779,12 @@ mod tests {
             INSTANCE_SIZE,
             false,
         );
+        class_methods!(subclass, {
+            "allocWithZone:" => alloc_subclass, c"@24@0:8^v16";
+        });
+        methods!(subclass, {
+            "init" => init_subclass, c"@16@0:8";
+        });
         // SAFETY: `+sharedApplication` is `id (Class, SEL)`.
         let app = unsafe {
             shared_application(
@@ -1697,6 +1793,10 @@ mod tests {
             )
         };
         assert!(!app.is_null());
+        assert_eq!(
+            STEPS.lock().expect("no panic").as_slice(),
+            ["allocWithZone:", "init"]
+        );
         // SAFETY: a live object this runtime allocated.
         let class = unsafe { objc::object::class_of(app) }.expect("a class");
         assert_eq!(class.name_str(), "RosemaryTestApplicationSubclass");
@@ -1710,6 +1810,9 @@ mod tests {
             )
         };
         assert_eq!(app, again);
+        let second = objc::object::create_instance(class, 0);
+        assert!(unsafe { init_application(second, Sel::default()) }.is_null());
+        assert_eq!(shared(), app);
 
         // SAFETY: the cell is a word this crate leaked.
         let held = unsafe { *(crate::ns_app_cell() as *const u64) };

@@ -286,6 +286,106 @@ fn objective_c_exceptions_throw_and_catch_as_they_do_natively() {
 }
 
 #[test]
+fn a_missing_nib_raises_into_the_guest_message_caller() {
+    const SOURCE: &str = r#"
+extern "C" int puts(const char *);
+extern "C" void *objc_autoreleasePoolPush(void);
+extern "C" void objc_autoreleasePoolPop(void *) noexcept;
+
+@interface NSObject
++ (instancetype)alloc;
+@end
+
+@interface NSString : NSObject
+- (signed char)isEqualToString:(NSString *)other;
+- (signed char)containsString:(NSString *)text;
+@end
+
+__attribute__((objc_exception))
+@interface NSException : NSObject
+- (NSString *)name;
+- (NSString *)reason;
+@end
+
+@interface NSNib : NSObject
+- (instancetype)initWithNibNamed:(NSString *)name bundle:(id)bundle;
+@end
+
+struct InnerPool {
+    void *token = objc_autoreleasePoolPush();
+    ~InnerPool() {
+        objc_autoreleasePoolPop(token);
+        puts("drained inner pool");
+    }
+};
+
+__attribute__((noinline)) static id missing_nib() {
+    InnerPool pool;
+    return [[NSNib alloc] initWithNibNamed:@"Rosemary-Test-Missing-Nib.nib" bundle:(id)0];
+}
+
+int main() {
+    @autoreleasepool {
+        @try {
+            id nib = missing_nib();
+            puts(nib ? "unexpected nib" : "missing nib returned nil");
+        } @catch (NSException *exception) {
+            if (![[exception name] isEqualToString:@"NSInternalInconsistencyException"])
+                return 1;
+            if (![[exception reason] containsString:
+                    @"could not load the nib 'Rosemary-Test-Missing-Nib'"])
+                return 2;
+            puts("caught missing nib");
+        }
+        puts("continued after missing nib");
+    }
+    return 0;
+}
+"#;
+    let flags = [
+        "-x",
+        "objective-c++",
+        "-lc++",
+        "-framework",
+        "AppKit",
+        "-framework",
+        "Foundation",
+    ];
+    let Some(path) = common::build_x86_64("missing_nib", SOURCE, &flags) else {
+        skip!("cannot build x86_64 AppKit fixtures")
+    };
+
+    let expected = "drained inner pool\ncaught missing nib\ncontinued after missing nib\n";
+    if let Some((status, stdout)) = common::run_native(&path) {
+        assert_eq!((status, stdout.as_str()), (Some(0), expected));
+    }
+
+    let (status, stdout, stderr) =
+        common::run_guest_env(&[("ROSEMARY_OBJC", "builtin")], &path, &[]);
+    assert_eq!(status, Some(0), "stderr: {stderr}");
+    assert_eq!(stdout, expected);
+
+    let native_path = if cfg!(target_arch = "x86_64") {
+        Some(path)
+    } else {
+        common::build_native_with("missing_nib_native", SOURCE, &flags)
+    };
+    if let Some(path) = native_path {
+        let output = common::driver_command()
+            .env("ROSEMARY_OBJC", "builtin")
+            .args(["run", "--native", &path])
+            .output()
+            .expect("running the native driver");
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    }
+}
+
+#[test]
 fn every_method_encoding_this_tree_installs_can_be_decoded() {
     foundation::bootstrap();
     appkit::bootstrap();

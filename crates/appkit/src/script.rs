@@ -235,7 +235,7 @@ pub fn run() {
         Err(_) => Vec::new(),
     });
     let window = target().is_some();
-    if window {
+    if window || CHOSEN.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
         run_file();
     }
     let mut next = NEXT.load(Ordering::Relaxed);
@@ -331,6 +331,10 @@ fn perform(action: &Action) {
         if !crate::status::click(label) {
             eprintln!("rosemary: appkit: {ENV}: no tray entry is labelled {label:?}");
         }
+        return;
+    }
+    if let Action::Window(name) = action {
+        *CHOSEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.clone());
         return;
     }
     let Some(window) = target() else {

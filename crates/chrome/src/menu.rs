@@ -98,6 +98,7 @@ impl View for Panel {
         };
         let width = (theme.panel_leading + content + theme.panel_trailing)
             .max(theme.panel_min_width)
+            .max(bounds.width)
             .ceil();
         let mut y = bounds.y + theme.panel_padding;
         let rows = self

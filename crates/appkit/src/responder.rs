@@ -436,10 +436,27 @@ unsafe extern "C" fn window_key_down(receiver: Id, sel: Sel, event: Id) {
     let taken = unsafe {
         window_perform_key_equivalent(receiver, objc::sel::get("performKeyEquivalent:"), event)
     };
-    if taken == 0 {
-        // SAFETY: as `forward_event`.
-        unsafe { forward(receiver, sel, event) }
+    if taken != 0 {
+        return;
     }
+    use crate::keymap::{flags, vk};
+    if let Some(event) = crate::nsevent::fields_of(event)
+        && event.key_code == vk::TAB
+        && event.modifiers & (flags::COMMAND | flags::CONTROL | flags::OPTION) == 0
+    {
+        let action = if event.modifiers & flags::SHIFT == 0 {
+            "selectNextKeyView:"
+        } else {
+            "selectPreviousKeyView:"
+        };
+        let send: unsafe extern "C" fn(Id, Sel, Id) =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        // SAFETY: both registered NSWindow actions take an optional sender.
+        unsafe { darwin::call_as_darwin!(send(receiver, objc::sel::get(action), receiver)) };
+        return;
+    }
+    // SAFETY: as `forward_event`.
+    unsafe { forward(receiver, sel, event) }
 }
 
 /// An `NSResponder` event method: a responder that does not handle the event

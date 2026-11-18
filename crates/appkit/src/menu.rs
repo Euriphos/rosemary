@@ -743,10 +743,97 @@ unsafe extern "C" fn add_item_with_title(
     unsafe { insert_item_with_title(receiver, sel, title, action, key, count) }
 }
 
-unsafe extern "C" fn ignored_width(_receiver: Id, _sel: Sel, _width: f64) {}
+/// `-[NSMenu cancelTracking]` and `-[NSMenu cancelTrackingWithoutAnimation]`.
+unsafe extern "C" fn cancel_tracking(receiver: Id, _sel: Sel) {
+    crate::decor::cancel_tracking(receiver);
+}
 
-unsafe extern "C" fn zero_width(_receiver: Id, _sel: Sel) -> f64 {
-    0.0
+/// `-[NSMenu popUpMenuPositioningItem:atLocation:inView:]`: opens the menu at
+/// `location` in `view` (or screen coordinates when `view` is nil), runs modal
+/// tracking until the menu closes, and answers whether an item was chosen.
+unsafe extern "C" fn pop_up_menu_positioning_item(
+    receiver: Id,
+    _sel: Sel,
+    item: Id,
+    location: foundation::geometry::NSPoint,
+    view: Id,
+) -> u8 {
+    let (window, x, y) = if !view.is_null() && crate::view::is_view(view) {
+        // SAFETY: `view` is a live `NSView`.
+        let window = unsafe { crate::view::window_of(view) };
+        if window.is_null() {
+            return 0;
+        }
+        // SAFETY: `-convertPoint:toView:` is `NSPoint (id, SEL, NSPoint, id)`.
+        let base_point = unsafe {
+            let f: unsafe extern "C" fn(
+                Id,
+                Sel,
+                foundation::geometry::NSPoint,
+                Id,
+            ) -> foundation::geometry::NSPoint = std::mem::transmute(objc::msg::entry());
+            f(
+                view,
+                objc::sel::get("convertPoint:toView:"),
+                location,
+                std::ptr::null_mut(),
+            )
+        };
+        let rect = foundation::geometry::NSRect {
+            origin: base_point,
+            size: foundation::geometry::NSSize::default(),
+        };
+        let Some(mapped) = crate::window::rect_to_surface(window, rect) else {
+            return 0;
+        };
+        (window, mapped.origin.x as f32, mapped.origin.y as f32)
+    } else {
+        let window = crate::window::key_window();
+        if window.is_null() {
+            return 0;
+        }
+        let rect = foundation::geometry::NSRect {
+            origin: location,
+            size: foundation::geometry::NSSize::default(),
+        };
+        // SAFETY: `-convertRectFromScreen:` is `NSRect (id, SEL, NSRect)` on `NSWindow`.
+        let window_rect = unsafe {
+            let f: unsafe extern "C" fn(
+                Id,
+                Sel,
+                foundation::geometry::NSRect,
+            ) -> foundation::geometry::NSRect = std::mem::transmute(objc::msg::entry_stret());
+            f(window, objc::sel::get("convertRectFromScreen:"), rect)
+        };
+        let Some(mapped) = crate::window::rect_to_surface(window, window_rect) else {
+            return 0;
+        };
+        (window, mapped.origin.x as f32, mapped.origin.y as f32)
+    };
+
+    let shown = shown_items(receiver);
+    let highlight = (!item.is_null())
+        .then(|| shown.iter().position(|&candidate| candidate == item))
+        .flatten();
+    // SAFETY: `-minimumWidth` is `CGFloat (id, SEL)` on `NSMenu`.
+    let min_width = unsafe { crate::props::get_double(receiver, objc::sel::get("minimumWidth")) };
+    let min_width = if min_width.is_finite() && min_width > 0.0 {
+        min_width as f32
+    } else {
+        0.0
+    };
+    let Some(result) = crate::decor::pop_up(
+        window,
+        receiver,
+        x,
+        y,
+        min_width,
+        highlight,
+        std::ptr::null_mut(),
+    ) else {
+        return 0;
+    };
+    u8::from(crate::decor::track_open_menu(&result))
 }
 
 /// The height reserved across the top of the screen for a global menu bar:
@@ -792,8 +879,12 @@ pub(crate) fn install() {
         "supermenu" => supermenu, c"@16@0:8";
         "autoenablesItems" => autoenables_items, c"c16@0:8";
         "setAutoenablesItems:" => set_autoenables_items, c"v20@0:8c16";
-        "setMinimumWidth:" => ignored_width, c"v24@0:8d16";
-        "minimumWidth" => zero_width, c"d16@0:8";
+        "setMinimumWidth:" => crate::props::set_double, c"v24@0:8d16";
+        "minimumWidth" => crate::props::get_double, c"d16@0:8";
+        "cancelTracking" => cancel_tracking, c"v16@0:8";
+        "cancelTrackingWithoutAnimation" => cancel_tracking, c"v16@0:8";
+        "popUpMenuPositioningItem:atLocation:inView:" => pop_up_menu_positioning_item,
+            c"c48@0:8@16{CGPoint=dd}24@40";
         "update" => update, c"v16@0:8";
         "performKeyEquivalent:" => perform_key_equivalent, c"c24@0:8@16";
         "performActionForItemAtIndex:" => perform_action_for_item_at_index, c"v24@0:8q16";

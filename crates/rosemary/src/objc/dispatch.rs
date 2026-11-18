@@ -935,16 +935,19 @@ fn exception_throw(
     let buffer = vm
         .call_with(allocate, inner)
         .map_err(|_| refused("__cxa_allocate_exception did not return"))?;
-    mem.write_u64(buffer, object, symbol)?;
-
-    // `__cxa_throw(exception, tinfo, destructor)`. No destructor: the object is
-    // an `id` the guest still owns, and releasing it here would free something
-    // the handler is about to be given.
+    // An unwind can drain an autorelease pool before reaching the handler.
+    let object = objc::arc::retain(object as objc::object::Id);
+    if let Err(error) = mem.write_u64(buffer, object as u64, symbol) {
+        objc::arc::release(object);
+        return Err(error);
+    }
     ctx.rdi = buffer;
     ctx.rsi = ehtype;
-    ctx.rdx = 0;
-    vm.tail_call(throw, ctx)
-        .map_err(|_| refused("the guest could not be redirected into __cxa_throw"))
+    ctx.rdx = crate::objcexc::destructor();
+    vm.tail_call(throw, ctx).map_err(|_| {
+        objc::arc::release(object);
+        refused("the guest could not be redirected into __cxa_throw")
+    })
 }
 
 /// `id objc_begin_catch(void *exception)`.
@@ -1344,21 +1347,52 @@ fn send(
         object_return: signature.object_return,
         protocols: &[],
     };
-    // Named by the *message* when it fails.
-    let result = marshal::call_laid_out(symbol, &signature.shapes, layout, imp, ctx, mem, &convert)
-        .map_err(|e| {
-            // `object_getClass` and `class_getName` are runtime calls rather
-            // than messages, which matters here.
-            let class = class_of(host_receiver);
-            let sel = selector_name(sel).unwrap_or_else(|| format!("<sel {sel:#x}>"));
-            e.renaming(format!("{symbol} -[{class} {sel}]"))
-        });
+    let mut call = || {
+        // Named by the *message* when it fails.
+        marshal::call_laid_out(symbol, &signature.shapes, layout, imp, ctx, mem, &convert).map_err(
+            |e| {
+                let class = class_of(host_receiver);
+                let sel = selector_name(sel).unwrap_or_else(|| format!("<sel {sel:#x}>"));
+                e.renaming(format!("{symbol} -[{class} {sel}]"))
+            },
+        )
+    };
+    let result = if nib_exception_boundary(vm, imp, sel) {
+        let (result, pending) =
+            foundation::exception::capture_raise(host_receiver as objc::object::Id, call);
+        result?;
+        if let Some(pending) = pending {
+            // The IMP has returned. Start the guest unwinder from the frame
+            // that sent this message.
+            ctx.rdi = pending.into_object() as u64;
+            return exception_throw("objc_exception_throw", ctx, mem);
+        }
+        Ok(())
+    } else {
+        call()
+    };
     if let Some(name) = &watching
         && result.is_ok()
     {
         eprintln!("rosemary: msg -[? {name}] -> {:#x}", ctx.rax);
     }
     result
+}
+
+/// Only the bundled initializer asks this boundary to raise, and only a VM
+/// with an Objective-C exception record and guest C++ unwinder can do so.
+fn nib_exception_boundary(vm: &Vm, imp: u64, sel: u64) -> bool {
+    imp == appkit::nib::named_initializer_imp() as u64
+        && crate::frameworks::using_builtin()
+        && sel == objc::sel::get("initWithNibNamed:bundle:") as u64
+        && vm
+            .program
+            .resolved_symbol("___cxa_allocate_exception")
+            .is_some()
+        && vm.program.resolved_symbol("___cxa_throw").is_some()
+        && objc::class::lookup(c"NSException")
+            .and_then(crate::objcexc::record_for)
+            .is_some()
 }
 
 /// What a message to one class and selector resolves to.

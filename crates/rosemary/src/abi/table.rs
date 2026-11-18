@@ -261,6 +261,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // Context callbacks are callable by address without exporting their names.
     rsig!("rosemary_match_default_allocate", P, U64, P),
     rsig!("rosemary_match_default_release", V, P, P),
+    rsig!("rosemary_release_objc_exception", V, P),
     // The Steam bridge's one entry point, which the generated
     // `steamclient.dylib` calls for every Steamworks call the guest makes. See
     // [`crate::steam`].
@@ -1077,6 +1078,30 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // `CGEventFlags` is a `uint64_t` of modifier bits; the source state id is
     // an enum.
     sig!("CGEventSourceFlagsState", U64, U32),
+    sig!("CGEventSourceCreate", P, I32),
+    sig!("CGEventSourceGetTypeID", U64),
+    sig!("CGEventSourceGetSourceStateID", I32, P),
+    sig!("CGEventSourceSetLocalEventsSuppressionInterval", V, P, F64),
+    sig!("CGEventSourceGetLocalEventsSuppressionInterval", F64, P),
+    sig!("CGEventSourceGetKeyboardType", U32, P),
+    sig!("CGEventSourceSetKeyboardType", V, P, U32),
+    sig!("CGEventSourceGetPixelsPerLine", F64, P),
+    sig!("CGEventSourceSetPixelsPerLine", V, P, F64),
+    sig!("CGEventSourceGetUserData", I64, P),
+    sig!("CGEventSourceSetUserData", V, P, I64),
+    sig!(
+        "CGEventSourceGetLocalEventsFilterDuringSuppressionState",
+        U32,
+        P,
+        U32
+    ),
+    sig!(
+        "CGEventSourceSetLocalEventsFilterDuringSuppressionState",
+        V,
+        P,
+        U32,
+        U32
+    ),
     sig!("CGDisplayModelNumber", U32, U32),
     sig!("CGDisplayVendorNumber", U32, U32),
     sig!("CGDisplayRotation", F64, U32),
@@ -4474,6 +4499,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
         P,
         P
     ),
+    sig!("LSCopyDefaultApplicationURLForURL", P, P, U32, P),
     sig!("mach_vm_read", I32, U32, U64, U64, P, P),
     sig!("mach_vm_region_recurse", I32, U32, P, P, P, P, P),
     sig!("mig_dealloc_reply_port", V, U32),

@@ -6,8 +6,9 @@
 //! the pixels each window's presentation path composites, answers the window
 //! manager's hit tests, and runs menu tracking.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -920,8 +921,12 @@ pub(crate) fn pointer_button(id: u32, button: u8, down: bool, clicks: u8, x: f32
     const LEFT: u8 = 1;
     const RIGHT: u8 = 3;
     if tracking_popup(id) {
-        if !down && button == LEFT {
-            tracking_release(id, x, y);
+        if button == LEFT {
+            if down {
+                tracking_press(id, x, y);
+            } else {
+                tracking_release(id, x, y);
+            }
         }
         return true;
     }
@@ -1307,22 +1312,41 @@ struct Tracking {
     /// The pop-up button these menus belong to, which is told what was
     /// chosen; zero for the menu bar's.
     chooser: usize,
+    result: Option<PopupResult>,
+    /// Set once a button press lands inside the popup, so releasing a fast
+    /// initial click that opened the menu does not close it early.
+    armed: bool,
+    opened_at: std::time::Instant,
 }
 
 /// `title` for menus that hang from no bar title.
 const NO_TITLE: usize = usize::MAX;
 
+/// Minimum hold duration before a drag-and-release without a separate press
+/// inside the popup chooses the highlighted item, matching AppKit's sticky
+/// pop-up click threshold.
+const STICKY_CLICK_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Pop `menu` up at `(x, y)` points from `window`'s top left, as a pop-up
 /// button does; choosing an item is reported to `chooser` through
-/// [`crate::popup::chose`].
-pub(crate) fn pop_up(window: Id, menu: Id, x: f32, y: f32, chooser: Id) {
+/// [`crate::popup::chose`]. The result belongs to this particular popup.
+pub(crate) type PopupResult = Rc<Cell<bool>>;
+
+pub(crate) fn pop_up(
+    window: Id,
+    menu: Id,
+    x: f32,
+    y: f32,
+    min_width: f32,
+    initial_highlight: Option<usize>,
+    chooser: Id,
+) -> Option<PopupResult> {
     close_menus();
     // SAFETY: a window this crate made.
     let parent = unsafe { crate::window::sdl_window(window) };
     let items = crate::menu::prepare(menu);
-    let Some(level) = make_level(parent, x, y, menu, items) else {
-        return;
-    };
+    let level = make_level(parent, x, y, min_width, initial_highlight, menu, items)?;
+    let result = Rc::new(Cell::new(false));
     TRACKING.with(|t| {
         *t.borrow_mut() = Some(Tracking {
             window,
@@ -1331,12 +1355,46 @@ pub(crate) fn pop_up(window: Id, menu: Id, x: f32, y: f32, chooser: Id) {
             levels: vec![level],
             focus: 0,
             chooser: chooser as usize,
+            result: Some(Rc::clone(&result)),
+            armed: false,
+            opened_at: std::time::Instant::now(),
         })
     });
+    foundation::notification::post(
+        "NSMenuDidBeginTrackingNotification",
+        menu,
+        std::ptr::null_mut(),
+    );
+    Some(result)
 }
 
 thread_local! {
     static TRACKING: RefCell<Option<Tracking>> = const { RefCell::new(None) };
+}
+
+fn is_tracking(result: &PopupResult) -> bool {
+    TRACKING.with(|tracking| {
+        tracking
+            .borrow()
+            .as_ref()
+            .and_then(|tracking| tracking.result.as_ref())
+            .is_some_and(|current| Rc::ptr_eq(current, result))
+    })
+}
+
+/// Pump the main run loop in `NSEventTrackingRunLoopMode` until the active
+/// menu tracking session ends, matching AppKit's modal menu tracking.
+pub(crate) fn track_open_menu(result: &PopupResult) -> bool {
+    let app = crate::application::shared();
+    while is_tracking(result) {
+        if app.is_null() {
+            close_menus();
+            break;
+        }
+        // SAFETY: menu tracking runs on the main thread's event loop.
+        unsafe { crate::application::turn(app, "NSEventTrackingRunLoopMode") };
+    }
+    result.get()
 }
 
 /// The innermost open menu's popup, for a script to drive.
@@ -1396,7 +1454,7 @@ fn open_overflow(window: Id, row: Row, first: usize) {
 fn begin(window: Id, row: Row, title: usize, anchor: Rect, menu: Id, items: Vec<Id>) {
     // SAFETY: a window this crate made.
     let parent = unsafe { crate::window::sdl_window(window) };
-    let Some(level) = make_level(parent, anchor.x, anchor.bottom(), menu, items) else {
+    let Some(level) = make_level(parent, anchor.x, anchor.bottom(), 0.0, None, menu, items) else {
         return;
     };
     TRACKING.with(|t| {
@@ -1407,23 +1465,42 @@ fn begin(window: Id, row: Row, title: usize, anchor: Rect, menu: Id, items: Vec<
             levels: vec![level],
             focus: 0,
             chooser: 0,
+            result: None,
+            armed: true,
+            opened_at: std::time::Instant::now(),
         })
     });
+    foundation::notification::post(
+        "NSMenuDidBeginTrackingNotification",
+        menu,
+        std::ptr::null_mut(),
+    );
 }
 
 /// Build a panel for `items` and show it in a popup of `parent` at the given
 /// offset.
-fn make_level(parent: sdl3::Window, x: f32, y: f32, menu: Id, items: Vec<Id>) -> Option<Level> {
+fn make_level(
+    parent: sdl3::Window,
+    x: f32,
+    y: f32,
+    min_width: f32,
+    initial_highlight: Option<usize>,
+    menu: Id,
+    items: Vec<Id>,
+) -> Option<Level> {
     if parent.is_null() {
         crate::menu::release_items(items);
         return None;
     }
+    let panel_items: Vec<Item> = items.iter().map(|item| panel_item(*item)).collect();
+    let highlighted =
+        initial_highlight.filter(|&row| row < panel_items.len() && !panel_items[row].separator);
     let panel = Panel {
-        items: items.iter().map(|item| panel_item(*item)).collect(),
-        highlighted: None,
+        items: panel_items,
+        highlighted,
     };
     let theme = theme();
-    let layout = panel.layout(Rect::new(0.0, 0.0, 0.0, 0.0), theme);
+    let layout = panel.layout(Rect::new(0.0, 0.0, min_width.max(0.0), 0.0), theme);
     let flags = sdl3::video::flags::POPUP_MENU | sdl3::video::flags::HIGH_PIXEL_DENSITY;
     let Some(popup) = sdl3::video::create_popup_window(
         parent,
@@ -1440,6 +1517,7 @@ fn make_level(parent: sdl3::Window, x: f32, y: f32, menu: Id, items: Vec<Id>) ->
         crate::menu::release_items(items);
         return None;
     };
+    let menu = objc::arc::retain(menu);
     crate::menu::will_open(menu);
     let level = Level {
         items,
@@ -1538,8 +1616,35 @@ pub(crate) fn close_menus() {
     let Some(tracking) = TRACKING.with(|t| t.borrow_mut().take()) else {
         return;
     };
+    let root_menu = tracking
+        .levels
+        .first()
+        .map_or(std::ptr::null_mut(), |level| level.menu);
+    if !root_menu.is_null() {
+        objc::arc::retain(root_menu);
+    }
     for level in tracking.levels.into_iter().rev() {
         close_level(level);
+    }
+    if !root_menu.is_null() {
+        foundation::notification::post(
+            "NSMenuDidEndTrackingNotification",
+            root_menu,
+            std::ptr::null_mut(),
+        );
+        objc::arc::release(root_menu);
+    }
+}
+
+pub(crate) fn cancel_tracking(menu: Id) {
+    let tracked = TRACKING.with(|tracking| {
+        tracking
+            .borrow()
+            .as_ref()
+            .is_some_and(|tracking| tracking.levels.iter().any(|level| level.menu == menu))
+    });
+    if tracked {
+        close_menus();
     }
 }
 
@@ -1547,6 +1652,7 @@ fn close_level(level: Level) {
     sdl3::video::destroy_window(level.popup);
     crate::menu::did_close(level.menu);
     crate::menu::release_items(level.items);
+    objc::arc::release(level.menu);
 }
 
 /// Close every panel deeper than `depth`.
@@ -1606,7 +1712,7 @@ fn highlight(depth: usize, row: Option<usize>) {
         return;
     };
     let items = crate::menu::prepare(submenu);
-    if let Some(level) = make_level(parent, x, y, submenu, items) {
+    if let Some(level) = make_level(parent, x, y, 0.0, None, submenu, items) {
         TRACKING.with(|t| {
             if let Some(t) = t.borrow_mut().as_mut() {
                 t.levels.push(level);
@@ -1652,10 +1758,32 @@ fn tracking_motion(id: u32, x: f32, y: f32) {
     highlight(depth, row);
 }
 
+fn tracking_press(id: u32, x: f32, y: f32) {
+    let Some(depth) = level_of_popup(id) else {
+        return;
+    };
+    TRACKING.with(|t| {
+        if let Some(t) = t.borrow_mut().as_mut() {
+            t.armed = true;
+            t.focus = depth;
+        }
+    });
+    let row = row_at(depth, x, y);
+    highlight(depth, row);
+}
+
 fn tracking_release(id: u32, x: f32, y: f32) {
     let Some(depth) = level_of_popup(id) else {
         return;
     };
+    let ready = TRACKING.with(|t| {
+        t.borrow()
+            .as_ref()
+            .is_some_and(|t| t.armed || t.opened_at.elapsed() >= STICKY_CLICK_DELAY)
+    });
+    if !ready {
+        return;
+    }
     if let Some(row) = row_at(depth, x, y) {
         choose(depth, row);
     }
@@ -1668,10 +1796,18 @@ fn choose(depth: usize, row: usize) {
         let t = t.as_ref()?;
         let level = t.levels.get(depth)?;
         let item = *level.items.get(row)?;
-        (level.panel.selectable(row) && crate::menu::submenu_of(item).is_null())
-            .then(|| (objc::arc::retain(item), objc::arc::retain(t.chooser as Id)))
+        (level.panel.selectable(row) && crate::menu::submenu_of(item).is_null()).then(|| {
+            if let Some(result) = &t.result {
+                result.set(true);
+            }
+            (
+                objc::arc::retain(item),
+                objc::arc::retain(t.chooser as Id),
+                objc::arc::retain(level.menu),
+            )
+        })
     });
-    let Some((item, chooser)) = chosen else {
+    let Some((item, chooser, menu)) = chosen else {
         return;
     };
     // Closed before the action runs: an action may run a modal loop, which
@@ -1683,6 +1819,7 @@ fn choose(depth: usize, row: usize) {
     }
     objc::arc::release(chooser);
     objc::arc::release(item);
+    objc::arc::release(menu);
 }
 
 fn choose_highlighted() {
@@ -1789,6 +1926,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn popup_selection_survives_a_nested_popup_canceled_by_its_close_delegate() {
+        if !sdl3::isolated::run_here() || !sdl3::may_pump() {
+            return;
+        }
+        thread_local! {
+            static NESTED: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+        }
+        unsafe extern "C" fn on_close(_delegate: Id, _sel: Sel, _menu: Id) {
+            let (window, menu) = NESTED.get();
+            let menu = menu as Id;
+            let nested = pop_up(
+                window as Id,
+                menu,
+                0.0,
+                0.0,
+                0.0,
+                None,
+                std::ptr::null_mut(),
+            )
+            .expect("nested popup");
+            cancel_tracking(menu);
+            assert!(!track_open_menu(&nested));
+        }
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let window = objc::object::create_instance(objc::class::lookup(c"NSWindow").unwrap(), 0);
+        let window_rect = crate::geometry::rect_from_sdl(0, 0, 160, 100);
+        assert!(unsafe { crate::window::init_with_content_rect_for_tests(window, window_rect) });
+        let menu_class = objc::class::lookup(c"NSMenu").unwrap();
+        let menu = objc::object::create_instance(menu_class, 0);
+        let nested = objc::object::create_instance(menu_class, 0);
+        let item = objc::object::create_instance(objc::class::lookup(c"NSMenuItem").unwrap(), 0);
+        let delegate_class =
+            corefoundation::base::register(c"MenuNestedCloseDelegate", None, 0, false);
+        delegate_class.replace_method(
+            objc::sel::get("menuDidClose:"),
+            on_close as _,
+            c"v24@0:8@16",
+        );
+        let delegate = objc::object::create_instance(delegate_class, 0);
+        NESTED.set((window as usize, nested as usize));
+        unsafe {
+            let send: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
+            let flag: unsafe extern "C" fn(Id, Sel, u8) = std::mem::transmute(objc::msg::entry());
+            let title = foundation::string::from_str("Select");
+            darwin::call_as_darwin!(send(item, objc::sel::get("setTitle:"), title));
+            objc::arc::release(title);
+            darwin::call_as_darwin!(flag(item, objc::sel::get("setEnabled:"), 1));
+            darwin::call_as_darwin!(flag(menu, objc::sel::get("setAutoenablesItems:"), 0));
+            darwin::call_as_darwin!(send(menu, objc::sel::get("addItem:"), item));
+            darwin::call_as_darwin!(send(menu, objc::sel::get("setDelegate:"), delegate));
+        }
+
+        let tracking =
+            pop_up(window, menu, 0.0, 0.0, 0.0, None, std::ptr::null_mut()).expect("outer popup");
+        choose(0, 0);
+        assert!(track_open_menu(&tracking));
+        NESTED.set((0, 0));
+        for object in [menu, nested, item, delegate, window] {
+            objc::arc::release(object);
+        }
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
     fn reassigning_the_main_menu_preserves_tracking_until_the_menu_changes() {
         crate::bootstrap();
         let app_class = objc::class::lookup(c"NSApplication").expect("NSApplication");
@@ -1813,6 +2015,9 @@ mod tests {
                     levels: Vec::new(),
                     focus: 0,
                     chooser: 0,
+                    result: None,
+                    armed: false,
+                    opened_at: std::time::Instant::now(),
                 });
             });
             set_main_menu(app, selector, first);

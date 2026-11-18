@@ -172,14 +172,76 @@ pub unsafe extern "C" fn LSGetApplicationForURL(
     app_url: *mut CFTypeRef,
 ) -> OSStatus {
     // SAFETY: a `CFURL` or null.
-    let Some(url) = (unsafe { corefoundation::url::as_url(url) }) else {
+    let Some(contents) = (unsafe { corefoundation::url::as_url(url) }) else {
         return PARAM_ERR;
     };
-    let scheme = url.scheme().to_string();
-    match handler_for(&scheme).is_some_and(|id| Some(id) == main_identifier()) {
-        true => found_main(app_ref, app_url),
-        false => APPLICATION_NOT_FOUND,
+    let scheme = contents.scheme().to_string();
+    if handler_for(&scheme).is_some_and(|id| Some(id) == main_identifier()) {
+        return found_main(app_ref, app_url);
     }
+    if let Some(host_url) = crate::workspace::host_scheme_handler_url(contents) {
+        if !app_url.is_null() {
+            // SAFETY: writable `CFURLRef *` per caller; follows the copy rule.
+            unsafe { app_url.write(host_url) };
+            return NO_ERR;
+        }
+        // SAFETY: fresh +1 `CFURLRef` not requested by caller.
+        unsafe { corefoundation::api::CFRelease(host_url) };
+        return match app_ref.is_null() {
+            true => NO_ERR,
+            false => APPLICATION_NOT_FOUND,
+        };
+    }
+    APPLICATION_NOT_FOUND
+}
+
+/// `CFURLRef LSCopyDefaultApplicationURLForURL(CFURLRef, LSRolesMask, CFErrorRef *)`:
+/// answers with the running application's bundle URL at +1 when it claims the
+/// scheme, or the host desktop's registered scheme handler URL when available,
+/// and `NULL` otherwise, writing a +1 `NSOSStatusErrorDomain` error
+/// (`paramErr` `-50` for null/invalid URL, `kLSApplicationNotFoundErr` `-10814`
+/// when unregistered) into `*out_error` when supplied (`LaunchServices`
+/// `_LSCopyDefaultApplicationURLForURL`).
+pub unsafe extern "C" fn LSCopyDefaultApplicationURLForURL(
+    url: CFTypeRef,
+    _roles: u32,
+    out_error: *mut CFTypeRef,
+) -> CFTypeRef {
+    let write_error = |code: OSStatus, description: &str| {
+        if !out_error.is_null() {
+            let err = foundation::error::create(
+                "NSOSStatusErrorDomain",
+                i64::from(code),
+                description,
+                &[],
+            ) as CFTypeRef;
+            // SAFETY: writable `CFErrorRef *` per caller.
+            unsafe { out_error.write(err) };
+        }
+    };
+    // SAFETY: a `CFURL` or null.
+    let Some(contents) = (unsafe { corefoundation::url::as_url(url) }) else {
+        write_error(PARAM_ERR, "Invalid URL");
+        return std::ptr::null();
+    };
+    let scheme = contents.scheme().to_string();
+    if scheme.is_empty() {
+        write_error(PARAM_ERR, "Invalid URL");
+        return std::ptr::null();
+    }
+    if handler_for(&scheme).is_some_and(|id| Some(id) == main_identifier())
+        && let Some(bundle_url) = main_url()
+    {
+        return bundle_url;
+    }
+    if let Some(host_url) = crate::workspace::host_scheme_handler_url(contents) {
+        return host_url;
+    }
+    write_error(
+        APPLICATION_NOT_FOUND,
+        "No application in the Launch Services database matches the input criteria.",
+    );
+    std::ptr::null()
 }
 
 /// `OSStatus LSFindApplicationForInfo(OSType creator, CFStringRef bundleID,
@@ -250,7 +312,8 @@ fn open(url: CFTypeRef) -> bool {
     if handled_here(contents) {
         return true;
     }
-    crate::workspace::open_target(contents).is_some_and(|target| sdl3::open_url(&target))
+    crate::workspace::open_target(contents)
+        .is_some_and(|target| crate::workspace::open_host_url(&target))
 }
 
 /// `OSStatus LSOpenCFURLRef(CFURLRef, CFURLRef *launchedURL)`
@@ -268,11 +331,11 @@ pub unsafe extern "C" fn LSOpenCFURLRef(url: CFTypeRef, launched: *mut CFTypeRef
 /// `LSLaunchURLSpec`.
 #[repr(C)]
 pub struct LaunchUrlSpec {
-    app_url: CFTypeRef,
-    item_urls: CFTypeRef,
-    pass_thru_params: *const c_void,
-    launch_flags: u32,
-    async_ref_con: *mut c_void,
+    pub(crate) app_url: CFTypeRef,
+    pub(crate) item_urls: CFTypeRef,
+    pub(crate) pass_thru_params: *const c_void,
+    pub(crate) launch_flags: u32,
+    pub(crate) async_ref_con: *mut c_void,
 }
 
 /// `kLSLaunchNewInstance`.
@@ -328,7 +391,7 @@ pub unsafe extern "C" fn LSOpenFromURLSpec(
         unsafe { ((*spec).app_url, (*spec).item_urls, (*spec).launch_flags) };
     // SAFETY: null or an array of URLs.
     let list = unsafe { corefoundation::collections::array(items) };
-    if !app_url.is_null() {
+    if !app_url.is_null() && !crate::workspace::is_host_handler_url(app_url) {
         let texts: Vec<String> = list
             .map(|list| list.values.clone())
             .unwrap_or_default()
@@ -526,10 +589,39 @@ exports::exports! {
         "LSSetDefaultHandlerForURLScheme" => LSSetDefaultHandlerForURLScheme,
         "LSSetDefaultRoleHandlerForContentType" => LSSetDefaultRoleHandlerForContentType,
         "LSGetApplicationForURL" => LSGetApplicationForURL,
+        "LSCopyDefaultApplicationURLForURL" => LSCopyDefaultApplicationURLForURL,
         "LSFindApplicationForInfo" => LSFindApplicationForInfo,
         "LSGetApplicationForInfo" => LSGetApplicationForInfo,
         "LSCopyApplicationForMIMEType" => LSCopyApplicationForMIMEType,
         "LSOpenCFURLRef" => LSOpenCFURLRef,
         "LSOpenFromURLSpec" => LSOpenFromURLSpec,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_default_application_url_reports_param_and_not_found_errors() {
+        crate::bootstrap();
+        let mut err: CFTypeRef = std::ptr::null();
+        let found =
+            unsafe { LSCopyDefaultApplicationURLForURL(std::ptr::null(), u32::MAX, &mut err) };
+        assert!(found.is_null());
+        assert!(!err.is_null());
+        unsafe { corefoundation::api::CFRelease(err) };
+
+        let unregistered = corefoundation::url::new("rosemary-unregistered-scheme://example.com");
+        let mut unregistered_err: CFTypeRef = std::ptr::null();
+        let found_unregistered = unsafe {
+            LSCopyDefaultApplicationURLForURL(unregistered, u32::MAX, &mut unregistered_err)
+        };
+        assert!(found_unregistered.is_null());
+        assert!(!unregistered_err.is_null());
+        unsafe {
+            corefoundation::api::CFRelease(unregistered_err);
+            corefoundation::api::CFRelease(unregistered);
+        }
     }
 }

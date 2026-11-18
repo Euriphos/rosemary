@@ -27,6 +27,8 @@ struct Flags {
 #[derive(Clone)]
 struct Field {
     text: String,
+    /// Retained object represented by `text`, or zero before one is set.
+    object: usize,
     editable: bool,
     selectable: bool,
     delegate: usize,
@@ -37,6 +39,7 @@ impl Default for Field {
     fn default() -> Self {
         Self {
             text: String::new(),
+            object: 0,
             editable: true,
             selectable: true,
             delegate: 0,
@@ -1109,6 +1112,16 @@ pub(crate) fn field_text(receiver: Id) -> String {
     field(receiver).text
 }
 
+pub(crate) fn forget_field(receiver: Id) {
+    if let Some(field) = fields()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(receiver as usize))
+    {
+        objc::arc::release(field.object as Id);
+    }
+}
+
 /// `-setStringValue:`, for this crate's own callers.
 ///
 /// # Safety
@@ -1121,33 +1134,6 @@ pub(crate) unsafe fn set_field_text(receiver: Id, value: Id) {
 
 unsafe extern "C" fn field_string_value(receiver: Id, _sel: Sel) -> Id {
     objc::arc::autorelease(foundation::string::from_str(&field(receiver).text))
-}
-
-/// `-objectValue`: with no formatter, the field's string.
-unsafe extern "C" fn field_object_value(receiver: Id, sel: Sel) -> Id {
-    // SAFETY: the same receiver.
-    unsafe { field_string_value(receiver, sel) }
-}
-
-/// `-setObjectValue:`: with no formatter, an attributed string as itself,
-/// anything else as its `-description` - which a string answers with itself -
-/// and the empty string for nil.
-unsafe extern "C" fn field_set_object_value(receiver: Id, sel: Sel, value: Id) {
-    // SAFETY: null or an object.
-    if unsafe { foundation::attributed_string::parts(value) }.is_some() {
-        // SAFETY: an attributed string.
-        return unsafe { field_set_attributed_string_value(receiver, sel, value) };
-    }
-    let text = match value.is_null() {
-        true => std::ptr::null_mut(),
-        // SAFETY: `-description` is `id (id, SEL)` on any object.
-        false => unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            f(value, objc::sel::get("description"))
-        },
-    };
-    // SAFETY: the same receiver, and a string or nil.
-    unsafe { field_set_string_value(receiver, sel, text) }
 }
 
 /// The attributed string a field was last given, while its text is still
@@ -1208,9 +1194,7 @@ unsafe extern "C" fn field_attributed_string_value(receiver: Id, _sel: Sel) -> I
     objc::arc::autorelease(made)
 }
 
-unsafe extern "C" fn field_set_string_value(receiver: Id, _sel: Sel, value: Id) {
-    // SAFETY: null or an NSString, as the selector requires.
-    let text = String::from_utf8_lossy(&unsafe { foundation::string::bytes(value) }).into_owned();
+fn set_field_display_text(receiver: Id, text: String) {
     let editor = {
         let mut table = fields().lock().unwrap_or_else(|e| e.into_inner());
         let state = table.entry(receiver as usize).or_default();
@@ -1228,6 +1212,88 @@ unsafe extern "C" fn field_set_string_value(receiver: Id, _sel: Sel, value: Id) 
         state.marked = None;
     }
     crate::label::changed(receiver);
+}
+
+fn replace_field_object(receiver: Id, object: Id) {
+    let object = objc::arc::retain(object) as usize;
+    let old = {
+        let mut table = fields().lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(
+            &mut table.entry(receiver as usize).or_default().object,
+            object,
+        )
+    };
+    objc::arc::release(old as Id);
+}
+
+fn object_text(receiver: Id, object: Id) -> String {
+    if object.is_null() {
+        return String::new();
+    }
+    let formatter = crate::props::object(receiver, "formatter");
+    let string_for = objc::sel::get("stringForObjectValue:");
+    let method =
+        unsafe { objc::object::class_of(formatter) }.and_then(|class| class.method(string_for));
+    let formatted = method.map_or(std::ptr::null_mut(), |_| unsafe {
+        let send: unsafe extern "C" fn(Id, Sel, Id) -> Id = std::mem::transmute(objc::msg::entry());
+        darwin::call_as_darwin!(send(formatter, string_for, object))
+    });
+    let string = if !formatted.is_null() {
+        formatted
+    } else {
+        let string_value = objc::sel::get("stringValue");
+        match unsafe { objc::object::class_of(object) }.and_then(|class| class.method(string_value))
+        {
+            Some(_) => unsafe {
+                let send: unsafe extern "C" fn(Id, Sel) -> Id =
+                    std::mem::transmute(objc::msg::entry());
+                darwin::call_as_darwin!(send(object, string_value))
+            },
+            None => unsafe {
+                let send: unsafe extern "C" fn(Id, Sel) -> Id =
+                    std::mem::transmute(objc::msg::entry());
+                darwin::call_as_darwin!(send(object, objc::sel::get("description")))
+            },
+        }
+    };
+    String::from_utf8_lossy(&unsafe { foundation::string::bytes(string) }).into_owned()
+}
+
+unsafe extern "C" fn field_set_string_value(receiver: Id, _sel: Sel, value: Id) {
+    objc::arc::set_associated_with_policy(receiver, attributed_key(), std::ptr::null_mut(), 1);
+    // SAFETY: null or an NSString, as the selector requires.
+    let text = String::from_utf8_lossy(&unsafe { foundation::string::bytes(value) }).into_owned();
+    let object = foundation::string::from_str(&text);
+    replace_field_object(receiver, object);
+    objc::arc::release(object);
+    set_field_display_text(receiver, text);
+}
+
+unsafe extern "C" fn field_object_value(receiver: Id, sel: Sel) -> Id {
+    let object = field(receiver).object as Id;
+    match object.is_null() {
+        true => unsafe { field_string_value(receiver, sel) },
+        false => object,
+    }
+}
+
+unsafe extern "C" fn field_set_object_value(receiver: Id, sel: Sel, value: Id) {
+    if unsafe { foundation::attributed_string::parts(value) }.is_some() {
+        return unsafe { field_set_attributed_string_value(receiver, sel, value) };
+    }
+    objc::arc::set_associated_with_policy(receiver, attributed_key(), std::ptr::null_mut(), 1);
+    replace_field_object(receiver, value);
+    set_field_display_text(receiver, object_text(receiver, value));
+}
+
+pub(crate) fn formatter_changed(receiver: Id) {
+    if !is_text_field(receiver) {
+        return;
+    }
+    let object = field(receiver).object as Id;
+    if !object.is_null() {
+        set_field_display_text(receiver, object_text(receiver, object));
+    }
 }
 
 unsafe extern "C" fn field_set_editable(receiver: Id, _sel: Sel, value: u8) {
@@ -1820,6 +1886,71 @@ mod tests {
     }
 
     static SELECTION_EVENTS: Mutex<Vec<(&'static str, String, NSRange)>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn format_object(_receiver: Id, _sel: Sel, _object: Id) -> Id {
+        objc::arc::autorelease(foundation::string::from_str("formatted"))
+    }
+
+    #[test]
+    fn text_field_formatter_formats_object_value_without_replacing_it() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let base = objc::class::lookup(c"NSFormatter").expect("formatter base");
+        let formatter_class = corefoundation::base::register(
+            c"RosemaryTextFieldFormatter",
+            Some(base),
+            base.instance_size(),
+            false,
+        );
+        formatter_class.replace_method(
+            objc::sel::get("stringForObjectValue:"),
+            format_object as *const std::ffi::c_void,
+            c"@24@0:8@16",
+        );
+        let formatter = objc::object::create_instance(formatter_class, 0);
+        let field_class = objc::class::lookup(c"NSTextField").expect("text field");
+        let text_field = objc::object::create_instance(field_class, 0);
+        let set_object: unsafe extern "C" fn(Id, Sel, Id) =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let get_object: unsafe extern "C" fn(Id, Sel) -> Id =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let raw = foundation::string::from_str("raw object");
+        unsafe {
+            set_object(text_field, objc::sel::get("setObjectValue:"), raw);
+        }
+        objc::arc::release(raw);
+        assert_eq!(
+            unsafe { get_object(text_field, objc::sel::get("objectValue")) },
+            raw
+        );
+        assert_eq!(
+            unsafe {
+                foundation::string::bytes(get_object(text_field, objc::sel::get("stringValue")))
+            },
+            b"raw object"
+        );
+        unsafe {
+            set_object(text_field, objc::sel::get("setFormatter:"), formatter);
+        }
+        objc::arc::release(formatter);
+        assert_eq!(
+            unsafe {
+                foundation::string::bytes(get_object(text_field, objc::sel::get("stringValue")))
+            },
+            b"formatted"
+        );
+
+        let manual = foundation::string::from_str("manual");
+        unsafe {
+            set_object(text_field, objc::sel::get("setStringValue:"), manual);
+        }
+        objc::arc::release(manual);
+        let object = unsafe { get_object(text_field, objc::sel::get("objectValue")) };
+        assert_ne!(object, raw);
+        assert_eq!(unsafe { foundation::string::bytes(object) }, b"manual");
+        objc::arc::release(text_field);
+        objc::arc::pool_pop(pool);
+    }
 
     unsafe extern "C" fn record_will_change(
         receiver: Id,

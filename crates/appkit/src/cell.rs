@@ -385,7 +385,9 @@ unsafe extern "C" fn copy_with_zone(receiver: Id, _sel: Sel, _zone: *mut std::ff
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .filter(|((owner, slot), _)| *owner == receiver as usize && *slot != Slot::MenuItem)
+        .filter(|((owner, slot), _)| {
+            *owner == receiver as usize && *slot != Slot::MenuItem && *slot != Slot::PopUpAttached
+        })
         .map(|((_, slot), value)| (*slot, *value))
         .collect();
     for (slot, value) in own {
@@ -608,11 +610,16 @@ enum Slot {
     /// An `f64`'s bits.
     DoubleValue,
     Editable,
+    UserInterfaceLayoutDirection,
     ArrowPosition,
     UsesItemFromMenu,
+    PopUpAttached,
     /// Retained.
     MenuItem,
 }
+
+/// Currently attached `NSPopUpButtonCell` (`-[NSPopUpButtonCell attachPopUpWithFrame:inView:]`).
+static ATTACHED_CELL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn get(cell: Id, slot: Slot) -> usize {
     state()
@@ -632,6 +639,12 @@ fn set(cell: Id, slot: Slot, value: usize) {
 
 /// Drop everything [`state`] holds for a cell, releasing its menu item.
 fn forget_state(cell: Id) {
+    let _ = ATTACHED_CELL.compare_exchange(
+        cell as usize,
+        0,
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+    );
     let item = {
         let mut table = state().lock().unwrap_or_else(|e| e.into_inner());
         table.retain(|(owner, slot), _| *owner != cell as usize || *slot == Slot::MenuItem);
@@ -940,6 +953,24 @@ unsafe extern "C" fn combo_button_cell(receiver: Id, _sel: Sel) -> Id {
     button
 }
 
+/// `NSUserInterfaceLayoutDirectionRightToLeft`.
+const USER_INTERFACE_LAYOUT_DIRECTION_RTL: isize = 1;
+
+/// `-[NSCell userInterfaceLayoutDirection]`
+unsafe extern "C" fn user_interface_layout_direction(receiver: Id, _sel: Sel) -> isize {
+    get(receiver, Slot::UserInterfaceLayoutDirection) as isize
+}
+
+/// `-[NSCell setUserInterfaceLayoutDirection:]`
+unsafe extern "C" fn set_user_interface_layout_direction(
+    receiver: Id,
+    _sel: Sel,
+    direction: isize,
+) {
+    let normalized = usize::from(direction == USER_INTERFACE_LAYOUT_DIRECTION_RTL);
+    set(receiver, Slot::UserInterfaceLayoutDirection, normalized);
+}
+
 /// `-[NSPopUpButtonCell initTextCell:pullsDown:]`
 unsafe extern "C" fn init_text_cell_pulls_down(
     receiver: Id,
@@ -957,6 +988,138 @@ unsafe extern "C" fn init_text_cell_pulls_down(
         }
     }
     cell
+}
+
+/// `-[NSPopUpButtonCell attachPopUpWithFrame:inView:]`: dismisses any other
+/// attached cell, posts `NSPopUpButtonCellWillPopUpNotification` (and
+/// `NSPopUpButtonWillPopUpNotification` when `control_view` is an
+/// `NSPopUpButton`), and highlights the cell while its menu is attached.
+unsafe extern "C" fn attach_pop_up_with_frame(
+    receiver: Id,
+    _sel: Sel,
+    _cell_frame: foundation::geometry::NSRect,
+    control_view: Id,
+) {
+    let previous = ATTACHED_CELL.load(std::sync::atomic::Ordering::Acquire);
+    if previous != 0 && previous != receiver as usize {
+        // SAFETY: `-dismissPopUp` is `void (id, SEL)` on `NSPopUpButtonCell`.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc::msg::entry());
+            f(previous as Id, objc::sel::get("dismissPopUp"));
+        }
+    }
+    if get(receiver, Slot::PopUpAttached) == 0 {
+        foundation::notification::post(
+            "NSPopUpButtonCellWillPopUpNotification",
+            receiver,
+            std::ptr::null_mut(),
+        );
+        if !control_view.is_null() && is_a(control_view, c"NSPopUpButton") {
+            foundation::notification::post(
+                "NSPopUpButtonWillPopUpNotification",
+                control_view,
+                std::ptr::null_mut(),
+            );
+        }
+        if responds(receiver, "setHighlighted:") {
+            // SAFETY: `-setHighlighted:` takes one BOOL.
+            unsafe {
+                let f: unsafe extern "C" fn(Id, Sel, u8) = std::mem::transmute(objc::msg::entry());
+                f(receiver, objc::sel::get("setHighlighted:"), 1);
+            }
+        }
+        set(receiver, Slot::PopUpAttached, 1);
+        ATTACHED_CELL.store(receiver as usize, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// `-[NSPopUpButtonCell dismissPopUp]`: closes the open menu panel and clears
+/// the cell's attached highlight.
+unsafe extern "C" fn dismiss_pop_up(receiver: Id, _sel: Sel) {
+    if get(receiver, Slot::PopUpAttached) == 0 {
+        return;
+    }
+    set(receiver, Slot::PopUpAttached, 0);
+    let _ = ATTACHED_CELL.compare_exchange(
+        receiver as usize,
+        0,
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+    );
+    crate::decor::close_menus();
+    if responds(receiver, "setHighlighted:") {
+        // SAFETY: `-setHighlighted:` takes one BOOL.
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, u8) = std::mem::transmute(objc::msg::entry());
+            f(receiver, objc::sel::get("setHighlighted:"), 0);
+        }
+    }
+}
+
+/// `-[NSPopUpButtonCell trackMouse:inRect:ofView:untilMouseUp:]`: attaches the
+/// pop-up, runs modal menu tracking over `control_view` while keeping the
+/// cell's backing `NSPopUpButton` state intact, and dismisses the pop-up.
+unsafe extern "C" fn popup_track_mouse(
+    receiver: Id,
+    _sel: Sel,
+    _event: Id,
+    cell_frame: foundation::geometry::NSRect,
+    control_view: Id,
+    _until_mouse_up: u8,
+) -> u8 {
+    if ask(receiver, "isEnabled", 1) as u8 == 0 {
+        return 0;
+    }
+    objc::arc::retain(receiver);
+    // SAFETY: `-attachPopUpWithFrame:inView:` and `-dismissPopUp` match their
+    // declared signatures on `NSPopUpButtonCell`.
+    unsafe {
+        let attach: unsafe extern "C" fn(Id, Sel, foundation::geometry::NSRect, Id) =
+            std::mem::transmute(objc::msg::entry());
+        attach(
+            receiver,
+            objc::sel::get("attachPopUpWithFrame:inView:"),
+            cell_frame,
+            control_view,
+        );
+        crate::popup::pop_up_in_view(control_of(receiver), cell_frame, control_view);
+        let dismiss: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc::msg::entry());
+        dismiss(receiver, objc::sel::get("dismissPopUp"));
+    }
+    objc::arc::release(receiver);
+    1
+}
+
+/// `-[NSPopUpButtonCell performClickWithFrame:inView:]`: forwards to
+/// `-trackMouse:inRect:ofView:untilMouseUp:` with `[NSApp currentEvent]`.
+unsafe extern "C" fn popup_perform_click_with_frame(
+    receiver: Id,
+    _sel: Sel,
+    frame: foundation::geometry::NSRect,
+    control_view: Id,
+) {
+    if ask(receiver, "isEnabled", 1) as u8 == 0 {
+        return;
+    }
+    let app = crate::application::shared();
+    let event = if app.is_null() {
+        std::ptr::null_mut()
+    } else {
+        ask(app, "currentEvent", 0) as Id
+    };
+    // SAFETY: `-trackMouse:inRect:ofView:untilMouseUp:` matches its declared signature.
+    unsafe {
+        let track: unsafe extern "C" fn(Id, Sel, Id, foundation::geometry::NSRect, Id, u8) -> u8 =
+            std::mem::transmute(objc::msg::entry());
+        track(
+            receiver,
+            objc::sel::get("trackMouse:inRect:ofView:untilMouseUp:"),
+            event,
+            frame,
+            control_view,
+            1,
+        );
+    }
 }
 
 pub(crate) fn install() {
@@ -1002,6 +1165,8 @@ pub(crate) fn install() {
         "setEnabled:" => set_enabled, c"v20@0:8c16";
         "doubleValue" => double_value, c"d16@0:8";
         "setDoubleValue:" => set_double_value, c"v24@0:8d16";
+        "userInterfaceLayoutDirection" => user_interface_layout_direction, c"q16@0:8";
+        "setUserInterfaceLayoutDirection:" => set_user_interface_layout_direction, c"v24@0:8q16";
         "drawWithFrame:inView:" => draw_with_frame, c"v56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
         "drawInteriorWithFrame:inView:" => draw_interior_with_frame, c"v56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
     });
@@ -1017,6 +1182,13 @@ pub(crate) fn install() {
         "setArrowPosition:" => set_arrow_position, c"v24@0:8Q16";
         "usesItemFromMenu" => uses_item_from_menu, c"c16@0:8";
         "setUsesItemFromMenu:" => set_uses_item_from_menu, c"v20@0:8c16";
+        "attachPopUpWithFrame:inView:" => attach_pop_up_with_frame,
+            c"v56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
+        "dismissPopUp" => dismiss_pop_up, c"v16@0:8";
+        "trackMouse:inRect:ofView:untilMouseUp:" => popup_track_mouse,
+            c"c68@0:8@16{CGRect={CGPoint=dd}{CGSize=dd}}24@56c64";
+        "performClickWithFrame:inView:" => popup_perform_click_with_frame,
+            c"v56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48";
     });
     // On NSStepperCell rather than NSCell: NSButtonCell and NSImageCell
     // override it in AppKit, and must not inherit NSCell's answer.
@@ -1417,5 +1589,173 @@ mod tests {
         crate::bootstrap();
         assert!(check_box_face_in(crate::appearance::AQUA) > 0xe0);
         assert!(check_box_face_in(crate::appearance::DARK_AQUA) < 0x80);
+    }
+
+    #[test]
+    fn standalone_popup_button_cell_tracks_layout_direction_attachment_and_selection() {
+        static CHOSEN_TAG: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(-1);
+        static WILL_POP_UP_COUNT: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+
+        unsafe extern "C" fn on_menu_item(_receiver: Id, _sel: Sel, sender: Id) {
+            let tag = unsafe { send(sender, "tag") } as isize;
+            CHOSEN_TAG.store(tag, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        unsafe extern "C" fn on_will_pop_up(_receiver: Id, _sel: Sel, _notification: Id) {
+            WILL_POP_UP_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        crate::bootstrap();
+        CHOSEN_TAG.store(-1, std::sync::atomic::Ordering::SeqCst);
+        WILL_POP_UP_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        let object = objc::class::lookup(c"NSObject").expect("NSObject");
+        let runner_class = if let Some(existing) = objc::class::lookup(c"TestWebMenuRunner") {
+            existing
+        } else {
+            let pair = objc::class::allocate_pair(Some(object), c"TestWebMenuRunner", 0)
+                .expect("allocate TestWebMenuRunner");
+            pair.add_method(
+                objc::sel::get("menuItemSelected:"),
+                on_menu_item as *const std::ffi::c_void,
+                c"v24@0:8@16",
+            );
+            pair.add_method(
+                objc::sel::get("cellWillPopUp:"),
+                on_will_pop_up as *const std::ffi::c_void,
+                c"v24@0:8@16",
+            );
+            objc::class::register_pair(pair);
+            objc::class::lookup(c"TestWebMenuRunner").expect("TestWebMenuRunner")
+        };
+
+        let runner = objc::object::create_instance(runner_class, 0);
+        let popup_cell_class =
+            objc::class::lookup(c"NSPopUpButtonCell").expect("NSPopUpButtonCell");
+        let menu_class = objc::class::lookup(c"NSMenu").expect("NSMenu");
+        let view_class = objc::class::lookup(c"NSView").expect("NSView");
+        let center_class =
+            objc::class::lookup(c"NSNotificationCenter").expect("NSNotificationCenter");
+
+        let empty = foundation::string::from_str("");
+        let first_title = foundation::string::from_str("Metal");
+        let second_title = foundation::string::from_str("Vulkan");
+        let notif_name = foundation::string::from_str("NSPopUpButtonCellWillPopUpNotification");
+
+        // SAFETY: all selectors match the registered method signatures.
+        unsafe {
+            let init_popup: unsafe extern "C" fn(Id, Sel, Id, u8) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let cell = init_popup(
+                objc::object::create_instance(popup_cell_class, 0),
+                objc::sel::get("initTextCell:pullsDown:"),
+                empty,
+                0,
+            );
+            assert_eq!(send(cell, "userInterfaceLayoutDirection") as isize, 0);
+            send_word(cell, "setUserInterfaceLayoutDirection:", 1);
+            assert_eq!(send(cell, "userInterfaceLayoutDirection") as isize, 1);
+            send_word(cell, "setUserInterfaceLayoutDirection:", 42);
+            assert_eq!(send(cell, "userInterfaceLayoutDirection") as isize, 0);
+
+            let menu = send_word(
+                objc::object::create_instance(menu_class, 0),
+                "initWithTitle:",
+                empty as usize,
+            ) as Id;
+            let add_item: unsafe extern "C" fn(Id, Sel, Id, Sel, Id) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let first = add_item(
+                menu,
+                objc::sel::get("addItemWithTitle:action:keyEquivalent:"),
+                first_title,
+                objc::sel::get("menuItemSelected:"),
+                empty,
+            );
+            send_word(first, "setTarget:", runner as usize);
+            send_word(first, "setTag:", 0);
+            let second = add_item(
+                menu,
+                objc::sel::get("addItemWithTitle:action:keyEquivalent:"),
+                second_title,
+                objc::sel::get("menuItemSelected:"),
+                empty,
+            );
+            send_word(second, "setTarget:", runner as usize);
+            send_word(second, "setTag:", 1);
+
+            send_word(cell, "setMenu:", menu as usize);
+            assert_eq!(send_word(cell, "selectItemWithTag:", 0) as u8, 1);
+            assert_eq!(send(cell, "indexOfSelectedItem") as isize, 0);
+
+            let center = send(objc::class::ptr(center_class).cast(), "defaultCenter") as Id;
+            let observe: unsafe extern "C" fn(Id, Sel, Id, Sel, Id, Id) =
+                std::mem::transmute(objc::msg::entry());
+            observe(
+                center,
+                objc::sel::get("addObserver:selector:name:object:"),
+                runner,
+                objc::sel::get("cellWillPopUp:"),
+                notif_name,
+                cell,
+            );
+
+            let init_view: unsafe extern "C" fn(Id, Sel, foundation::geometry::NSRect) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let anchor_view = init_view(
+                objc::object::create_instance(view_class, 0),
+                objc::sel::get("initWithFrame:"),
+                whole(),
+            );
+
+            let attach: unsafe extern "C" fn(Id, Sel, foundation::geometry::NSRect, Id) =
+                std::mem::transmute(objc::msg::entry());
+            attach(
+                cell,
+                objc::sel::get("attachPopUpWithFrame:inView:"),
+                whole(),
+                anchor_view,
+            );
+            assert_eq!(send(cell, "isHighlighted") as u8, 1);
+            assert_eq!(
+                WILL_POP_UP_COUNT.load(std::sync::atomic::Ordering::SeqCst),
+                1
+            );
+
+            send(cell, "dismissPopUp");
+            assert_eq!(send(cell, "isHighlighted") as u8, 0);
+
+            // Headless `performClickWithFrame:inView:` on an unwindowed view
+            // attaches, sees no window, and cleanly dismisses without hanging.
+            attach(
+                cell,
+                objc::sel::get("performClickWithFrame:inView:"),
+                whole(),
+                anchor_view,
+            );
+            assert_eq!(send(cell, "isHighlighted") as u8, 0);
+            assert_eq!(
+                WILL_POP_UP_COUNT.load(std::sync::atomic::Ordering::SeqCst),
+                2
+            );
+
+            // Choosing an item updates `[cell indexOfSelectedItem]` via its
+            // backing `NSPopUpButton` and fires the menu item's target/action.
+            crate::popup::chose(super::control_of(cell), second);
+            assert_eq!(send(cell, "indexOfSelectedItem") as isize, 1);
+            assert_eq!(CHOSEN_TAG.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            send_word(center, "removeObserver:", runner as usize);
+            objc::arc::release(anchor_view);
+            objc::arc::release(menu);
+            objc::arc::release(cell);
+        }
+
+        objc::arc::release(notif_name);
+        objc::arc::release(second_title);
+        objc::arc::release(first_title);
+        objc::arc::release(empty);
+        objc::arc::release(runner);
     }
 }

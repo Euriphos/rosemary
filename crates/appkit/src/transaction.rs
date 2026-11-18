@@ -1,9 +1,13 @@
 //! `CATransaction`: nested groups of layer changes, one stack per thread.
 //!
 //! Layer changes here apply as they are made and nothing animates implicitly,
-//! so a transaction only keeps its settings and its completion block.
+//! transactions hold their settings and callbacks while the host applies layer changes.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
+use std::ffi::c_void;
+use std::sync::Arc;
+
+use corefoundation::{base::CFTypeRef, runloop};
 
 use objc::object::Id;
 use objc::sel::Sel;
@@ -12,6 +16,18 @@ use crate::define::class_methods;
 
 /// `+animationDuration`'s default.
 const DEFAULT_DURATION: f64 = 0.25;
+
+// CATransactionInternal's execution order, which differs from the phase numbers.
+const COMMIT_PHASES: [usize; 6] = [4, 0, 3, 1, 2, 5];
+const COMMIT_OBSERVER_ORDER: isize = 2_000_000;
+
+struct CommitHandler(Id);
+
+impl Drop for CommitHandler {
+    fn drop(&mut self) {
+        objc::block::release(self.0);
+    }
+}
 
 /// One level of the stack. A setting left unset is the enclosing level's, as
 /// Core Animation looks a key up from the innermost transaction outwards.
@@ -23,11 +39,15 @@ struct Transaction {
     duration: Option<f64>,
     /// A copied `void (^)(void)`, run when the transaction commits.
     completion: Option<Id>,
+    // Commit handlers belong to the outermost transaction.
+    handlers: [Vec<CommitHandler>; COMMIT_PHASES.len()],
+    commit_phase: Option<usize>,
 }
 
 thread_local! {
     /// The innermost transaction last.
     static STACK: RefCell<Vec<Transaction>> = const { RefCell::new(Vec::new()) };
+    static COMMIT_OBSERVER: OnceCell<Arc<runloop::Observer>> = const { OnceCell::new() };
 }
 
 /// The innermost transaction, opening the implicit one if nothing is begun.
@@ -60,37 +80,62 @@ unsafe extern "C" fn begin(_class: Id, _sel: Sel) {
     STACK.with(|stack| stack.borrow_mut().push(Transaction::default()));
 }
 
+/// Invoke a copied `void (^)(void)` block with its guest ABI.
+fn invoke(block: Id) {
+    // SAFETY: the handlers and completion setters take blocks with this signature.
+    unsafe {
+        if let Some(invoke) = objc::block::invoke(block) {
+            let call: unsafe extern "C" fn(Id) = std::mem::transmute(invoke);
+            darwin::call_as_darwin!(call(block));
+        }
+    }
+}
+
 /// Pop the innermost transaction and run its completion block.
 ///
 /// FIXME (ACCURACY): Core Animation runs a completion block once the
 /// animations added inside its transaction finish; this runs it at commit.
 fn commit_innermost() {
-    let Some(done) = STACK.with(|stack| stack.borrow_mut().pop()) else {
-        return;
-    };
-    let Some(block) = done.completion else {
-        return;
-    };
-    // SAFETY: a `void (^)(void)` copied by `+setCompletionBlock:`, whose
-    // `invoke` takes the block alone.
-    unsafe {
-        if let Some(invoke) = objc::block::invoke(block) {
-            let f: unsafe extern "C" fn(Id) = std::mem::transmute(invoke);
-            f(block);
+    let (depth, root_committing) = STACK.with(|stack| {
+        let stack = stack.borrow();
+        (
+            stack.len(),
+            stack
+                .first()
+                .is_some_and(|root| root.commit_phase.is_some()),
+        )
+    });
+    let done = match depth {
+        0 => return,
+        1 if root_committing => return,
+        1 => {
+            for (position, phase) in COMMIT_PHASES.into_iter().enumerate() {
+                let handlers = STACK.with(|stack| {
+                    let mut stack = stack.borrow_mut();
+                    let root = &mut stack[0];
+                    root.commit_phase = Some(position);
+                    std::mem::take(&mut root.handlers[phase])
+                });
+                // QuartzCore prepends new blocks to the phase's handler list.
+                for handler in handlers.into_iter().rev() {
+                    invoke(handler.0);
+                }
+            }
+            Some(STACK.with(|stack| stack.borrow_mut().remove(0)))
         }
+        _ => STACK.with(|stack| stack.borrow_mut().pop()),
+    };
+    if let Some(block) = done.and_then(|transaction| transaction.completion) {
+        invoke(block);
+        objc::block::release(block);
     }
-    objc::block::release(block);
 }
 
 unsafe extern "C" fn commit(_class: Id, _sel: Sel) {
     commit_innermost();
 }
 
-/// `+flush`: commit the implicit transaction, unless an explicit one is open.
-///
-/// FIXME (ACCURACY): Core Animation also commits the implicit transaction at
-/// the end of the run loop's pass; here only `+flush` does.
-unsafe extern "C" fn flush(_class: Id, _sel: Sel) {
+fn commit_implicit() {
     let only_implicit = STACK.with(|stack| {
         let stack = stack.borrow();
         stack.len() == 1 && stack[0].implicit
@@ -98,6 +143,65 @@ unsafe extern "C" fn flush(_class: Id, _sel: Sel) {
     if only_implicit {
         commit_innermost();
     }
+}
+
+unsafe extern "C" fn flush(_class: Id, _sel: Sel) {
+    commit_implicit();
+}
+
+unsafe extern "C" fn commit_observer(_observer: CFTypeRef, _activity: u64, _info: *mut c_void) {
+    commit_implicit();
+}
+
+unsafe extern "C" fn add_commit_handler(_class: Id, _sel: Sel, block: Id, phase: i32) -> u8 {
+    // FIXME (ACCURACY): Apple's invalid-phase exception and late-phase
+    // deferral are outside the modeled transaction phases.
+    let Some(position) = COMMIT_PHASES
+        .iter()
+        .position(|&value| value as i32 == phase)
+    else {
+        return 0;
+    };
+    if block.is_null()
+        || STACK.with(|stack| {
+            stack
+                .borrow()
+                .first()
+                .and_then(|root| root.commit_phase)
+                .is_some_and(|active| active >= position)
+        })
+    {
+        return 0;
+    }
+    let block = objc::block::copy(block);
+    if block.is_null() {
+        return 0;
+    }
+    with_current(|_| {});
+    STACK.with(|stack| {
+        stack.borrow_mut()[0].handlers[phase as usize].push(CommitHandler(block));
+    });
+    let run_loop = runloop::current();
+    COMMIT_OBSERVER.with(|slot| {
+        let observer = slot.get_or_init(|| {
+            let observer = runloop::new_observer(
+                runloop::activity::BEFORE_WAITING | runloop::activity::EXIT,
+                true,
+                COMMIT_OBSERVER_ORDER,
+                Some(commit_observer),
+                0,
+            );
+            run_loop.add_observer(&observer, runloop::COMMON_MODES);
+            observer
+        });
+        if let Some(mode) = run_loop
+            .current_mode()
+            .filter(|mode| mode != runloop::DEFAULT_MODE)
+        {
+            run_loop.add_observer(observer, &mode);
+        }
+    });
+    1
 }
 
 unsafe extern "C" fn disable_actions(_class: Id, _sel: Sel) -> u8 {
@@ -135,6 +239,7 @@ pub(crate) fn install() {
         "setDisableActions:" => set_disable_actions, c"v20@0:8c16";
         "animationDuration" => animation_duration, c"d16@0:8";
         "setAnimationDuration:" => set_animation_duration, c"v24@0:8d16";
+        "addCommitHandler:forPhase:" => add_commit_handler, c"c28@0:8@?16i24";
         "setCompletionBlock:" => set_completion_block, c"v24@0:8@?16";
     });
 }

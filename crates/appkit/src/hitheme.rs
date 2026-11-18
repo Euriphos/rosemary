@@ -450,11 +450,11 @@ pub unsafe extern "C" fn HIThemeDrawTrack(
             aqua::slider(&p, r, horizontal, size, fraction, look);
         }
         // Determinate bars, and the relevance bar, which fills the same way.
-        3 | 5 => aqua::progress_bar(&p, r, horizontal, Some(fraction), Small),
-        7 => aqua::progress_bar(&p, r, horizontal, Some(fraction), Regular),
-        14 => aqua::progress_bar(&p, r, horizontal, Some(fraction), Mini),
-        4 | 15 => aqua::progress_bar(&p, r, horizontal, None, Small),
-        8 => aqua::progress_bar(&p, r, horizontal, None, Regular),
+        3 | 5 => aqua::progress_bar(&p, r, horizontal, Some(fraction), None, Small),
+        7 => aqua::progress_bar(&p, r, horizontal, Some(fraction), None, Regular),
+        14 => aqua::progress_bar(&p, r, horizontal, Some(fraction), None, Mini),
+        4 | 15 => aqua::progress_bar(&p, r, horizontal, None, None, Small),
+        8 => aqua::progress_bar(&p, r, horizontal, None, None, Regular),
         _ => return PARAM_ERR,
     }
     NO_ERR
