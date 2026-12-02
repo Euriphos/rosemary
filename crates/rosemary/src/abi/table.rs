@@ -1572,6 +1572,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // An `IOPMAssertionID` is a `uint32_t`; the timeout in the middle of the
     // creation call is a `CFTimeInterval`, a `double`, and it is the only
     // floating-point argument in IOKit's whole surface here.
+    sig!("IOPMAssertionCreate", I32, P, U32, P),
+    sig!("IOPMAssertionCreateWithName", I32, P, U32, P, P),
     sig!(
         "IOPMAssertionCreateWithDescription",
         I32,

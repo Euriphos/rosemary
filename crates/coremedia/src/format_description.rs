@@ -32,7 +32,6 @@ const INCOMPATIBLE: i32 = -12716;
 const SUCCESS: i32 = 0;
 
 /// `kCFPropertyListImmutable`.
-const IMMUTABLE: u64 = 0;
 
 const VIDEO: u32 = u32::from_be_bytes(*b"vide");
 const AVC1: u32 = u32::from_be_bytes(*b"avc1");
@@ -194,6 +193,78 @@ fn integer(value: i64) -> CFTypeRef {
 fn retained(object: CFTypeRef) -> CFTypeRef {
     // SAFETY: a live constant; the caller's pairs consume one reference each.
     unsafe { corefoundation::api::CFRetain(object) }
+}
+
+/// `CGRect`, whose four `CGFloat`s are returned through an ABI shim when the
+/// x86 guest is translated on an AArch64 host.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// A copied, immutable property-list extensions dictionary, or null when none
+/// was supplied. `None` distinguishes an invalid property list from no list.
+///
+/// # Safety
+///
+/// `extensions` is null or a live CF object.
+unsafe fn copy_extensions(extensions: CFTypeRef) -> Option<CFTypeRef> {
+    if extensions.is_null() {
+        return Some(std::ptr::null());
+    }
+    // SAFETY: the caller's obligation. CoreMedia asks CoreFoundation for the
+    // immutable deep copy, exactly as FigDerivedFormatDescriptionCreate does.
+    let copy = unsafe {
+        corefoundation::propertylist::CFPropertyListCreateDeepCopy(std::ptr::null(), extensions, 0)
+    };
+    (!copy.is_null()).then_some(copy)
+}
+
+/// `OSStatus CMVideoFormatDescriptionCreate(CFAllocatorRef allocator,
+/// CMVideoCodecType codecType, int32_t width, int32_t height,
+/// CFDictionaryRef extensions, CMVideoFormatDescriptionRef *out)`.
+///
+/// # Safety
+///
+/// `extensions` is null or a live CF object, and `out` is null or writable.
+pub unsafe extern "C" fn CMVideoFormatDescriptionCreate(
+    _allocator: CFAllocatorRef,
+    codec: u32,
+    width: i32,
+    height: i32,
+    extensions: CFTypeRef,
+    out: *mut CFTypeRef,
+) -> i32 {
+    if out.is_null() {
+        return INVALID_PARAMETER;
+    }
+    // Apple clears a valid output on every failure path.
+    unsafe { *out = std::ptr::null() };
+    if codec == 0 {
+        return INVALID_PARAMETER;
+    }
+    // SAFETY: the caller's extension-object obligation.
+    let Some(extensions) = (unsafe { copy_extensions(extensions) }) else {
+        return INVALID_PARAMETER;
+    };
+    let (parameter_sets, nal_length) = match codec {
+        AVC1 => avcc_sets(extensions).unwrap_or_default(),
+        _ => Default::default(),
+    };
+    let state = State {
+        media_type: VIDEO,
+        subtype: codec,
+        dimensions: Dimensions { width, height },
+        extensions,
+        parameter_sets,
+        nal_length: nal_length.into(),
+    };
+    // SAFETY: the caller's obligation.
+    unsafe { publish(state, out) }
 }
 
 /// CoreMedia's names for the H.264 VUI code points (H.264 tables E-3 to E-5)
@@ -399,57 +470,6 @@ fn avcc_sets(extensions: CFTypeRef) -> Option<(Vec<Vec<u8>>, u8)> {
     h264::parse_avcc(record)
 }
 
-/// `OSStatus CMVideoFormatDescriptionCreate(CFAllocatorRef allocator,
-/// CMVideoCodecType codecType, int32_t width, int32_t height, CFDictionaryRef
-/// extensions, CMVideoFormatDescriptionRef *formatDescriptionOut)`
-///
-/// The extensions are deep-copied, so anything in them that is not a property
-/// list type fails the call.
-///
-/// # Safety
-///
-/// `out` is writable, and `extensions` is null or a CF object.
-pub unsafe extern "C" fn CMVideoFormatDescriptionCreate(
-    _allocator: CFAllocatorRef,
-    codec: u32,
-    width: i32,
-    height: i32,
-    extensions: CFTypeRef,
-    out: *mut CFTypeRef,
-) -> i32 {
-    if out.is_null() {
-        return INVALID_PARAMETER;
-    }
-    let copy = match extensions.is_null() {
-        true => std::ptr::null(),
-        // SAFETY: the caller's obligation.
-        false => match unsafe {
-            corefoundation::propertylist::CFPropertyListCreateDeepCopy(
-                std::ptr::null(),
-                extensions,
-                IMMUTABLE as usize,
-            )
-        } {
-            copy if copy.is_null() => return INVALID_PARAMETER,
-            copy => copy,
-        },
-    };
-    let (parameter_sets, nal_length) = match codec {
-        AVC1 => avcc_sets(copy).unwrap_or_default(),
-        _ => Default::default(),
-    };
-    let state = State {
-        media_type: VIDEO,
-        subtype: codec,
-        dimensions: Dimensions { width, height },
-        extensions: copy,
-        parameter_sets,
-        nal_length: nal_length.into(),
-    };
-    // SAFETY: the caller's obligation.
-    unsafe { publish(state, out) }
-}
-
 /// `OSStatus CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
 /// CMFormatDescriptionRef videoDesc, size_t parameterSetIndex, const uint8_t
 /// **parameterSetPointerOut, size_t *parameterSetSizeOut, size_t
@@ -540,13 +560,28 @@ pub unsafe extern "C" fn CMFormatDescriptionEqual(a: CFTypeRef, b: CFTypeRef) ->
     let (Some(a), Some(b)) = (state(a), state(b)) else {
         return 0;
     };
-    // By value: two descriptions made alike hold two equal dictionaries.
-    // SAFETY: each is null or a property list the description copied or built.
-    let extensions = |s: &State| unsafe { corefoundation::propertylist::value_of(s.extensions) };
+    let extensions_equal = if a.extensions == b.extensions {
+        true
+    } else if a.extensions.is_null() || b.extensions.is_null() {
+        false
+    } else {
+        // Every constructor validates and deep-copies a property list. Compare
+        // its value rather than object identity, as CoreMedia's dictionary
+        // comparator does.
+        unsafe {
+            match (
+                corefoundation::propertylist::value_of(a.extensions),
+                corefoundation::propertylist::value_of(b.extensions),
+            ) {
+                (Some(a), Some(b)) => a == b,
+                _ => false,
+            }
+        }
+    };
     let same = a.media_type == b.media_type
         && a.subtype == b.subtype
         && a.dimensions == b.dimensions
-        && extensions(a) == extensions(b);
+        && extensions_equal;
     same as u8
 }
 
@@ -558,12 +593,79 @@ pub unsafe extern "C" fn CMVideoFormatDescriptionGetDimensions(
         .map_or(Dimensions::default(), |s| s.dimensions)
 }
 
+/// Read one clean-aperture `CGFloat`. A missing key, a value of another CF
+/// type, or a conversion failure leaves the zero Apple initializes it to.
+///
+/// # Safety
+///
+/// `dictionary` is a live CF dictionary.
+unsafe fn clean_aperture_number(dictionary: CFTypeRef, name: &str) -> f64 {
+    let object = unsafe { corefoundation::api::CFDictionaryGetValue(dictionary, key(name)) };
+    if object.is_null()
+        || unsafe { corefoundation::api::CFGetTypeID(object) }
+            != unsafe { corefoundation::api::CFNumberGetTypeID() }
+    {
+        return 0.0;
+    }
+    let mut value = 0.0f64;
+    // Apple ignores the Boolean result and uses the converted value.
+    unsafe {
+        corefoundation::api::CFNumberGetValue(object, number_type::CGFLOAT, (&raw mut value).cast())
+    };
+    value
+}
+
+/// `CGRect CMVideoFormatDescriptionGetCleanAperture(
+/// CMVideoFormatDescriptionRef, Boolean originIsAtTopLeft)`.
+pub unsafe extern "C" fn CMVideoFormatDescriptionGetCleanAperture(
+    description: CFTypeRef,
+    origin_is_at_top_left: u8,
+) -> Rect {
+    let dimensions = unsafe { CMVideoFormatDescriptionGetDimensions(description) };
+    let mut aperture = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: f64::from(dimensions.width),
+        height: f64::from(dimensions.height),
+    };
+    let dictionary =
+        unsafe { CMFormatDescriptionGetExtension(description, key("CVCleanAperture")) };
+    if dictionary.is_null()
+        || unsafe { corefoundation::api::CFGetTypeID(dictionary) }
+            != unsafe { corefoundation::api::CFDictionaryGetTypeID() }
+    {
+        return aperture;
+    }
+    let width = unsafe { clean_aperture_number(dictionary, "Width") };
+    let height = unsafe { clean_aperture_number(dictionary, "Height") };
+    let horizontal = unsafe { clean_aperture_number(dictionary, "HorizontalOffset") };
+    let vertical = unsafe { clean_aperture_number(dictionary, "VerticalOffset") };
+    if !(width > 0.0 && width <= aperture.width && height > 0.0 && height <= aperture.height) {
+        return aperture;
+    }
+    let x = (aperture.width - width) * 0.5;
+    let y = (aperture.height - height) * 0.5;
+    if !(horizontal.abs() <= x && vertical.abs() <= y) {
+        return aperture;
+    }
+    aperture.x = x + horizontal;
+    aperture.y = y + if origin_is_at_top_left != 0 {
+        vertical
+    } else {
+        -vertical
+    };
+    aperture.width = width;
+    aperture.height = height;
+    aperture
+}
+
 exports::exports! {
     functions {
         "CMVideoFormatDescriptionCreate" => CMVideoFormatDescriptionCreate,
         "CMVideoFormatDescriptionCreateFromH264ParameterSets" => CMVideoFormatDescriptionCreateFromH264ParameterSets,
         "CMVideoFormatDescriptionGetH264ParameterSetAtIndex" => CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
         "CMVideoFormatDescriptionGetDimensions" => CMVideoFormatDescriptionGetDimensions,
+        "CMVideoFormatDescriptionGetCleanAperture" => CMVideoFormatDescriptionGetCleanAperture,
         "CMFormatDescriptionGetTypeID" => CMFormatDescriptionGetTypeID,
         "CMFormatDescriptionGetMediaType" => CMFormatDescriptionGetMediaType,
         "CMFormatDescriptionGetMediaSubType" => CMFormatDescriptionGetMediaSubType,
@@ -602,6 +704,63 @@ mod tests {
         unsafe { CMFormatDescriptionGetExtension(description, key(name)) }
     }
 
+    fn create_video(
+        codec: u32,
+        width: i32,
+        height: i32,
+        extensions: CFTypeRef,
+    ) -> Result<CFTypeRef, i32> {
+        let mut out = std::ptr::null();
+        let status = unsafe {
+            CMVideoFormatDescriptionCreate(
+                std::ptr::null(),
+                codec,
+                width,
+                height,
+                extensions,
+                &mut out,
+            )
+        };
+        match status {
+            SUCCESS => Ok(out),
+            status => Err(status),
+        }
+    }
+
+    fn clean_extensions(
+        width: CFTypeRef,
+        height: CFTypeRef,
+        horizontal: CFTypeRef,
+        vertical: CFTypeRef,
+    ) -> (CFTypeRef, CFTypeRef) {
+        let values = [
+            (key("Width"), width),
+            (key("Height"), height),
+            (key("HorizontalOffset"), horizontal),
+            (key("VerticalOffset"), vertical),
+        ];
+        let aperture = collections::new_dictionary(
+            &values,
+            Policy::from_key_callbacks(),
+            Policy::from_type_callbacks(),
+            true,
+        );
+        for (_, value) in values {
+            unsafe { corefoundation::api::CFRelease(value) };
+        }
+        let extensions = collections::new_dictionary(
+            &[(key("CVCleanAperture"), aperture)],
+            Policy::from_key_callbacks(),
+            Policy::from_type_callbacks(),
+            false,
+        );
+        (extensions, aperture)
+    }
+
+    fn real(value: f64) -> CFTypeRef {
+        collections::new_number(Number::Float(value))
+    }
+
     #[test]
     fn describes_h264_video_by_its_cropped_size() {
         let d = create(&[SPS_1080P_HIGH, PPS_1080P_HIGH], 4).expect("creates");
@@ -620,6 +779,181 @@ mod tests {
                 }
             );
             corefoundation::api::CFRelease(d);
+        }
+    }
+
+    #[test]
+    fn creates_generic_video_and_clears_the_output_on_invalid_input() {
+        let description = create_video(AVC1, 320, 240, std::ptr::null()).expect("creates");
+        unsafe {
+            assert_eq!(CMFormatDescriptionGetMediaType(description), VIDEO);
+            assert_eq!(CMFormatDescriptionGetMediaSubType(description), AVC1);
+            assert_eq!(
+                CMVideoFormatDescriptionGetDimensions(description),
+                Dimensions {
+                    width: 320,
+                    height: 240,
+                }
+            );
+            assert!(CMFormatDescriptionGetExtensions(description).is_null());
+            corefoundation::api::CFRelease(description);
+
+            let mut out = 1usize as CFTypeRef;
+            assert_eq!(
+                CMVideoFormatDescriptionCreate(
+                    std::ptr::null(),
+                    0,
+                    1,
+                    1,
+                    std::ptr::null(),
+                    &mut out,
+                ),
+                INVALID_PARAMETER
+            );
+            assert!(out.is_null());
+            assert_eq!(
+                CMVideoFormatDescriptionCreate(
+                    std::ptr::null(),
+                    AVC1,
+                    1,
+                    1,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                ),
+                INVALID_PARAMETER
+            );
+        }
+    }
+
+    #[test]
+    fn generic_video_deep_copies_its_extensions() {
+        let (extensions, aperture) =
+            clean_extensions(real(600.0), real(400.0), real(10.0), real(20.0));
+        let description = create_video(AVC1, 640, 480, extensions).expect("creates");
+        let replacement = real(100.0);
+        unsafe {
+            corefoundation::api::CFDictionarySetValue(aperture, key("Width"), replacement);
+            corefoundation::api::CFRelease(replacement);
+            assert_eq!(
+                CMVideoFormatDescriptionGetCleanAperture(description, 1),
+                Rect {
+                    x: 30.0,
+                    y: 60.0,
+                    width: 600.0,
+                    height: 400.0,
+                }
+            );
+            for object in [extensions, aperture, description] {
+                corefoundation::api::CFRelease(object);
+            }
+        }
+    }
+
+    #[test]
+    fn clean_aperture_matches_both_origin_conventions_and_rejects_bad_geometry() {
+        let (extensions, aperture) =
+            clean_extensions(real(600.0), real(400.0), real(10.0), real(20.0));
+        let description = create_video(AVC1, 640, 480, extensions).expect("creates");
+        unsafe {
+            assert_eq!(
+                CMVideoFormatDescriptionGetCleanAperture(description, 1),
+                Rect {
+                    x: 30.0,
+                    y: 60.0,
+                    width: 600.0,
+                    height: 400.0,
+                }
+            );
+            assert_eq!(
+                CMVideoFormatDescriptionGetCleanAperture(description, 0),
+                Rect {
+                    x: 30.0,
+                    y: 20.0,
+                    width: 600.0,
+                    height: 400.0,
+                }
+            );
+            for object in [extensions, aperture, description] {
+                corefoundation::api::CFRelease(object);
+            }
+        }
+
+        for (horizontal, vertical) in [(21.0, 0.0), (f64::NAN, 0.0), (0.0, f64::NAN)] {
+            let (extensions, aperture) =
+                clean_extensions(real(600.0), real(400.0), real(horizontal), real(vertical));
+            let description = create_video(AVC1, 640, 480, extensions).expect("creates");
+            unsafe {
+                assert_eq!(
+                    CMVideoFormatDescriptionGetCleanAperture(description, 1),
+                    Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 640.0,
+                        height: 480.0,
+                    }
+                );
+                for object in [extensions, aperture, description] {
+                    corefoundation::api::CFRelease(object);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clean_aperture_requires_numbers_not_booleans() {
+        let (extensions, aperture) = clean_extensions(
+            retained(collections::boolean(true)),
+            real(400.0),
+            real(0.0),
+            real(0.0),
+        );
+        let description = create_video(AVC1, 640, 480, extensions).expect("creates");
+        unsafe {
+            assert_eq!(
+                CMVideoFormatDescriptionGetCleanAperture(description, 1),
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 640.0,
+                    height: 480.0,
+                }
+            );
+            for object in [extensions, aperture, description] {
+                corefoundation::api::CFRelease(object);
+            }
+        }
+    }
+
+    #[test]
+    fn generic_video_equality_includes_dimensions_and_extensions() {
+        let (extensions_a, aperture_a) =
+            clean_extensions(real(600.0), real(400.0), real(0.0), real(0.0));
+        let (extensions_b, aperture_b) =
+            clean_extensions(real(600.0), real(400.0), real(0.0), real(0.0));
+        let (extensions_c, aperture_c) =
+            clean_extensions(real(500.0), real(400.0), real(0.0), real(0.0));
+        let a = create_video(AVC1, 640, 480, extensions_a).unwrap();
+        let b = create_video(AVC1, 640, 480, extensions_b).unwrap();
+        let different_size = create_video(AVC1, 641, 480, extensions_b).unwrap();
+        let different_extensions = create_video(AVC1, 640, 480, extensions_c).unwrap();
+        unsafe {
+            assert_eq!(CMFormatDescriptionEqual(a, b), 1);
+            assert_eq!(CMFormatDescriptionEqual(a, different_size), 0);
+            assert_eq!(CMFormatDescriptionEqual(a, different_extensions), 0);
+            for object in [
+                extensions_a,
+                aperture_a,
+                extensions_b,
+                aperture_b,
+                extensions_c,
+                aperture_c,
+                a,
+                b,
+                different_size,
+                different_extensions,
+            ] {
+                corefoundation::api::CFRelease(object);
+            }
         }
     }
 

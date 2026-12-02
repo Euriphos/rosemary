@@ -57,19 +57,51 @@ pub unsafe extern "C" fn IOPSNotificationCreateRunLoopSource(
     std::ptr::null_mut()
 }
 
-/// Where the assertion ids come from. Zero is `kIOPMNullAssertionID`.
-static NEXT_ASSERTION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+/// `kIOReturnBadArgument` (`0xe000_02c2`).
+const BAD_ARGUMENT: i32 = -536_870_206;
+/// `kIOReturnUnsupported` (`0xe000_02c7`).
+const UNSUPPORTED: i32 = -536_870_201;
+
+fn request_assertion(assertion: *mut u32) -> i32 {
+    // SAFETY: the caller supplied this output and validation rejected null.
+    unsafe { assertion.write(0) };
+    // FIXME (ACCURACY): the builtin power service cannot enforce host assertions.
+    UNSUPPORTED
+}
+
+/// `IOReturn IOPMAssertionCreateWithName(CFStringRef AssertionType,
+/// IOPMAssertionLevel AssertionLevel, CFStringRef AssertionName,
+/// IOPMAssertionID *AssertionID)`.
+pub unsafe extern "C" fn IOPMAssertionCreateWithName(
+    assertion_type: CFTypeRef,
+    _level: u32,
+    assertion_name: CFTypeRef,
+    assertion: *mut u32,
+) -> i32 {
+    if assertion_type.is_null() || assertion_name.is_null() || assertion.is_null() {
+        return BAD_ARGUMENT;
+    }
+    request_assertion(assertion)
+}
+
+/// `IOReturn IOPMAssertionCreate(CFStringRef AssertionType,
+/// IOPMAssertionLevel AssertionLevel, IOPMAssertionID *AssertionID)`.
+pub unsafe extern "C" fn IOPMAssertionCreate(
+    assertion_type: CFTypeRef,
+    _level: u32,
+    assertion: *mut u32,
+) -> i32 {
+    if assertion_type.is_null() || assertion.is_null() {
+        return BAD_ARGUMENT;
+    }
+    request_assertion(assertion)
+}
 
 /// `IOReturn IOPMAssertionCreateWithDescription(type, name, details, reason,
 /// bundle, timeout, timeoutAction, IOPMAssertionID *)`.
-///
-/// Granted and not enforced: a guest asks to keep the display awake while it runs,
-/// and a refusal would only make it report an error for something this host's
-/// idle policy does not let it do anything about. Each id is distinct, so a
-/// release names what it created.
 pub unsafe extern "C" fn IOPMAssertionCreateWithDescription(
-    _kind: CFTypeRef,
-    _name: CFTypeRef,
+    kind: CFTypeRef,
+    name: CFTypeRef,
     _details: CFTypeRef,
     _reason: CFTypeRef,
     _bundle: CFTypeRef,
@@ -77,21 +109,25 @@ pub unsafe extern "C" fn IOPMAssertionCreateWithDescription(
     _timeout_action: CFTypeRef,
     assertion: *mut u32,
 ) -> i32 {
-    if !assertion.is_null() {
-        let id = NEXT_ASSERTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // SAFETY: an out parameter the caller sized.
-        unsafe { assertion.write(id) };
+    if kind.is_null() || name.is_null() || assertion.is_null() {
+        return BAD_ARGUMENT;
     }
-    0
+    request_assertion(assertion)
 }
 
 /// `IOReturn IOPMAssertionRelease(IOPMAssertionID)`.
-pub unsafe extern "C" fn IOPMAssertionRelease(_assertion: u32) -> i32 {
-    0
+pub unsafe extern "C" fn IOPMAssertionRelease(assertion: u32) -> i32 {
+    if assertion == 0 {
+        BAD_ARGUMENT
+    } else {
+        UNSUPPORTED
+    }
 }
 
 exports::exports! {
     functions {
+        "IOPMAssertionCreate" => IOPMAssertionCreate,
+        "IOPMAssertionCreateWithName" => IOPMAssertionCreateWithName,
         "IOPMAssertionCreateWithDescription" => IOPMAssertionCreateWithDescription,
         "IOPMAssertionRelease" => IOPMAssertionRelease,
         "IOPSCopyPowerSourcesInfo" => IOPSCopyPowerSourcesInfo,
@@ -99,5 +135,42 @@ exports::exports! {
         "IOPSGetPowerSourceDescription" => IOPSGetPowerSourceDescription,
         "IOPSCopyExternalPowerAdapterDetails" => IOPSCopyExternalPowerAdapterDetails,
         "IOPSNotificationCreateRunLoopSource" => IOPSNotificationCreateRunLoopSource,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_assertions_do_not_issue_ids() {
+        corefoundation::bootstrap();
+        let kind =
+            corefoundation::base::interned_name("NoDisplaySleepAssertion") as usize as CFTypeRef;
+        let name = corefoundation::base::interned_name("Playing video") as usize as CFTypeRef;
+        let mut assertion = u32::MAX;
+
+        assert_eq!(
+            unsafe { IOPMAssertionCreateWithName(std::ptr::null(), 0xff, name, &mut assertion) },
+            BAD_ARGUMENT
+        );
+        assert_eq!(
+            unsafe { IOPMAssertionCreateWithName(kind, 0xff, std::ptr::null(), &mut assertion) },
+            BAD_ARGUMENT
+        );
+        assert_eq!(
+            unsafe { IOPMAssertionCreateWithName(kind, 0xff, name, std::ptr::null_mut()) },
+            BAD_ARGUMENT
+        );
+        assert_eq!(
+            unsafe { IOPMAssertionCreateWithName(kind, 0xff, name, &mut assertion) },
+            UNSUPPORTED
+        );
+        assert_eq!(assertion, 0);
+        assert_eq!(
+            unsafe { IOPMAssertionCreate(kind, 0xff, &mut assertion) },
+            UNSUPPORTED
+        );
+        assert_eq!(unsafe { IOPMAssertionRelease(assertion) }, BAD_ARGUMENT);
     }
 }

@@ -13,3 +13,22 @@ exports::exports! {
         compression,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn hardware_encoder_requirement_key_has_apples_text() {
+        let (_, cell) = super::data_symbols()
+            .into_iter()
+            .find(|(name, _)| {
+                name == "_kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder"
+            })
+            .expect("the key is exported");
+        let string = unsafe {
+            let value = (cell as usize as *const usize).read();
+            corefoundation::string::as_string(value as corefoundation::base::CFTypeRef)
+                .expect("a CFString")
+        };
+        assert_eq!(string.utf8(), b"RequireHardwareAcceleratedVideoEncoder");
+    }
+}
