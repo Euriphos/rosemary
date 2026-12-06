@@ -3,7 +3,10 @@ use std::os::fd::OwnedFd;
 use std::sync::{Arc, RwLock};
 
 use super::kern::*;
-use super::wire::{Address, Receiver};
+use super::wire::{self, Address, Receiver};
+
+mod limits;
+pub use limits::mach_port_set_attributes;
 
 /// `mach_port_name_t`, and the two values that are not names.
 pub type Name = u32;
@@ -18,6 +21,7 @@ pub const RIGHT_RECEIVE: u32 = 1;
 pub const RIGHT_SEND_ONCE: u32 = 2;
 pub const RIGHT_PORT_SET: u32 = 3;
 pub const RIGHT_DEAD_NAME: u32 = 4;
+pub const RIGHT_NUMBER: u32 = 6;
 
 /// `MACH_PORT_TYPE(right)`, which is `1 << (right + 16)`.
 pub const fn type_of(right: u32) -> u32 {
@@ -47,16 +51,32 @@ pub const PSET_CONTROL: Name = 0x703;
 /// not a small integer is not surprised.
 const FIRST_DYNAMIC: Name = 0x1003;
 
+/// User references occupy the low sixteen bits of an XNU IPC entry.
+const UREFS_MAX: u32 = u16::MAX as u32;
+const MACH_PORT_QLIMIT_MAX: u32 = 1024;
+
+/// A receive name may hold send references to the same port too.
+pub struct ReceiveRight {
+    receiver: Arc<Receiver>,
+    send_refs: u32,
+    claim: Option<OwnedFd>,
+}
+
+impl ReceiveRight {
+    fn new(receiver: Receiver) -> Self {
+        Self {
+            receiver: Arc::new(receiver),
+            send_refs: 0,
+            claim: None,
+        }
+    }
+}
+
 /// What a name refers to.
 pub enum Right {
     /// The receiving end. Held by `Arc` because a port set names its members and
     /// a receive in progress must keep the socket alive.
-    ///
-    /// `send_refs` are the user references of send rights to the same port,
-    /// which Mach keeps under the receive right's name.
-    /// FIXME (ACCURACY): they make no claim, so they never count as senders
-    /// for no-senders notifications.
-    Receive { port: Arc<Receiver>, send_refs: u32 },
+    Receive(ReceiveRight),
     /// A send right: the address of somebody else's receive right, and the user
     /// reference count Mach makes the caller balance.
     ///
@@ -100,10 +120,14 @@ pub enum Right {
 impl Right {
     fn type_bits(&self) -> u32 {
         match self {
-            Right::Receive { send_refs, .. } => match send_refs {
-                0 => type_of(RIGHT_RECEIVE),
-                _ => type_of(RIGHT_RECEIVE) | type_of(RIGHT_SEND),
-            },
+            Right::Receive(port) => {
+                type_of(RIGHT_RECEIVE)
+                    | if port.send_refs != 0 {
+                        type_of(RIGHT_SEND)
+                    } else {
+                        0
+                    }
+            }
             Right::Send { .. } => type_of(RIGHT_SEND),
             Right::SendOnce { .. } => type_of(RIGHT_SEND_ONCE),
             Right::Set(_) => type_of(RIGHT_PORT_SET),
@@ -121,6 +145,22 @@ impl Right {
 struct Space {
     names: HashMap<Name, Right>,
     next: Name,
+    transferring: HashMap<Name, (Address, usize)>,
+}
+
+impl Space {
+    fn fresh_name(&mut self) -> Name {
+        loop {
+            let name = self.next;
+            self.next = name.wrapping_add(4);
+            if name != MACH_PORT_DEAD
+                && !self.names.contains_key(&name)
+                && !self.transferring.contains_key(&name)
+            {
+                return name;
+            }
+        }
+    }
 }
 
 fn space() -> &'static RwLock<Space> {
@@ -137,6 +177,7 @@ fn space() -> &'static RwLock<Space> {
         RwLock::new(Space {
             names,
             next: FIRST_DYNAMIC,
+            transferring: HashMap::new(),
         })
     })
 }
@@ -149,8 +190,7 @@ fn with<R>(f: impl FnOnce(&mut Space) -> R) -> R {
 /// Put `right` in the table under a fresh name.
 pub fn insert(right: Right) -> Name {
     with(|space| {
-        let name = space.next;
-        space.next = space.next.wrapping_add(4);
+        let name = space.fresh_name();
         space.names.insert(name, right);
         name
     })
@@ -166,7 +206,7 @@ pub fn destination(name: Name) -> Result<(Address, bool), i32> {
         Some(Right::Send { address, .. }) => Ok((*address, false)),
         Some(Right::SendOnce { address }) => Ok((*address, true)),
         // A receive right is a legal destination: a task can send to itself.
-        Some(Right::Receive { port, .. }) => Ok((port.address(), false)),
+        Some(Right::Receive(port)) => Ok((port.receiver.address(), false)),
         Some(Right::Dead { .. }) => Err(MACH_SEND_INVALID_DEST),
         Some(_) => Err(MACH_SEND_INVALID_RIGHT),
         None => Err(MACH_SEND_INVALID_DEST),
@@ -177,8 +217,26 @@ pub fn destination(name: Name) -> Result<(Address, bool), i32> {
 pub fn receiver(name: Name) -> Option<Arc<Receiver>> {
     let guard = space().read().unwrap_or_else(|e| e.into_inner());
     match guard.names.get(&name) {
-        Some(Right::Receive { port, .. }) => Some(port.clone()),
+        Some(Right::Receive(port)) => Some(Arc::clone(&port.receiver)),
         _ => None,
+    }
+}
+
+/// XNU `ipc_port_translate_receive`: resolves `name` in `task` to a receive
+/// right, distinguishing `KERN_INVALID_TASK`, `KERN_INVALID_NAME`, and
+/// `KERN_INVALID_RIGHT`.
+pub fn translate_receive(task: Name, name: Name) -> Result<Arc<Receiver>, i32> {
+    if task == MACH_PORT_NULL || task != TASK_SELF {
+        return Err(KERN_INVALID_TASK);
+    }
+    if name == MACH_PORT_NULL || name == MACH_PORT_DEAD {
+        return Err(KERN_INVALID_RIGHT);
+    }
+    let guard = space().read().unwrap_or_else(|e| e.into_inner());
+    match guard.names.get(&name) {
+        Some(Right::Receive(port)) => Ok(Arc::clone(&port.receiver)),
+        Some(_) => Err(KERN_INVALID_RIGHT),
+        None => Err(KERN_INVALID_NAME),
     }
 }
 
@@ -202,51 +260,122 @@ pub fn members(name: Name) -> Option<Vec<Name>> {
 pub fn address_of(name: Name) -> Option<Address> {
     let guard = space().read().unwrap_or_else(|e| e.into_inner());
     match guard.names.get(&name) {
-        Some(Right::Receive { port, .. }) => Some(port.address()),
+        Some(Right::Receive(port)) => Some(port.receiver.address()),
         Some(Right::Send { address, .. }) | Some(Right::SendOnce { address }) => Some(*address),
         _ => None,
     }
 }
 
 /// Take a receive right out of the space so its descriptor can be sent
-/// elsewhere - `MACH_MSG_TYPE_MOVE_RECEIVE`.
-///
-/// Fails when something else still holds the port: a member of a port set, or a
-/// receive in progress on another thread. Mach would refuse the same move for
-/// the same reason, and moving it anyway would leave this process reading a
-/// socket another process now owns.
+/// elsewhere - `MACH_MSG_TYPE_MOVE_RECEIVE`. Outstanding waiters retain a
+/// revoked transport handle and wake with `MACH_RCV_PORT_CHANGED`.
 pub fn move_receive(name: Name) -> Result<Receiver, i32> {
-    // The send rights under the same name stay behind, as a plain send right
-    // that now has to claim the port like any other sender's.
-    let taken = with(|space| match space.names.remove(&name) {
-        Some(Right::Receive { port, send_refs }) => {
-            if send_refs > 0 {
-                let left = Right::Send {
-                    address: port.address(),
-                    refs: send_refs,
-                    claim: super::wire::claim(port.address()),
-                };
-                space.names.insert(name, left);
+    transfer_receive(name, |_| Ok(())).map(|(_, receiver, _)| {
+        receiver.reset_receive_state();
+        receiver
+    })
+}
+
+pub(crate) struct ReceiveTransfer {
+    name: Name,
+    memberships: Vec<Name>,
+}
+
+impl Drop for ReceiveTransfer {
+    fn drop(&mut self) {
+        with(|space| {
+            if let Some((_, pending)) = space.transferring.get_mut(&self.name) {
+                *pending -= 1;
+                if *pending == 0 {
+                    space.transferring.remove(&self.name);
+                }
             }
-            Some((port, send_refs))
-        }
-        Some(other) => {
-            space.names.insert(name, other);
-            None
-        }
-        None => None,
-    });
-    let Some((port, send_refs)) = taken else {
-        return Err(MACH_SEND_INVALID_RIGHT);
-    };
-    match Arc::try_unwrap(port) {
-        Ok(port) => Ok(port),
-        Err(port) => {
-            // Put it back: the caller still holds the right it asked to move.
-            with(|space| space.names.insert(name, Right::Receive { port, send_refs }));
-            Err(MACH_SEND_INVALID_RIGHT)
-        }
+        });
     }
+}
+
+pub(crate) fn take_receive_for_message(
+    name: Name,
+) -> Result<(Address, wire::Moved, ReceiveTransfer), i32> {
+    transfer_receive(name, |receiver| {
+        let address = receiver.address();
+        receiver
+            .take_parts()
+            .map(|parts| (address, parts))
+            .map_err(|_| MACH_SEND_NO_BUFFER)
+    })
+    .map(|((address, parts), _receiver, transfer)| (address, parts, transfer))
+}
+
+/// Keep the name and port-set membership valid if packaging fails.
+fn transfer_receive<T>(
+    name: Name,
+    finish: impl FnOnce(&mut Receiver) -> Result<T, i32>,
+) -> Result<(T, Receiver, ReceiveTransfer), i32> {
+    with(|space| {
+        if !matches!(space.names.get(&name), Some(Right::Receive(_))) {
+            return Err(MACH_SEND_INVALID_RIGHT);
+        }
+        let Some(Right::Receive(port)) = space.names.remove(&name) else {
+            unreachable!()
+        };
+        let ReceiveRight {
+            receiver,
+            send_refs,
+            claim,
+        } = port;
+        match receiver.transfer() {
+            Ok(mut moved) => {
+                let address = moved.address();
+                let result = match finish(&mut moved) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        space.names.insert(
+                            name,
+                            Right::Receive(ReceiveRight {
+                                receiver: Arc::new(moved),
+                                send_refs,
+                                claim,
+                            }),
+                        );
+                        return Err(error);
+                    }
+                };
+                if send_refs != 0 {
+                    space.names.insert(
+                        name,
+                        Right::Send {
+                            address,
+                            refs: send_refs,
+                            claim,
+                        },
+                    );
+                }
+                let mut memberships = Vec::new();
+                for (set, right) in &mut space.names {
+                    if let Right::Set(members) = right
+                        && members.contains(&name)
+                    {
+                        members.retain(|member| *member != name);
+                        memberships.push(*set);
+                    }
+                }
+                space.transferring.entry(name).or_insert((address, 0)).1 += 1;
+                Ok((result, moved, ReceiveTransfer { name, memberships }))
+            }
+            Err(_) => {
+                space.names.insert(
+                    name,
+                    Right::Receive(ReceiveRight {
+                        receiver,
+                        send_refs,
+                        claim,
+                    }),
+                );
+                Err(MACH_SEND_INVALID_RIGHT)
+            }
+        }
+    })
 }
 
 /// Add a send right for `address`, reusing an existing name for the same port.
@@ -265,6 +394,15 @@ pub fn insert_send(address: Address) -> Name {
 pub fn insert_send_with(address: Address, carried: Option<OwnedFd>) -> Name {
     with(|space| {
         for (name, right) in space.names.iter_mut() {
+            if let Right::Receive(port) = right
+                && port.receiver.address() == address
+            {
+                port.send_refs = port.send_refs.saturating_add(1).min(UREFS_MAX);
+                if port.claim.is_none() {
+                    port.claim = carried.or_else(|| super::wire::claim(address));
+                }
+                return *name;
+            }
             if let Right::Send {
                 address: existing,
                 refs,
@@ -272,7 +410,7 @@ pub fn insert_send_with(address: Address, carried: Option<OwnedFd>) -> Name {
             } = right
                 && *existing == address
             {
-                *refs = refs.saturating_add(1);
+                *refs = refs.saturating_add(1).min(UREFS_MAX);
                 if claim.is_none() {
                     *claim = carried;
                 }
@@ -280,8 +418,11 @@ pub fn insert_send_with(address: Address, carried: Option<OwnedFd>) -> Name {
             }
         }
         let claim = carried.or_else(|| super::wire::claim(address));
-        let name = space.next;
-        space.next = space.next.wrapping_add(4);
+        let pending = space
+            .transferring
+            .iter()
+            .find_map(|(&name, &(held, _))| (held == address).then_some(name));
+        let name = pending.unwrap_or_else(|| space.fresh_name());
         space.names.insert(
             name,
             Right::Send {
@@ -317,8 +458,7 @@ pub fn insert_task(pid: i32, image: u64) -> Name {
                 return *name;
             }
         }
-        let name = space.next;
-        space.next = space.next.wrapping_add(4);
+        let name = space.fresh_name();
         space.names.insert(
             name,
             Right::Task {
@@ -413,8 +553,7 @@ fn thread_name(pid: i32, tid: i32, add_reference: bool) -> Name {
                 return *name;
             }
         }
-        let name = space.next;
-        space.next = space.next.wrapping_add(4);
+        let name = space.fresh_name();
         space
             .names
             .insert(name, Right::Thread { pid, tid, refs: 1 });
@@ -469,12 +608,75 @@ pub fn insert_send_once(address: Address) -> Name {
     insert(Right::SendOnce { address })
 }
 
+pub(crate) fn insert_memory(entry: Arc<super::entry::Entry>) -> Result<Name, i32> {
+    with(|space| {
+        for (&name, right) in &mut space.names {
+            if let Right::Memory {
+                entry: existing,
+                refs,
+            } = right
+                && existing.identity == entry.identity
+            {
+                if !existing.same_capability(&entry) {
+                    return Err(MACH_RCV_BODY_ERROR);
+                }
+                if *refs < UREFS_MAX {
+                    *refs += 1;
+                }
+                return Ok(name);
+            }
+        }
+        let name = space.fresh_name();
+        space.names.insert(name, Right::Memory { entry, refs: 1 });
+        Ok(name)
+    })
+}
+
 /// Add a receive right this process has just acquired.
 pub fn insert_receive(port: Receiver) -> Name {
-    insert(Right::Receive {
-        port: Arc::new(port),
-        send_refs: 0,
+    with(|space| {
+        let existing = space.names.iter().find_map(|(name, right)| match right {
+            Right::Send { address, .. } if *address == port.address() => Some(*name),
+            _ => None,
+        });
+        let mut receive = ReceiveRight::new(port);
+        let name = existing.unwrap_or_else(|| space.fresh_name());
+        if let Some(Right::Send { refs, claim, .. }) = space.names.remove(&name) {
+            receive.send_refs = refs;
+            receive.claim = claim;
+        }
+        space.names.insert(name, Right::Receive(receive));
+        name
     })
+}
+
+/// Restore a receive right after its attempted message transfer failed.
+pub(crate) fn restore_receive(transfer: ReceiveTransfer, port: Receiver) {
+    with(|space| {
+        let name = transfer.name;
+        let mut receive = ReceiveRight::new(port);
+        match space.names.remove(&name) {
+            Some(Right::Send {
+                address,
+                refs,
+                claim,
+            }) if address == receive.receiver.address() => {
+                receive.send_refs = refs;
+                receive.claim = claim;
+            }
+            None => {}
+            Some(other) => {
+                space.names.insert(name, other);
+                panic!("pending receive name was reused");
+            }
+        }
+        space.names.insert(name, Right::Receive(receive));
+        for set in &transfer.memberships {
+            if let Some(Right::Set(members)) = space.names.get_mut(set) {
+                members.push(name);
+            }
+        }
+    });
 }
 
 /// Drop one user reference to `name`, removing it when the last one goes.
@@ -486,11 +688,23 @@ fn release(space: &mut Space, name: Name) -> i32 {
         return KERN_INVALID_NAME;
     };
     match right {
+        Right::Receive(port) if port.send_refs != 0 => {
+            if port.send_refs != UREFS_MAX {
+                port.send_refs -= 1;
+                if port.send_refs == 0 {
+                    port.claim = None;
+                }
+            }
+            KERN_SUCCESS
+        }
         Right::Send { refs, .. }
         | Right::Dead { refs }
         | Right::Task { refs, .. }
         | Right::Thread { refs, .. }
         | Right::Memory { refs, .. } => {
+            if *refs == UREFS_MAX {
+                return KERN_SUCCESS;
+            }
             *refs -= 1;
             if *refs == 0 {
                 space.names.remove(&name);
@@ -501,29 +715,32 @@ fn release(space: &mut Space, name: Name) -> i32 {
             space.names.remove(&name);
             KERN_SUCCESS
         }
-        // A send right sharing the receive right's name gives up a reference.
-        Right::Receive { send_refs, .. } if *send_refs > 0 => {
-            *send_refs -= 1;
-            KERN_SUCCESS
-        }
         // `mach_port_deallocate` on a receive right is an error on a real
         // system, and the mistake it catches - deallocating the port you are
         // about to listen on - is one worth still catching here.
-        Right::Receive { .. } | Right::Set(_) => KERN_INVALID_RIGHT,
+        Right::Receive(_) | Right::Set(_) => KERN_INVALID_RIGHT,
         Right::Semaphore(_) | Right::Special => KERN_SUCCESS,
     }
 }
 
 /// Remove `name` and everything behind it, whatever kind of right it is.
 pub fn destroy(name: Name) -> i32 {
-    with(|space| match space.names.remove(&name) {
-        Some(Right::Set(members)) => {
-            let _ = members;
+    let retired = with(|space| match space.names.remove(&name) {
+        Some(Right::Receive(port)) => {
+            remove_from_sets(space, name);
+            Ok(Some(port.receiver))
+        }
+        Some(_) => Ok(None),
+        None => Err(KERN_INVALID_NAME),
+    });
+    match retired {
+        Ok(Some(receiver)) => {
+            receiver.revoke();
             KERN_SUCCESS
         }
-        Some(_) => KERN_SUCCESS,
-        None => KERN_INVALID_NAME,
-    })
+        Ok(None) => KERN_SUCCESS,
+        Err(code) => code,
+    }
 }
 
 /// The task a port call names, when it is another one: its pid and image.
@@ -600,6 +817,9 @@ pub extern "C" fn mach_port_destroy(task: Name, name: Name) -> i32 {
     if task != TASK_SELF {
         return KERN_INVALID_TASK;
     }
+    if matches!(name, MACH_PORT_NULL | MACH_PORT_DEAD) {
+        return KERN_SUCCESS;
+    }
     destroy(name)
 }
 
@@ -609,7 +829,18 @@ pub extern "C" fn mach_port_mod_refs(task: Name, name: Name, right: u32, delta: 
     if task != TASK_SELF {
         return KERN_INVALID_TASK;
     }
-    with(|space| {
+    if right >= RIGHT_NUMBER {
+        return KERN_INVALID_VALUE;
+    }
+    if matches!(name, MACH_PORT_NULL | MACH_PORT_DEAD) {
+        return if matches!(right, RIGHT_SEND | RIGHT_SEND_ONCE) {
+            KERN_SUCCESS
+        } else {
+            KERN_INVALID_NAME
+        };
+    }
+    let mut retired = None;
+    let result = with(|space| {
         let Some(held) = space.names.get_mut(&name) else {
             return KERN_INVALID_NAME;
         };
@@ -617,36 +848,37 @@ pub extern "C" fn mach_port_mod_refs(task: Name, name: Name, right: u32, delta: 
             return KERN_INVALID_RIGHT;
         }
         match held {
-            Right::Receive { send_refs, .. } if right == RIGHT_SEND => {
-                let updated = *send_refs as i64 + delta as i64;
-                if updated < 0 {
-                    return KERN_INVALID_VALUE;
+            Right::Receive(port) => match right {
+                RIGHT_SEND => {
+                    port.send_refs = match modified_refs(port.send_refs, delta) {
+                        Ok(refs) => refs,
+                        Err(error) => return error,
+                    };
+                    if port.send_refs == 0 {
+                        port.claim = None;
+                    }
+                    KERN_SUCCESS
                 }
-                if updated > u32::MAX as i64 {
-                    return KERN_UREFS_OVERFLOW;
-                }
-                *send_refs = updated as u32;
-                KERN_SUCCESS
-            }
-            // Destroying the receive right leaves its send rights dead.
-            Right::Receive { send_refs, .. } if delta == -1 && *send_refs > 0 => {
-                let refs = *send_refs;
-                space.names.insert(name, Right::Dead { refs });
-                KERN_SUCCESS
-            }
+                RIGHT_RECEIVE => match delta {
+                    0 => KERN_SUCCESS,
+                    -1 => {
+                        retired = remove_receive(space, name);
+                        KERN_SUCCESS
+                    }
+                    _ => KERN_INVALID_VALUE,
+                },
+                _ => KERN_INVALID_RIGHT,
+            },
             Right::Send { refs, .. }
             | Right::Dead { refs }
             | Right::Task { refs, .. }
             | Right::Thread { refs, .. }
             | Right::Memory { refs, .. } => {
-                let updated = *refs as i64 + delta as i64;
-                if updated < 0 {
-                    return KERN_INVALID_VALUE;
-                }
-                if updated > u32::MAX as i64 {
-                    return KERN_UREFS_OVERFLOW;
-                }
-                *refs = updated as u32;
+                let updated = match modified_refs(*refs, delta) {
+                    Ok(refs) => refs,
+                    Err(error) => return error,
+                };
+                *refs = updated;
                 if updated == 0 {
                     space.names.remove(&name);
                 }
@@ -663,7 +895,50 @@ pub extern "C" fn mach_port_mod_refs(task: Name, name: Name, right: u32, delta: 
                 _ => KERN_INVALID_VALUE,
             },
         }
-    })
+    });
+    if let Some(receiver) = retired {
+        receiver.revoke();
+    }
+    result
+}
+
+fn modified_refs(refs: u32, delta: i32) -> Result<u32, i32> {
+    if delta.unsigned_abs() > UREFS_MAX {
+        return Err(KERN_INVALID_VALUE);
+    }
+    // XNU pegs an overflowing count until every reference is removed at once.
+    if refs == UREFS_MAX && delta != -(UREFS_MAX as i32) {
+        return Ok(refs);
+    }
+    let updated = i64::from(refs) + i64::from(delta);
+    if updated < 0 {
+        return Err(KERN_INVALID_VALUE);
+    }
+    Ok((updated as u32).min(UREFS_MAX))
+}
+
+fn remove_receive(space: &mut Space, name: Name) -> Option<Arc<Receiver>> {
+    let Some(Right::Receive(port)) = space.names.remove(&name) else {
+        return None;
+    };
+    if port.send_refs != 0 {
+        space.names.insert(
+            name,
+            Right::Dead {
+                refs: port.send_refs,
+            },
+        );
+    }
+    remove_from_sets(space, name);
+    Some(port.receiver)
+}
+
+fn remove_from_sets(space: &mut Space, name: Name) {
+    for right in space.names.values_mut() {
+        if let Right::Set(members) = right {
+            members.retain(|member| *member != name);
+        }
+    }
 }
 
 /// `kern_return_t mach_port_get_refs(ipc_space_t, mach_port_name_t,
@@ -684,16 +959,34 @@ pub unsafe extern "C" fn mach_port_get_refs(
     if task != TASK_SELF {
         return KERN_INVALID_TASK;
     }
+    if right >= RIGHT_NUMBER {
+        return KERN_INVALID_VALUE;
+    }
+    if matches!(name, MACH_PORT_NULL | MACH_PORT_DEAD) {
+        return match right {
+            RIGHT_SEND | RIGHT_SEND_ONCE => {
+                // SAFETY: the caller's output was checked above.
+                unsafe { out.write(1) };
+                KERN_SUCCESS
+            }
+            _ => KERN_INVALID_NAME,
+        };
+    }
     let guard = space().read().unwrap_or_else(|e| e.into_inner());
     let Some(held) = guard.names.get(&name) else {
         return KERN_INVALID_NAME;
     };
     let refs = match (held, held.type_bits() & type_of(right) != 0) {
         (_, false) => 0,
-        (Right::Send { refs, .. } | Right::Dead { refs } | Right::Memory { refs, .. }, true) => {
-            *refs
-        }
-        (Right::Receive { send_refs, .. }, true) if right == RIGHT_SEND => *send_refs,
+        (Right::Receive(port), true) if right == RIGHT_SEND => port.send_refs,
+        (
+            Right::Send { refs, .. }
+            | Right::Dead { refs }
+            | Right::Memory { refs, .. }
+            | Right::Task { refs, .. }
+            | Right::Thread { refs, .. },
+            true,
+        ) => *refs,
         (_, true) => 1,
     };
     // SAFETY: the caller's `mach_port_urefs_t`.
@@ -712,51 +1005,85 @@ pub extern "C" fn mach_port_insert_right(
     right: Name,
     disposition: u32,
 ) -> i32 {
+    use super::msg::{COPY_SEND, MAKE_SEND, MAKE_SEND_ONCE, MOVE_SEND, MOVE_SEND_ONCE};
+
     if task != TASK_SELF {
         return KERN_INVALID_TASK;
     }
-    let Some(address) = address_of(right) else {
+    if matches!(name, MACH_PORT_NULL | MACH_PORT_DEAD)
+        || !matches!(
+            disposition,
+            COPY_SEND | MAKE_SEND | MAKE_SEND_ONCE | MOVE_SEND | MOVE_SEND_ONCE
+        )
+    {
+        return KERN_INVALID_VALUE;
+    }
+    if matches!(right, MACH_PORT_NULL | MACH_PORT_DEAD) {
         return KERN_INVALID_CAPABILITY;
-    };
-    let send = matches!(
-        disposition,
-        super::msg::MAKE_SEND | super::msg::COPY_SEND | super::msg::MOVE_SEND
-    );
+    }
     with(|space| {
-        if name == right {
-            // Mach keeps send and receive rights to one port under one name, so
-            // a send right inserted at the receive right's own name joins it.
-            match space.names.get_mut(&name) {
-                Some(Right::Receive { send_refs, .. }) if send => {
-                    // A move onto its own name gives up the reference it adds.
-                    if disposition != super::msg::MOVE_SEND {
-                        *send_refs += 1;
-                    }
-                    return KERN_SUCCESS;
-                }
-                Some(Right::Send { refs, .. }) if send => {
-                    // A move onto its own name gives up the reference it adds.
-                    if disposition != super::msg::MOVE_SEND {
-                        *refs += 1;
-                    }
-                    return KERN_SUCCESS;
-                }
-                _ => {}
+        if matches!(disposition, COPY_SEND | MAKE_SEND | MOVE_SEND) {
+            let Some(held) = space.names.get_mut(&right) else {
+                return KERN_INVALID_NAME;
+            };
+            if matches!(held, Right::Dead { .. }) {
+                return KERN_INVALID_CAPABILITY;
             }
+            let kind = if disposition == MAKE_SEND {
+                RIGHT_RECEIVE
+            } else {
+                RIGHT_SEND
+            };
+            if held.type_bits() & type_of(kind) == 0 {
+                return KERN_INVALID_RIGHT;
+            }
+            if name != right {
+                return KERN_RIGHT_EXISTS;
+            }
+            return match held {
+                Right::Receive(port) => {
+                    if disposition == MOVE_SEND {
+                        return KERN_SUCCESS;
+                    }
+                    if port.claim.is_none() {
+                        port.claim = super::wire::claim(port.receiver.address());
+                    }
+                    port.send_refs = (port.send_refs + 1).min(UREFS_MAX);
+                    KERN_SUCCESS
+                }
+                Right::Send { refs, .. }
+                | Right::Task { refs, .. }
+                | Right::Thread { refs, .. }
+                | Right::Memory { refs, .. }
+                    if disposition != MAKE_SEND =>
+                {
+                    if disposition == COPY_SEND {
+                        *refs = (*refs + 1).min(UREFS_MAX);
+                    }
+                    KERN_SUCCESS
+                }
+                Right::Special if disposition != MAKE_SEND => KERN_SUCCESS,
+                Right::Dead { .. } => KERN_INVALID_CAPABILITY,
+                _ => KERN_INVALID_RIGHT,
+            };
         }
-        if space.names.contains_key(&name) {
-            return KERN_RIGHT_EXISTS;
-        }
-        let inserted = match disposition {
-            super::msg::MAKE_SEND | super::msg::COPY_SEND | super::msg::MOVE_SEND => Right::Send {
-                address,
-                refs: 1,
-                claim: super::wire::claim(address),
-            },
-            super::msg::MAKE_SEND_ONCE | super::msg::MOVE_SEND_ONCE => Right::SendOnce { address },
-            _ => return KERN_INVALID_VALUE,
+        let address = match space.names.get(&right) {
+            Some(Right::Receive(port)) if disposition == MAKE_SEND_ONCE => port.receiver.address(),
+            Some(Right::SendOnce { address }) if disposition == MOVE_SEND_ONCE => *address,
+            Some(Right::Dead { .. }) => return KERN_INVALID_CAPABILITY,
+            Some(_) => return KERN_INVALID_RIGHT,
+            None => return KERN_INVALID_NAME,
         };
-        space.names.insert(name, inserted);
+        if name == right && disposition == MOVE_SEND_ONCE {
+            return KERN_SUCCESS;
+        }
+        if space.transferring.contains_key(&name) || space.names.contains_key(&name) {
+            return KERN_NAME_EXISTS;
+        }
+        if disposition == MOVE_SEND_ONCE {
+            space.names.remove(&right);
+        }
+        space.names.insert(name, Right::SendOnce { address });
         KERN_SUCCESS
     })
 }
@@ -901,46 +1228,6 @@ pub extern "C" fn mach_port_move_member(task: Name, name: Name, after: Name) -> 
     })
 }
 
-/// `kern_return_t mach_port_get_set_status(...)` and the attribute calls beside
-/// it, which set queue limits and other things this transport does not model.
-///
-/// Accepted rather than refused: every one of them is advisory - a caller that
-/// is told its queue limit was raised behaves the same either way - and the
-/// alternative is failing an initialisation that had nothing wrong with it.
-pub extern "C" fn mach_port_set_attributes(
-    task: Name,
-    name: Name,
-    flavor: i32,
-    info: *mut std::ffi::c_void,
-    count: u32,
-) -> i32 {
-    match other_task(task) {
-        Err(code) => return code,
-        Ok(Some((pid, image))) => {
-            let mut words = [0u32; super::control::MAX_INFO];
-            let count = (count as usize).min(words.len());
-            if !info.is_null() {
-                // SAFETY: the caller's `count` words of `mach_port_info_t`.
-                let given = unsafe { std::slice::from_raw_parts(info.cast::<u32>(), count) };
-                words[..count].copy_from_slice(given);
-            }
-            let op = super::control::Op::SetAttributes {
-                name,
-                flavor,
-                info: words,
-                count: count as u32,
-            };
-            return super::control::request(task, pid, image, op).map_or_else(|c| c, |a| a.result);
-        }
-        Ok(None) => {}
-    }
-    let guard = space().read().unwrap_or_else(|e| e.into_inner());
-    match guard.names.contains_key(&name) {
-        true => KERN_SUCCESS,
-        false => KERN_INVALID_NAME,
-    }
-}
-
 /// `MACH_NOTIFY_NO_SENDERS`, from `<mach/notify.h>`: `MACH_NOTIFY_FIRST + 6`.
 pub const NOTIFY_NO_SENDERS: i32 = 0o106;
 
@@ -972,7 +1259,7 @@ pub unsafe extern "C" fn mach_port_request_notification(
     if task != TASK_SELF {
         return KERN_INVALID_TASK;
     }
-    let held = with_right(name, |right| matches!(right, Right::Receive { .. }));
+    let held = with_right(name, |right| matches!(right, Right::Receive(_)));
     let Some(is_receive) = held else {
         return KERN_INVALID_NAME;
     };
@@ -1151,12 +1438,15 @@ mod tests {
         };
         assert_eq!(rc, KERN_SUCCESS);
         assert_eq!(kind, super::super::msg::MOVE_SEND);
-        assert_ne!(send, receive);
+        assert_eq!(
+            send, receive,
+            "copyout coalesces with the local receive name"
+        );
         assert_eq!(address_of(send), address_of(receive));
         assert_eq!(destination(send).unwrap().1, false, "not send-once");
 
-        mach_port_destroy(TASK_SELF, receive);
         mach_port_deallocate(TASK_SELF, send);
+        mach_port_destroy(TASK_SELF, receive);
     }
 
     #[test]
@@ -1173,7 +1463,13 @@ mod tests {
         assert_eq!(mach_port_deallocate(TASK_SELF, first), KERN_SUCCESS);
         assert!(address_of(first).is_some(), "one reference is still held");
         assert_eq!(mach_port_deallocate(TASK_SELF, first), KERN_SUCCESS);
-        assert!(address_of(first).is_none());
+        assert!(
+            receiver(receive).is_some(),
+            "deallocation preserves the receive right"
+        );
+        let mut bits = 0;
+        unsafe { mach_port_type(TASK_SELF, receive, &mut bits) };
+        assert_eq!(bits, type_of(RIGHT_RECEIVE));
         mach_port_destroy(TASK_SELF, receive);
     }
 
@@ -1207,18 +1503,21 @@ mod tests {
         mach_port_destroy(TASK_SELF, member);
     }
 
-    /// A receive right somebody else still holds cannot be moved out from under
-    /// them - the check that stops this process reading a socket another
-    /// process now owns.
     #[test]
-    fn a_receive_right_in_use_is_not_moved() {
+    fn moving_a_receive_right_revokes_existing_handles() {
         let mut name = MACH_PORT_NULL;
         // SAFETY: a live local for the out-parameter.
         unsafe { mach_port_allocate(TASK_SELF, RIGHT_RECEIVE, &mut name) };
         let held = receiver(name).expect("a receive right");
-        assert_eq!(move_receive(name).err(), Some(MACH_SEND_INVALID_RIGHT));
-        assert!(receiver(name).is_some(), "the right was put back");
-        drop(held);
-        assert!(move_receive(name).is_ok());
+        let moved = move_receive(name).expect("the right moves while held");
+        assert!(receiver(name).is_none());
+        let error = match held.receive(0) {
+            Err(error) => error,
+            Ok(_) => panic!("the old handle was not revoked"),
+        };
+        assert!(crate::mach::wire::receive_owner_changed(&error));
+        let moved = insert_receive(moved);
+        assert!(receiver(moved).is_some());
+        destroy(moved);
     }
 }
