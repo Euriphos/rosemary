@@ -19,7 +19,7 @@ const DEFAULT_DURATION: f64 = 0.25;
 /// QuartzCore's commit order differs from the values of CATransactionPhase.
 const POST_COMMIT_PHASE: usize = 5;
 const COMMIT_PHASES: [usize; 6] = [4, 0, 3, 1, 2, POST_COMMIT_PHASE];
-const COMMIT_OBSERVER_ORDER: i32 = 2_000_000;
+const COMMIT_OBSERVER_ORDER: isize = 2_000_000;
 
 /// An owned `void (^)(void)` block.
 struct Callback(Id);
@@ -216,7 +216,7 @@ unsafe extern "C" fn flush(_class: Id, _sel: Sel) {
     commit_implicit();
 }
 
-unsafe extern "C" fn commit_observer(_observer: CFTypeRef, _activity: u32, _info: *mut c_void) {
+unsafe extern "C" fn commit_observer(_observer: CFTypeRef, _activity: u64, _info: *mut c_void) {
     let pool = objc::arc::pool_push();
     commit_implicit();
     objc::arc::pool_pop(pool);
