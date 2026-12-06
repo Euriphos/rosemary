@@ -1,0 +1,42 @@
+name: Native Apple fileport FD ceiling and copy-send identity
+on:
+  push:
+    branches:
+      - qa/macos-fileport-reference-20261206
+    paths:
+      - .github/workflows/macos-apple-fileport-lifetime-oracle.yml
+      - .github/qa/apple-fileport-lifetime-oracle/**
+permissions:
+  contents: read
+jobs:
+  apple-oracle:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Record native macOS behavior
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/apple-fileport-lifetime-oracle"
+          mkdir -p "$out"
+          {
+            git rev-parse HEAD
+            uname -m
+            sw_vers
+            clang --version
+            printf 'runner=%s os=%s arch=%s image=%s version=%s\n' "$RUNNER_NAME" "$RUNNER_OS" "$RUNNER_ARCH" "${ImageOS:-}" "${ImageVersion:-}"
+            printf 'workflow_run=%s attempt=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          } | tee "$out/host.txt"
+          test "$(uname -m)" = x86_64
+          clang -Wall -Wextra -Werror .github/qa/apple-fileport-lifetime-oracle/oracle.c -o "$RUNNER_TEMP/apple-fileport-lifetime-oracle-bin"
+          "$RUNNER_TEMP/apple-fileport-lifetime-oracle-bin" 2>&1 | tee "$out/native.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: macos-apple-fileport-lifetime-oracle
+          path: ${{ runner.temp }}/apple-fileport-lifetime-oracle
+          if-no-files-found: error
+          retention-days: 7
