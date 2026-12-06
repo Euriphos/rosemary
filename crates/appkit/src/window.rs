@@ -6,6 +6,9 @@ use objc::sel::Sel;
 
 use crate::define::{class_methods, methods};
 
+#[path = "window_key_view.rs"]
+mod key_view;
+
 #[repr(C)]
 pub struct Window {
     isa: *const c_void,
@@ -29,6 +32,8 @@ pub struct Window {
     /// `-initialFirstResponder`, a nib outlet and so weak, not retained: made
     /// the first responder when the window is first ordered front without one.
     initial_first_responder: Id,
+    /// NSSelectionDirection, set only while traversing the key-view loop.
+    key_view_direction: key_view::Direction,
     /// `-setNextResponder:`, unretained; a window has none until given one.
     next_responder: Id,
     minimum: NSSize,
@@ -3634,7 +3639,7 @@ unsafe fn responder_agrees(responder: Id, selector: &str) -> bool {
     // SAFETY: both messages are `BOOL (id, SEL)`.
     unsafe {
         let f: unsafe extern "C" fn(Id, Sel) -> u8 = std::mem::transmute(method.implementation());
-        f(responder, sel) != 0
+        darwin::call_as_darwin!(f(responder, sel)) != 0
     }
 }
 
@@ -4560,6 +4565,14 @@ pub(crate) fn install() {
         "firstResponder" => first_responder, c"@16@0:8";
         "makeFirstResponder:" => make_first_responder, c"c24@0:8@16";
         "initialFirstResponder" => initial_first_responder, c"@16@0:8";
+        "keyViewSelectionDirection" => key_view::selection_direction, c"Q16@0:8";
+        "selectKeyViewFollowingView:" => key_view::select_following, c"v24@0:8@16";
+        "selectKeyViewPrecedingView:" => key_view::select_preceding, c"v24@0:8@16";
+        "selectNextKeyView:" => key_view::select_next, c"v24@0:8@16";
+        "selectPreviousKeyView:" => key_view::select_previous, c"v24@0:8@16";
+        "insertTab:" => key_view::select_next, c"v24@0:8@16";
+        "insertBacktab:" => key_view::select_previous, c"v24@0:8@16";
+        "_keyViewLoopsMayCrossWindows" => no, c"c16@0:8";
         "recalculateKeyViewLoop" => recalculate_key_view_loop, c"v16@0:8";
         "nextResponder" => next_responder, c"@16@0:8";
         "setNextResponder:" => set_next_responder, c"v24@0:8@16";

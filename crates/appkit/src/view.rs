@@ -2967,34 +2967,52 @@ unsafe extern "C" fn convert_size_from_view(
     .size
 }
 
-/// `(view, next key view)`, unretained as Apple's are. Kept for the keyboard
-/// loop a program wires and reads back; nothing here tabs through it yet.
-fn key_views() -> &'static std::sync::Mutex<Vec<(usize, usize)>> {
-    static KEY_VIEWS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+/// Key-view neighbors are non-owning in both directions. Deallocation removes
+/// every link involving the view, including links from another window.
+#[derive(Default)]
+struct KeyViews {
+    next: HashMap<usize, usize>,
+    previous: HashMap<usize, usize>,
+}
+
+fn key_views() -> &'static Mutex<KeyViews> {
+    static KEY_VIEWS: std::sync::LazyLock<Mutex<KeyViews>> =
+        std::sync::LazyLock::new(|| Mutex::new(KeyViews::default()));
     &KEY_VIEWS
 }
 
 unsafe extern "C" fn set_next_key_view(receiver: Id, _sel: Sel, next: Id) {
-    let mut views = key_views().lock().unwrap_or_else(|e| e.into_inner());
-    views.retain(|(view, _)| *view != receiver as usize);
-    if !next.is_null() {
-        views.push((receiver as usize, next as usize));
+    let mut links = key_views().lock().unwrap_or_else(|e| e.into_inner());
+    let receiver = receiver as usize;
+    if next.is_null() {
+        if let Some(old) = links.next.remove(&receiver)
+            && links.previous.get(&old) == Some(&receiver)
+        {
+            links.previous.remove(&old);
+        }
+    } else {
+        links.next.insert(receiver, next as usize);
+        links.previous.insert(next as usize, receiver);
     }
 }
 
 unsafe extern "C" fn next_key_view(receiver: Id, _sel: Sel) -> Id {
-    let views = key_views().lock().unwrap_or_else(|e| e.into_inner());
-    views
-        .iter()
-        .find(|(view, _)| *view == receiver as usize)
-        .map_or(std::ptr::null_mut(), |(_, next)| *next as Id)
+    let links = key_views().lock().unwrap_or_else(|e| e.into_inner());
+    links.next.get(&(receiver as usize)).copied().unwrap_or(0) as Id
 }
 
-/// The first view after `receiver` in the key view loop that can become key,
-/// or nil when the loop returns to `receiver` or ends first.
-unsafe extern "C" fn next_valid_key_view(receiver: Id, _sel: Sel) -> Id {
-    // SAFETY: `-nextKeyView` is `id (id, SEL)`, `-canBecomeKeyView` is `BOOL (id, SEL)`.
-    let (next, can_become_key): (
+unsafe extern "C" fn previous_key_view(receiver: Id, _sel: Sel) -> Id {
+    let links = key_views().lock().unwrap_or_else(|e| e.into_inner());
+    links
+        .previous
+        .get(&(receiver as usize))
+        .copied()
+        .unwrap_or(0) as Id
+}
+
+unsafe fn valid_key_view(receiver: Id, neighbor_sel: Sel) -> Id {
+    // SAFETY: both neighbors return id, and -canBecomeKeyView returns BOOL.
+    let (neighbor, can_become_key): (
         unsafe extern "C" fn(Id, Sel) -> Id,
         unsafe extern "C" fn(Id, Sel) -> u8,
     ) = unsafe {
@@ -3003,23 +3021,31 @@ unsafe extern "C" fn next_valid_key_view(receiver: Id, _sel: Sel) -> Id {
             std::mem::transmute(objc::msg::entry()),
         )
     };
-    let (next_sel, can_become_key_sel) = (
-        objc::sel::get("nextKeyView"),
-        objc::sel::get("canBecomeKeyView"),
-    );
+    let can_become_key_sel = objc::sel::get("canBecomeKeyView");
     // A loop that never comes back to `receiver` still ends: stop at a view
     // already visited.
     let mut visited = Vec::new();
     // SAFETY: each candidate is a live view the loop links to.
-    let mut candidate = unsafe { next(receiver, next_sel) };
+    let mut candidate = unsafe { darwin::call_as_darwin!(neighbor(receiver, neighbor_sel)) };
     while !candidate.is_null() && candidate != receiver && !visited.contains(&candidate) {
-        if unsafe { can_become_key(candidate, can_become_key_sel) } != 0 {
+        if !is_hidden_or_has_hidden_ancestor(candidate)
+            && unsafe { darwin::call_as_darwin!(can_become_key(candidate, can_become_key_sel)) }
+                != 0
+        {
             return candidate;
         }
         visited.push(candidate);
-        candidate = unsafe { next(candidate, next_sel) };
+        candidate = unsafe { darwin::call_as_darwin!(neighbor(candidate, neighbor_sel)) };
     }
     std::ptr::null_mut()
+}
+
+unsafe extern "C" fn next_valid_key_view(receiver: Id, _sel: Sel) -> Id {
+    unsafe { valid_key_view(receiver, objc::sel::get("nextKeyView")) }
+}
+
+unsafe extern "C" fn previous_valid_key_view(receiver: Id, _sel: Sel) -> Id {
+    unsafe { valid_key_view(receiver, objc::sel::get("previousKeyView")) }
 }
 
 /// `(view, retained tool tip)`. Kept for `-toolTip`; nothing here shows one.
@@ -3490,6 +3516,16 @@ fn detach_from_superview(receiver: Id) {
 /// retains them is released: a subview something else still holds would
 /// otherwise walk its ancestors into freed memory.
 unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
+    {
+        let mut links = key_views().lock().unwrap_or_else(|e| e.into_inner());
+        let view = receiver as usize;
+        links
+            .next
+            .retain(|&from, &mut to| from != view && to != view);
+        links
+            .previous
+            .retain(|&from, &mut to| from != view && to != view);
+    }
     let view = view_of(receiver);
     objc::arc::release(std::mem::replace(
         &mut view.appearance,
@@ -3861,7 +3897,9 @@ pub(crate) fn install() {
         "setToolTip:" => set_tool_tip, c"v24@0:8@16";
         "toolTip" => tool_tip, c"@16@0:8";
         "nextKeyView" => next_key_view, c"@16@0:8";
+        "previousKeyView" => previous_key_view, c"@16@0:8";
         "nextValidKeyView" => next_valid_key_view, c"@16@0:8";
+        "previousValidKeyView" => previous_valid_key_view, c"@16@0:8";
         "viewWithTag:" => view_with_tag, c"@24@0:8q16";
         "window" => window, c"@16@0:8";
         "isInFullScreenMode" => is_in_full_screen_mode, c"c16@0:8";
