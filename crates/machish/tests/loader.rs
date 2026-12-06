@@ -433,3 +433,132 @@ fn a_stand_ins_reexport_is_fetched_in_its_place() {
     );
     assert_eq!(source.0, ["/usr/lib/libcopyfile.dylib"]);
 }
+
+/// A complete, statically linked image with only a text segment and dependency
+/// commands. These graph tests do not need an Apple toolchain.
+fn bare_image(base: u64, deps: &[(u32, &str)]) -> Vec<u8> {
+    use machish::spec::constants::*;
+    let mut commands = vec![0; SEGMENT_COMMAND_64_SIZE];
+    commands[..4].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+    commands[4..8].copy_from_slice(&(SEGMENT_COMMAND_64_SIZE as u32).to_le_bytes());
+    commands[8..14].copy_from_slice(b"__TEXT");
+    commands[24..32].copy_from_slice(&base.to_le_bytes());
+    commands[32..40].copy_from_slice(&4096u64.to_le_bytes());
+    commands[48..56].copy_from_slice(&4096u64.to_le_bytes());
+    commands[56..60].copy_from_slice(&5u32.to_le_bytes());
+    commands[60..64].copy_from_slice(&5u32.to_le_bytes());
+    for (kind, name) in deps {
+        let mut cmd = vec![0; 24];
+        cmd[..4].copy_from_slice(&kind.to_le_bytes());
+        cmd[8..12].copy_from_slice(&24u32.to_le_bytes());
+        cmd.extend_from_slice(name.as_bytes());
+        cmd.push(0);
+        cmd.resize(cmd.len().next_multiple_of(8), 0);
+        let len = cmd.len() as u32;
+        cmd[4..8].copy_from_slice(&len.to_le_bytes());
+        commands.extend(cmd);
+    }
+    let mut image = Vec::new();
+    for word in [
+        MH_MAGIC_64,
+        CPU_TYPE_X86_64 as u32,
+        3,
+        MH_BUNDLE,
+        1 + deps.len() as u32,
+        commands.len() as u32,
+        0,
+        0,
+    ] {
+        image.extend_from_slice(&word.to_le_bytes());
+    }
+    image.extend(commands);
+    image.resize(4096, 0);
+    image
+}
+
+struct GraphSource;
+impl machish::namespace::DylibSource for GraphSource {
+    fn fetch(
+        &mut self,
+        request: &machish::namespace::DylibRequest<'_>,
+    ) -> machish::Result<Option<machish::namespace::FetchedDylib>> {
+        use machish::spec::constants::*;
+        let (path, bytes) = match (request.loader_path, request.install_name) {
+            (_, "middle") => (
+                "/middledir/middle",
+                bare_image(0x2000, &[(LC_LOAD_DYLIB, "leaf")]),
+            ),
+            (_, "other") => (
+                "/otherdir/other",
+                bare_image(0x3000, &[(LC_REEXPORT_DYLIB, "leaf")]),
+            ),
+            (Some("/middledir/middle"), "leaf") => ("/middledir/leaf", bare_image(0x4000, &[])),
+            (Some("/otherdir/other"), "leaf") => ("/otherdir/leaf", bare_image(0x5000, &[])),
+            (_, "loaded") => ("/existing/loaded", bare_image(0x6000, &[])),
+            _ => return Ok(None),
+        };
+        Ok(Some(machish::namespace::FetchedDylib {
+            path: path.to_string(),
+            bytes: bytes.into(),
+            implied: Vec::new(),
+        }))
+    }
+}
+struct Existing;
+impl SymbolProvider for Existing {
+    fn provides(&self, _: &str) -> bool {
+        false
+    }
+    fn resolve(&self, _: &machish::fixups::SymbolRef<'_>) -> Option<machish::resolve::Resolved> {
+        None
+    }
+    fn loaded_image(
+        &self,
+        _: &machish::namespace::DylibRequest<'_>,
+        selected_path: Option<&str>,
+    ) -> Option<u64> {
+        (selected_path == Some("/existing/loaded")).then_some(0x600000)
+    }
+}
+
+#[test]
+fn dependency_report_preserves_unused_weak_reexport_and_selected_existing_images() {
+    use machish::report::DependencyTarget::*;
+    use machish::spec::constants::*;
+    let bytes = bare_image(
+        0x1000,
+        &[
+            (LC_LOAD_DYLIB, "middle"),
+            (LC_LOAD_WEAK_DYLIB, "other"),
+            (LC_LOAD_WEAK_DYLIB, "missing"),
+            (LC_LOAD_DYLIB, "loaded"),
+        ],
+    );
+    let report = Loader::new(X86_64)
+        .link_with(
+            bytes,
+            "/root",
+            &mut BufferSpace::new(0),
+            &mut GraphSource,
+            &[&Existing],
+        )
+        .unwrap();
+    assert_eq!(report.images.len(), 5);
+    assert_eq!(
+        report.images[0]
+            .dependencies
+            .iter()
+            .map(|edge| edge.target)
+            .collect::<Vec<_>>(),
+        [Mapped(1), Mapped(2), Missing, External(Some(0x600000))]
+    );
+    assert_eq!(report.images[1].dependencies[0].target, Mapped(3));
+    assert_eq!(report.images[2].dependencies[0].target, Mapped(4));
+    assert_eq!(
+        report.images[2].dependencies[0].kind,
+        machish::image::DependencyKind::Reexport
+    );
+    assert!(report.images.iter().all(|image| image.bindings.is_empty()));
+    assert_eq!(report.images[3].path, "/middledir/leaf");
+    assert_eq!(report.images[4].path, "/otherdir/leaf");
+}

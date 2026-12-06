@@ -6,12 +6,13 @@ use crate::exports::{ExportTable, ExportValue};
 use crate::fixups::{BindKind, Fixup, LibraryRef, StubMap, SymbolRef};
 use crate::memory::AddressSpace;
 use crate::raw::Word;
-use crate::report::{BindingRecord, MissingSymbol};
-use crate::resolve::{Resolved, SymbolKind, SymbolProvider, resolve_in};
+use crate::report::{BindingRecord, DependencyTarget, MissingSymbol};
+use crate::resolve::{Resolved, SymbolKind, SymbolProvider, resolve_in_with_target};
 
 #[derive(Clone, Debug, Default)]
 pub struct BindOutcome {
     pub bindings: Vec<BindingRecord>,
+    pub binding_targets: Vec<DependencyTarget>,
     pub missing: Vec<MissingSymbol>,
     /// Pointers slid.
     pub rebases: usize,
@@ -40,6 +41,16 @@ impl<'s> Binder<'s> {
         mem: &mut M,
         stubs: &StubMap,
     ) -> Result<BindOutcome> {
+        self.apply_in_image(stream, mem, stubs, None)
+    }
+
+    pub(crate) fn apply_in_image<M: AddressSpace>(
+        &self,
+        stream: &[Fixup<'_>],
+        mem: &mut M,
+        stubs: &StubMap,
+        image: Option<usize>,
+    ) -> Result<BindOutcome> {
         let mut out = BindOutcome::default();
 
         for fixup in stream {
@@ -59,7 +70,7 @@ impl<'s> Binder<'s> {
                     addend,
                     kind,
                 } => {
-                    self.bind(*at, symbol, *addend, *kind, mem, stubs, &mut out)?;
+                    self.bind(*at, symbol, *addend, *kind, mem, stubs, &mut out, image)?;
                 }
             }
         }
@@ -88,14 +99,15 @@ impl<'s> Binder<'s> {
         mem: &mut M,
         stubs: &StubMap,
         out: &mut BindOutcome,
+        image: Option<usize>,
     ) -> Result<()> {
         let slot_va = at.wrapping_add(self.slide);
         let stub_va = stubs.stub_for(at).map(|s| s.wrapping_add(self.slide));
         let library = symbol.library.install_name().map(|n| n.to_string());
 
-        let resolved = self.lookup(symbol);
+        let resolved = self.lookup(symbol, image);
 
-        let Some(r) = resolved else {
+        let Some((r, target)) = resolved else {
             if symbol.library == LibraryRef::WeakLookup {
                 return Ok(());
             }
@@ -114,6 +126,7 @@ impl<'s> Binder<'s> {
         let value = r.addr.wrapping_add(addend as u64);
         mem.write(slot_va, &value.to_le_bytes())?;
 
+        out.binding_targets.push(target);
         out.bindings.push(BindingRecord {
             slot_va,
             stub_va,
@@ -128,14 +141,24 @@ impl<'s> Binder<'s> {
         Ok(())
     }
 
-    fn lookup(&self, symbol: &SymbolRef<'_>) -> Option<Resolved> {
+    fn lookup(
+        &self,
+        symbol: &SymbolRef<'_>,
+        image: Option<usize>,
+    ) -> Option<(Resolved, DependencyTarget)> {
         match symbol.library {
-            LibraryRef::SelfImage => lookup_export(self.self_exports?, symbol.name, self.slide),
+            LibraryRef::SelfImage => Some((
+                lookup_export(self.self_exports?, symbol.name, self.slide)?,
+                image.map_or(DependencyTarget::External(None), DependencyTarget::Mapped),
+            )),
             LibraryRef::MainExecutable => {
                 let (exports, slide) = self.main_executable?;
-                lookup_export(exports, symbol.name, slide)
+                Some((
+                    lookup_export(exports, symbol.name, slide)?,
+                    DependencyTarget::Mapped(0),
+                ))
             }
-            _ => resolve_in(self.providers, symbol),
+            _ => resolve_in_with_target(self.providers, symbol),
         }
     }
 }

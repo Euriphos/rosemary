@@ -8,6 +8,7 @@ use crate::exports::{ExportTable, ExportValue};
 use crate::fixups::{LibraryRef, SymbolRef};
 use crate::image::DependencyKind;
 use crate::raw::Word;
+use crate::report::{DependencyReport, DependencyTarget};
 use crate::resolve::{Resolved, SymbolKind, SymbolProvider};
 
 /// How many re-export hops to follow before declaring the graph malformed.
@@ -200,98 +201,8 @@ impl Namespace {
         self.images.is_empty()
     }
 
-    fn find(&self, name: &str) -> Option<&NamespaceImage> {
-        self.images.iter().find(|i| i.answers_to(name))
-    }
-
-    /// Look `name` up in `image`, following re-export edges into the
-    /// dependencies it forwards to.
-    ///
-    /// Following them is not optional. A system umbrella defines almost nothing
-    /// itself, and an image that binds against one gets a table of forwarding
-    /// edges - treating a re-export as a definition would bind every such
-    /// import to address zero and report success.
-    fn lookup(
-        &self,
-        image: &NamespaceImage,
-        name: &str,
-        depth: usize,
-        outside: &[&dyn SymbolProvider],
-    ) -> Option<Resolved> {
-        if depth > MAX_REEXPORT_DEPTH {
-            return None;
-        }
-        let Some(export) = image.exports.get(name) else {
-            // Not in this image's trie, but an `LC_REEXPORT_DYLIB` dependency
-            // may still define it: a re-export edge recorded as a load command
-            // publishes the whole of the other image's trie, with nothing
-            // written into this one.
-            return image
-                .reexports
-                .iter()
-                .find_map(|target| self.forward(target, name, depth + 1, outside));
-        };
-
-        if let ExportValue::Reexport {
-            ordinal,
-            imported_name,
-        } = &export.value
-        {
-            let target = image
-                .dependencies
-                .get(usize::from(*ordinal).checked_sub(1)?)?;
-            let name = imported_name.as_deref().unwrap_or(name);
-            return self.forward(target, name, depth + 1, outside);
-        }
-
-        Some(Resolved {
-            addr: export.address(image.slide)?,
-            kind: match export.kind {
-                crate::exports::ExportKind::ThreadLocal => SymbolKind::ThreadLocal,
-                _ => SymbolKind::Function,
-            },
-            tag: 0,
-        })
-    }
-
-    /// `name` in the library `target` names: an image of this namespace, or
-    /// one a provider in `outside` stands for, which is why the link did not
-    /// map it.
-    fn forward(
-        &self,
-        target: &str,
-        name: &str,
-        depth: usize,
-        outside: &[&dyn SymbolProvider],
-    ) -> Option<Resolved> {
-        if let Some(next) = self.find(target) {
-            return self.lookup(next, name, depth, outside);
-        }
-        let sym = SymbolRef {
-            name,
-            library: LibraryRef::InstallName(target),
-            weak_import: false,
-        };
-        outside
-            .iter()
-            .filter(|p| p.stands_for(target))
-            .find_map(|p| p.resolve(&sym))
-    }
-
-    fn resolve_with(
-        &self,
-        sym: &SymbolRef<'_>,
-        outside: &[&dyn SymbolProvider],
-    ) -> Option<Resolved> {
-        match sym.library {
-            LibraryRef::InstallName(name) => self.lookup(self.find(name)?, sym.name, 0, outside),
-            // A flat or unknown-ordinal reference searches every loaded image
-            // in load order, which is dyld's flat-namespace rule.
-            _ => self
-                .images
-                .iter()
-                .find_map(|i| self.lookup(i, sym.name, 0, outside)),
-        }
+    fn find(&self, name: &str) -> Option<usize> {
+        self.images.iter().position(|i| i.answers_to(name))
     }
 
     /// This namespace in front of `outside`, the providers its link was
@@ -300,6 +211,22 @@ impl Namespace {
         Within {
             namespace: self,
             outside,
+            scopes: &[],
+            origin: None,
+        }
+    }
+
+    pub(crate) fn within_scoped<'a>(
+        &'a self,
+        outside: &'a [&'a dyn SymbolProvider],
+        scopes: &'a [&'a [DependencyReport]],
+        origin: usize,
+    ) -> Within<'a> {
+        Within {
+            namespace: self,
+            outside,
+            scopes,
+            origin: Some(origin),
         }
     }
 }
@@ -308,19 +235,133 @@ impl Namespace {
 pub struct Within<'a> {
     namespace: &'a Namespace,
     outside: &'a [&'a dyn SymbolProvider],
+    scopes: &'a [&'a [DependencyReport]],
+    origin: Option<usize>,
+}
+
+impl Within<'_> {
+    fn target(&self, origin: Option<usize>, name: &str) -> Option<DependencyTarget> {
+        if let Some(edge) = origin
+            .and_then(|i| self.scopes.get(i))
+            .and_then(|edges| edges.iter().find(|e| e.install_name == name))
+        {
+            return Some(edge.target);
+        }
+        self.namespace.find(name).map(DependencyTarget::Mapped)
+    }
+
+    fn lookup(
+        &self,
+        index: usize,
+        name: &str,
+        depth: usize,
+    ) -> Option<(Resolved, DependencyTarget)> {
+        if depth > MAX_REEXPORT_DEPTH {
+            return None;
+        }
+        let image = self.namespace.images.get(index)?;
+        let Some(export) = image.exports.get(name) else {
+            return image
+                .reexports
+                .iter()
+                .find_map(|target| self.forward(index, target, name, depth + 1));
+        };
+        if let ExportValue::Reexport {
+            ordinal,
+            imported_name,
+        } = &export.value
+        {
+            let dependency = usize::from(*ordinal).checked_sub(1)?;
+            let target = image.dependencies.get(dependency)?;
+            let name = imported_name.as_deref().unwrap_or(name);
+            if let Some(edge) = self
+                .scopes
+                .get(index)
+                .and_then(|edges| edges.get(dependency))
+            {
+                return self.forward_target(Some(edge.target), target, name, depth + 1);
+            }
+            return self.forward(index, target, name, depth + 1);
+        }
+        Some((
+            Resolved {
+                addr: export.address(image.slide)?,
+                kind: match export.kind {
+                    crate::exports::ExportKind::ThreadLocal => SymbolKind::ThreadLocal,
+                    _ => SymbolKind::Function,
+                },
+                tag: 0,
+            },
+            DependencyTarget::Mapped(index),
+        ))
+    }
+
+    fn external(&self, header: Word, sym: &SymbolRef<'_>) -> Option<(Resolved, DependencyTarget)> {
+        self.outside
+            .iter()
+            .find_map(|p| p.resolve_in_image_with_owner(header, sym))
+            .map(|(r, owner)| (r, DependencyTarget::External(owner)))
+    }
+
+    fn forward(
+        &self,
+        origin: usize,
+        target: &str,
+        name: &str,
+        depth: usize,
+    ) -> Option<(Resolved, DependencyTarget)> {
+        self.forward_target(self.target(Some(origin), target), target, name, depth)
+    }
+
+    fn forward_target(
+        &self,
+        owner: Option<DependencyTarget>,
+        target: &str,
+        name: &str,
+        depth: usize,
+    ) -> Option<(Resolved, DependencyTarget)> {
+        let sym = SymbolRef {
+            name,
+            library: LibraryRef::InstallName(target),
+            weak_import: false,
+        };
+        match owner {
+            Some(DependencyTarget::Mapped(index)) => self.lookup(index, name, depth),
+            Some(DependencyTarget::External(Some(header))) => self.external(header, &sym),
+            _ => self
+                .outside
+                .iter()
+                .filter(|p| p.stands_for(target))
+                .find_map(|p| p.resolve_with_target(&sym)),
+        }
+    }
 }
 
 impl SymbolProvider for Within<'_> {
     fn provides(&self, install_name: &str) -> bool {
-        self.namespace.provides(install_name)
+        matches!(
+            self.target(self.origin, install_name),
+            Some(DependencyTarget::Mapped(_) | DependencyTarget::External(Some(_)))
+        )
     }
 
     fn stands_for(&self, install_name: &str) -> bool {
-        self.namespace.stands_for(install_name)
+        self.provides(install_name)
     }
 
     fn resolve(&self, sym: &SymbolRef<'_>) -> Option<Resolved> {
-        self.namespace.resolve_with(sym, self.outside)
+        self.resolve_with_target(sym).map(|(r, _)| r)
+    }
+
+    fn resolve_with_target(&self, sym: &SymbolRef<'_>) -> Option<(Resolved, DependencyTarget)> {
+        match sym.library {
+            LibraryRef::InstallName(name) => match self.target(self.origin, name)? {
+                DependencyTarget::Mapped(index) => self.lookup(index, sym.name, 0),
+                DependencyTarget::External(Some(header)) => self.external(header, sym),
+                _ => None,
+            },
+            _ => (0..self.namespace.images.len()).find_map(|index| self.lookup(index, sym.name, 0)),
+        }
     }
 
     fn enumerate(&self, out: &mut dyn FnMut(&str, Resolved)) {
@@ -338,7 +379,7 @@ impl SymbolProvider for Namespace {
     }
 
     fn resolve(&self, sym: &SymbolRef<'_>) -> Option<Resolved> {
-        self.resolve_with(sym, &[])
+        self.within(&[]).resolve(sym)
     }
 
     fn enumerate(&self, out: &mut dyn FnMut(&str, Resolved)) {
@@ -406,6 +447,73 @@ mod tests {
             library,
             weak_import: false,
         }
+    }
+
+    #[test]
+    fn a_scoped_reexport_reports_the_defining_image_not_an_unrelated_alias() {
+        let mut ns = Namespace::new();
+        ns.push(image(
+            "umbrella",
+            vec![reexport("_x", 1, None)],
+            &["leaf"],
+            0,
+        ));
+        ns.push(image("leaf", vec![direct("_x", 0x1000)], &[], 0));
+        ns.push(image("leaf", vec![direct("_x", 0x2000)], &[], 0));
+        let edge = DependencyReport {
+            install_name: "leaf".to_string(),
+            kind: DependencyKind::Reexport,
+            target: DependencyTarget::Mapped(2),
+        };
+        let scopes: &[&[DependencyReport]] = &[core::slice::from_ref(&edge), &[], &[]];
+        let scoped = ns.within_scoped(&[], scopes, 0);
+        assert_eq!(
+            scoped.resolve_with_target(&sym("_x", LibraryRef::InstallName("umbrella"))),
+            Some((Resolved::function(0x2000), DependencyTarget::Mapped(2)))
+        );
+        assert_eq!(
+            scoped.resolve_with_target(&sym("_x", LibraryRef::InstallName("leaf"))),
+            Some((Resolved::function(0x2000), DependencyTarget::Mapped(2)))
+        );
+    }
+
+    #[test]
+    fn a_scoped_external_dependency_preserves_its_actual_defining_owner() {
+        struct Existing;
+        impl SymbolProvider for Existing {
+            fn provides(&self, _: &str) -> bool {
+                true
+            }
+            fn resolve(&self, _: &SymbolRef<'_>) -> Option<Resolved> {
+                panic!("unscoped lookup")
+            }
+            fn resolve_in_image_with_owner(
+                &self,
+                header: Word,
+                _: &SymbolRef<'_>,
+            ) -> Option<(Resolved, Option<Word>)> {
+                assert_eq!(header, 0x2000);
+                Some((Resolved::data(0x4008), Some(0x4000)))
+            }
+        }
+        let mut ns = Namespace::new();
+        ns.push(image("root", vec![], &["leaf"], 0));
+        ns.push(image("leaf", vec![direct("_x", 0x1000)], &[], 0));
+        let edge = DependencyReport {
+            install_name: "leaf".to_string(),
+            kind: DependencyKind::Load,
+            target: DependencyTarget::External(Some(0x2000)),
+        };
+        let scopes: &[&[DependencyReport]] = &[core::slice::from_ref(&edge), &[]];
+        let outside: &[&dyn SymbolProvider] = &[&Existing];
+        let scoped = ns.within_scoped(outside, scopes, 0);
+        assert_eq!(
+            scoped.resolve_with_target(&sym("_x", LibraryRef::InstallName("leaf"))),
+            Some((
+                Resolved::data(0x4008),
+                DependencyTarget::External(Some(0x4000))
+            ))
+        );
     }
 
     #[test]
