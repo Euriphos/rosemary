@@ -26,7 +26,11 @@ int main(int argc, char **argv) {
             {"nil-both",NULL,NULL,"Single","de"},{"empty-both","","","Single","de"},
             {"leading-dot","title",".txt","Docs","de"},{"literal-extension","title.txt",NULL,"Docs","de"},
             {"nested-name","Nested/key","txt","Docs","de"},{"nil-dir","Docs/title","txt",NULL,"de"},
-            {"case-upper","title","txt","Docs","DE"},
+            {"case-upper","title","txt","Docs","DE"},{"case-leaf","Title","txt","Docs","de"},
+            {"case-ext","title","TXT","Docs","de"},{"case-dir","title","txt","dOcS","de"},
+            {"empty-dot","",".","Single","de"},{"slash-empty","/","","Single","de"},
+            {"internal-parent","title","txt","Docs/Nested/..","de"},{"lead-parent","title","txt","../Docs","de"},
+            {"trailing-dot","title",".","Docs","de"},
         };
         int hasPath = [bundle respondsToSelector:@selector(pathForResource:ofType:inDirectory:forLocalization:)];
         int hasURL = [bundle respondsToSelector:@selector(URLForResource:withExtension:subdirectory:localization:)];
@@ -37,6 +41,14 @@ int main(int argc, char **argv) {
             NSString *path=[bundle pathForResource:name ofType:ext inDirectory:dir forLocalization:loc];
             NSURL *url=[bundle URLForResource:name withExtension:ext subdirectory:dir localization:loc];
             printf("%s path=%s url=%s\n",cases[i].id,relative(path),relative([url path]));
+        }
+        for (NSString *sibling in @[@"Probe.framework",@"Flat.bundle"]) {
+            NSString *p=[[s(argv[1]) stringByDeletingLastPathComponent] stringByAppendingPathComponent:sibling];
+            NSBundle *other=[NSBundle bundleWithPath:p];
+            NSString *found=[other pathForResource:@"collide" ofType:@"txt" inDirectory:nil forLocalization:@"de"];
+            const char *path=found ? [found UTF8String] : "(nil)";
+            const char *suffix=strstr(path,[sibling UTF8String]);
+            printf("%s bundle=%d found=%s\n",[sibling UTF8String],other!=nil,suffix ? suffix : path);
         }
     }
     return 0;

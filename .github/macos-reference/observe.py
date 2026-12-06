@@ -14,7 +14,7 @@ CASES = (
     ("bundle", "direct"),
     ("ports", "construction"),
     ("ports", "moved-context"),
-    ("ports", "empty-set"), ("events", "all"), ("extra", "all"),
+    ("ports", "empty-set"), ("events", "all"), ("other", "touch"), ("extra", "all"),
     ("colors", "light"), ("colors", "dark"),
     *(("appkit", mode) for mode in ("colors-light", "colors-dark", "workspace", "uti", "order", "nested", "reentrant1", "reentrant2", "implicit-flush", "implicit-commit", "implicit-runloop", "setting-flush", "setting-commit", "setting-runloop")),
     ("media","aperture"), ("media","key"),
@@ -34,6 +34,15 @@ def make_bundle(path):
         "CFBundleLocalizations": ["en", "de"],
     }
     (path / "Contents" / "Info.plist").write_bytes(plistlib.dumps(metadata))
+    for kind in ("Probe.framework","Flat.bundle"):
+        sibling=path.parent/kind
+        resource_root=sibling/'Resources'
+        localized=resource_root/'de.lproj'
+        localized.mkdir(parents=True)
+        (resource_root/'Info.plist').write_bytes(plistlib.dumps({**metadata,"CFBundleIdentifier": "org.example."+("Frame" if kind.endswith("framework") else "Flat"),"CFBundlePackageType":"FMWK" if kind.endswith("framework") else "BNDL"}))
+        (localized/'collide.txt').write_text('localized')
+        (sibling/'collide.txt').write_text('flat')
+
     for relative in (
         "Docs/shared.txt", "Docs/collision.txt", "de.lproj/Docs/collision.txt",
         "de.lproj/Docs/title.txt", "en.lproj/Docs/title.txt", "en.lproj/Docs/only-en.txt",
@@ -75,10 +84,10 @@ def main():
     print(json.dumps(host, indent=2), flush=True)
     for name, file, flags in (("bundle", "bundle.m", ["-framework", "Foundation"]),
                               ("ports", "ports.c", []), ("events", "events.c", []),
-                              ("extra", "extra.m", ["-framework", "Foundation"]),
+                              ("extra", "extra.m", ["-framework", "Foundation"]), ("other","touch.c",[]),
                               ("colors", "colors.m", ["-framework", "AppKit", "-framework", "Foundation"]),
                               ("appkit","appkit.m",["-framework","AppKit","-framework","Foundation","-framework","QuartzCore","-framework","CoreServices","-framework","CoreFoundation","-fblocks"]),
-                              ("media","media.m",["-framework","Foundation","-framework","CoreMedia","-framework","CoreFoundation","-framework","VideoToolbox"])):
+                              ("media","media.m",["-framework","Foundation","-framework","CoreMedia","-framework","CoreFoundation","-framework","CoreVideo","-framework","VideoToolbox"])):
         command = ["xcrun", "--sdk", "macosx", "clang", "-arch", "x86_64",
                    "-mmacosx-version-min=10.15", "-O1", "-Wall", "-Wextra",
                    str(HERE / file), *flags, "-o", str(out / name)]

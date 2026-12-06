@@ -74,6 +74,20 @@ static int uti(void) {
         if (back) CFRelease(back);
         if (id) CFRelease(id);
     }
+    for (NSArray *v in @[
+        @[@"WebURLsWithTitlesPboardType", @"public.data"], @[@"WebURLsWithTitlesPboardType",@"PUBLIC.DATA"],
+        @[@"NSStringPboardType",@"public.data"], @[@"custom:tag,é",@"public.data"],
+        @[@"USwAmple",@""], @[@"uswample",@""], @[@"",@"public.data"]]) {
+        NSString *v0=[v objectAtIndex:0], *v1=[v objectAtIndex:1];
+        CFStringRef id=UTTypeCreatePreferredIdentifierForTag((CFStringRef)tag,(CFStringRef)v0,
+            v1.length ? (CFStringRef)v1 : NULL);
+        printf("parented class=%s tag=%s parent=%s result=%s\n",text(tag),text(v0),text(v1),text((NSString *)id));
+        if (id) CFRelease(id);
+    }
+    CFStringRef other=UTTypeCreatePreferredIdentifierForTag(CFSTR("COM.APPLE.NSPBOARD-TYPE"),
+        CFSTR("WebURLsWithTitlesPboardType"),CFSTR("public.data"));
+    printf("uppercase class=%s\n",text((NSString *)other));
+    if (other) CFRelease(other);
     return 0;
 }
 
