@@ -1385,7 +1385,7 @@ mod tests {
             translation
         };
         let old = code(0x1000, 101, vec![]);
-        let dependent = code(0x3000, 102, vec![0x2000..0x2008]);
+        let dependent = code(0x3000, 102, std::iter::once(0x2000..0x2008).collect());
         let unrelated = code(0x4000, 103, vec![]);
         let segment = |name: &str, vmaddr, executable| SegmentReport {
             name: name.into(),

@@ -2255,7 +2255,7 @@ fn native_lookup(handle: u64, name: &str, path: String) -> Option<u64> {
 /// `dlsym(RTLD_DEFAULT, name)`.
 fn global_lookup(name: &str, mangled: &str) -> Option<u64> {
     for image in snapshot() {
-        if !image.global.load(Ordering::Acquire) || image.unloading.load(Ordering::Acquire) {
+        if !image.global.load(Ordering::Acquire) {
             continue;
         }
         if let Some(resolved) = resolve_loaded(image, mangled, 0) {
@@ -2381,8 +2381,9 @@ impl Scope {
     }
 
     fn in_link(image: &'static Image, header: u64) -> Option<Scope> {
-        (!image.unloading.load(Ordering::Acquire) && image.handle == header)
-            .then_some(Scope::Loaded(image))
+        // Retiring images remain queryable throughout their finalizers;
+        // new open references and bindings still exclude them.
+        (image.handle == header).then_some(Scope::Loaded(image))
     }
 
     /// The guest image `addr` is in.
@@ -5257,10 +5258,19 @@ mod tests {
         // A constructor can register an exit handler before a later constructor
         // fails. No image initialization was completed in this link-only test.
         static FINALIZED: AtomicUsize = AtomicUsize::new(0);
-        unsafe extern "C" fn finalized(_: *mut libc::c_void) {
+        unsafe extern "C" fn finalized(arg: *mut libc::c_void) {
+            // SAFETY: this is the leaked Image passed to the handler below.
+            let image = unsafe { &*arg.cast::<Image>() };
+            assert!(lookup(image.handle, "left_probe").is_some());
+            assert!(lookup(RTLD_DEFAULT, "leaf_probe").is_some());
             FINALIZED.fetch_add(1, Ordering::Relaxed);
         }
-        darwin::exit::register(finalized, std::ptr::null_mut(), first.handle, first.handle);
+        darwin::exit::register(
+            finalized,
+            std::ptr::from_ref(first).cast_mut().cast(),
+            first.handle,
+            first.handle,
+        );
         assert_eq!(first.initialized.load(Ordering::Acquire), 0);
         assert!(mapped(first) && mapped(second) && mapped(shared));
         release(first).unwrap();

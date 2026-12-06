@@ -574,8 +574,13 @@ int lifetime_leaf(void) { return lifetime_count; }
 const LIFETIME_PARENT_C: &str = r#"
 #include <stdio.h>
 extern int lifetime_leaf(void);
+static void (*on_fini)(void);
+void lifetime_set_fini(void (*callback)(void)) { on_fini = callback; }
 __attribute__((constructor)) static void load(void) { puts("parent init"); }
-__attribute__((destructor)) static void unload(void) { puts("parent fini"); }
+__attribute__((destructor)) static void unload(void) {
+    if (on_fini) on_fini();
+    puts("parent fini");
+}
 int lifetime_parent(void) { return lifetime_leaf(); }
 "#;
 
@@ -601,6 +606,29 @@ static const struct mach_header *listed(const char *leaf) {
         if (base && strcmp(base+1, leaf) == 0) return _dyld_get_image_header(i);
     }
     return NULL;
+}
+
+static void *closing_parent, *parent_export, *leaf_export;
+static unsigned fini_checks;
+static int fini_ok = 1;
+
+static void at_fini(void) {
+    if (dlsym(closing_parent, "lifetime_parent") != parent_export ||
+        dlsym(RTLD_DEFAULT, "lifetime_leaf") != leaf_export ||
+        listed("lifetime_parent_fixture") != parent_header ||
+        listed("lifetime_leaf_fixture") != leaf_header)
+        fini_ok = 0;
+    fini_checks++;
+}
+
+static int probe_finalizer(void *parent) {
+    closing_parent = parent;
+    parent_export = dlsym(parent, "lifetime_parent");
+    leaf_export = dlsym(RTLD_DEFAULT, "lifetime_leaf");
+    void (*set_fini)(void (*)(void)) = dlsym(parent, "lifetime_set_fini");
+    if (!parent_export || !leaf_export || !set_fini) return 0;
+    set_fini(at_fini);
+    return 1;
 }
 
 int main(int argc, char **argv) {
@@ -634,7 +662,8 @@ int main(int argc, char **argv) {
     // reference to the image that happened to map it.
     void *leaf = dlopen(argv[2], RTLD_NOW | RTLD_GLOBAL);
     if (!leaf || dlsym(RTLD_DEFAULT, "lifetime_leaf") != dlsym(leaf, "lifetime_leaf")) return 7;
-    if (dlclose(parent)) return 8;
+    if (!probe_finalizer(parent) || dlclose(parent)) return 8;
+    if (fini_checks != 1 || !fini_ok) return 18;
     if (listed("lifetime_parent_fixture") || listed("lifetime_leaf_fixture") != leaf_header)
         return 9;
     if (parent_removed != 1 || leaf_removed) return 10;
@@ -650,7 +679,8 @@ int main(int argc, char **argv) {
     parent_header = listed("lifetime_parent_fixture");
     leaf_header = listed("lifetime_leaf_fixture");
     value = dlsym(parent, "lifetime_parent");
-    if (!value || value() != 1 || dlclose(parent)) return 15;
+    if (!value || value() != 1 || !probe_finalizer(parent) || dlclose(parent)) return 15;
+    if (fini_checks != 2 || !fini_ok) return 19;
     if (parent_removed != 2 || leaf_removed != 2) return 16;
     puts("independent close and reload");
     return 0;
