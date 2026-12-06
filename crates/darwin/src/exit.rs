@@ -9,7 +9,9 @@
 
 use std::ffi::{c_int, c_void};
 use std::ops::Range;
-use std::sync::{Mutex, MutexGuard, Once};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, Once, OnceLock};
 
 /// What a handler is called as. A zero-argument `atexit` handler ignores the
 /// register its argument arrives in.
@@ -27,7 +29,17 @@ struct Entry {
 
 /// Last registered last; run from the end.
 static ENTRIES: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
-static PROCESS_CLEANUP: Mutex<Option<fn() -> bool>> = Mutex::new(None);
+static GUEST_THREAD_CLEANUP: OnceLock<fn()> = OnceLock::new();
+#[cfg(target_os = "linux")]
+static EXIT_OWNER: AtomicU64 = AtomicU64::new(0);
+
+enum HostCleanup {
+    Complete,
+    Pending(fn() -> bool),
+    FinalizersUnsafe,
+}
+
+static PROCESS_CLEANUP: Mutex<HostCleanup> = Mutex::new(HostCleanup::Complete);
 
 fn entries() -> MutexGuard<'static, Vec<Entry>> {
     ENTRIES.lock().unwrap_or_else(|e| e.into_inner())
@@ -83,30 +95,74 @@ pub fn finalize(dso: u64) {
     run(|e| dso == 0 || e.dso == dso);
 }
 
+/// Install dyld's caller-specific guest TLS termination step.
+pub fn set_guest_thread_cleanup(cleanup: fn()) {
+    GUEST_THREAD_CLEANUP.get_or_init(|| cleanup);
+}
+
 /// Install the runtime's host cleanup, after the guest's exit handlers and
 /// before libc begins destroying this thread's host thread-local storage. The
 /// cleanup returns false if host destructors cannot run safely.
 pub fn set_process_cleanup(cleanup: fn() -> bool) {
-    *PROCESS_CLEANUP.lock().unwrap_or_else(|e| e.into_inner()) = Some(cleanup);
+    *PROCESS_CLEANUP.lock().unwrap_or_else(|e| e.into_inner()) = HostCleanup::Pending(cleanup);
 }
 
-/// Complete a normal guest exit. The caller arranges any guest thread-local
-/// termination that must precede the process's exit handlers.
-pub fn exit_process(status: c_int) -> ! {
-    finalize(0);
-    let cleanup = PROCESS_CLEANUP
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
-    if let Some(cleanup) = cleanup {
-        let safe_to_finalize_host = cleanup();
-        finalize(0);
-        if !safe_to_finalize_host {
-            crate::stdio::flush_at_exit();
-            // SAFETY: the guest's exit handlers and stdio cleanup have
-            // completed. This exit cannot safely run library finalizers.
-            unsafe { libc::_exit(status) }
+fn cleanup_host() -> bool {
+    let cleanup = {
+        let mut state = PROCESS_CLEANUP.lock().unwrap_or_else(|e| e.into_inner());
+        match *state {
+            HostCleanup::Complete => return true,
+            HostCleanup::FinalizersUnsafe => return false,
+            HostCleanup::Pending(cleanup) => {
+                *state = HostCleanup::FinalizersUnsafe;
+                cleanup
+            }
         }
+    };
+    if cleanup() {
+        *PROCESS_CLEANUP.lock().unwrap_or_else(|e| e.into_inner()) = HostCleanup::Complete;
+        return true;
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn claim_process_exit() {
+    // SAFETY: both calls identify this process and thread without arguments.
+    let process = unsafe { libc::getpid() } as u64;
+    let caller = (process << 32) | unsafe { libc::gettid() } as u32 as u64;
+    loop {
+        let owner = EXIT_OWNER.load(Ordering::Acquire);
+        if owner == caller {
+            return; // A guest handler can call exit again on its own thread.
+        }
+        if owner >> 32 == process {
+            // A competing caller cannot finalize libraries the owner uses.
+            std::thread::park();
+        } else if EXIT_OWNER
+            .compare_exchange(owner, caller, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return; // No owner, or a parent process's owner inherited by fork.
+        }
+    }
+}
+
+/// Complete a normal guest exit.
+pub fn exit_process(status: c_int) -> ! {
+    #[cfg(target_os = "linux")]
+    claim_process_exit();
+    if let Some(cleanup) = GUEST_THREAD_CLEANUP.get() {
+        cleanup();
+    }
+    finalize(0);
+    let safe_to_finalize_host = cleanup_host();
+    finalize(0);
+    if !safe_to_finalize_host {
+        crate::stdio::flush_at_exit();
+        // SAFETY: the guest's exit handlers and stdio cleanup have
+        // completed. This exit cannot safely run library finalizers.
+        unsafe { libc::_exit(status) }
     }
     // SAFETY: ends the process with its remaining host handlers.
     unsafe { libc::exit(status) }
