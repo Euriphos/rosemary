@@ -281,6 +281,7 @@ fn a_mach_event_receives_the_message_and_reports_native_metadata() {
     let mut got = Kevent64::default();
     assert_eq!(poll(queue.0, &mut got), 1);
     assert_eq!(got.ident, u64::from(port));
+    assert_eq!(got.flags, EV_ADD);
     assert_eq!(got.udata, change.udata);
     assert_eq!(got.fflags, MACH_MSG_SUCCESS as u32);
     assert_eq!(got.data, 0);
@@ -445,7 +446,7 @@ fn a_receive_right_lost_during_watch_refresh_does_not_hide_other_events() {
             .iter()
             .find(|event| event.filter == EVFILT_MACHPORT && event.ident == u64::from(retired))
             .unwrap();
-        assert_eq!(terminal.flags, EV_CLEAR | EV_EOF | EV_ONESHOT);
+        assert_eq!(terminal.flags, EV_ADD | EV_CLEAR | EV_EOF | EV_ONESHOT);
         assert_eq!((terminal.data, terminal.fflags, terminal.udata), (0, 0, 42));
         let mut byte = 0u8;
         assert_eq!(
@@ -582,7 +583,7 @@ fn reacquiring_the_same_port_name_does_not_revive_an_old_receive_note() {
     send(port, 31, &[]);
     let mut event = Kevent64::default();
     assert_eq!(poll(queue.0, &mut event), 1);
-    assert_eq!((event.flags, event.data), (EV_EOF | EV_ONESHOT, 0));
+    assert_eq!((event.flags, event.data), (EV_ADD | EV_EOF | EV_ONESHOT, 0));
     assert_eq!(poll(queue.0, &mut event), 0);
     assert_eq!(
         unsafe {
@@ -599,7 +600,7 @@ fn reacquiring_the_same_port_name_does_not_revive_an_old_receive_note() {
         0
     );
     assert_eq!(poll(queue.0, &mut event), 1);
-    assert_eq!((event.flags, event.data), (0, i64::from(port)));
+    assert_eq!((event.flags, event.data), (EV_ADD, i64::from(port)));
     assert_eq!(
         space::mach_port_destroy(space::TASK_SELF, port),
         KERN_SUCCESS
@@ -651,7 +652,7 @@ fn destroying_an_empty_set_wakes_both_mach_notes_and_keeps_other_events_working(
                     (u64::from(set), EVFILT_MACHPORT, 0, 0)
                 );
                 match event.udata {
-                    10 => assert_eq!(event.flags, EV_EOF | EV_ONESHOT | edge),
+                    10 => assert_eq!(event.flags, EV_ADD | EV_EOF | EV_ONESHOT | edge),
                     20 => assert_eq!(event.flags, EV_VANISHED | EV_DISPATCH2 | EV_ONESHOT),
                     value => panic!("unexpected note {value}"),
                 }
@@ -757,7 +758,7 @@ fn classic_kevent_wakes_when_an_empty_set_is_destroyed() {
     });
     assert_eq!(
         (event.ident, event.flags, event.data),
-        (u64::from(set), EV_EOF | EV_ONESHOT | EV_CLEAR, 0)
+        (u64::from(set), EV_ADD | EV_EOF | EV_ONESHOT | EV_CLEAR, 0)
     );
     let mut other = Kevent::default();
     let timeout = libc::timespec {
@@ -796,6 +797,136 @@ fn a_disabled_vanished_set_note_needs_explicit_enable() {
     assert_eq!(
         (event.flags, event.udata),
         (EV_VANISHED | EV_DISPATCH2 | EV_ONESHOT, 29)
+    );
+    assert_eq!(poll(queue.0, &mut event), 0);
+}
+
+#[test]
+fn a_mach_registration_receipt_and_delivery_echo_their_own_flags() {
+    let queue = QueueFd::new();
+    let port = receive_port();
+    let note = Kevent64 {
+        ident: u64::from(port),
+        filter: EVFILT_MACHPORT,
+        flags: EV_ADD | EV_RECEIPT,
+        udata: 15,
+        ..Kevent64::default()
+    };
+    let mut event = Kevent64::default();
+    assert_eq!(
+        unsafe {
+            kevent64(
+                queue.0,
+                &note,
+                1,
+                &mut event,
+                1,
+                KEVENT_FLAG_IMMEDIATE,
+                std::ptr::null(),
+            )
+        },
+        1
+    );
+    assert_eq!(
+        (event.flags, event.data, event.udata),
+        (EV_ADD | EV_RECEIPT | EV_ERROR, 0, 15)
+    );
+    send(port, 37, &[]);
+    assert_eq!(poll(queue.0, &mut event), 1);
+    assert_eq!((event.flags, event.udata), (EV_ADD | EV_RECEIPT, 15));
+    assert_eq!(
+        space::mach_port_destroy(space::TASK_SELF, port),
+        KERN_SUCCESS
+    );
+    assert_eq!(poll(queue.0, &mut event), 1);
+    assert_eq!(
+        (event.flags, event.data),
+        (EV_ADD | EV_RECEIPT | EV_EOF | EV_ONESHOT, 0)
+    );
+    assert_eq!(poll(queue.0, &mut event), 0);
+}
+
+#[test]
+fn dispatch2_mach_notes_distinguish_legacy_eof_from_vanished_and_delete() {
+    for (request, terminal) in [
+        (0, EV_ADD | EV_DISPATCH2 | EV_ONESHOT | EV_EOF),
+        (EV_VANISHED, EV_DISPATCH2 | EV_ONESHOT | EV_VANISHED),
+    ] {
+        let queue = QueueFd::new();
+        let port = receive_port();
+        let mut note = Kevent64 {
+            ident: u64::from(port),
+            filter: EVFILT_MACHPORT,
+            flags: EV_ADD | EV_DISPATCH2 | request,
+            udata: 23,
+            ..Kevent64::default()
+        };
+        change_notes(queue.0, &[note]);
+        send(port, 39, &[]);
+        let mut event = Kevent64::default();
+        assert_eq!(poll(queue.0, &mut event), 1);
+        assert_eq!((event.flags, event.udata), (EV_ADD | EV_DISPATCH2, 23));
+        assert_eq!(
+            space::mach_port_destroy(space::TASK_SELF, port),
+            KERN_SUCCESS
+        );
+        assert_eq!(poll(queue.0, &mut event), 0);
+        note.flags = EV_ENABLE | EV_UDATA_SPECIFIC;
+        change_notes(queue.0, &[note]);
+        assert_eq!(poll(queue.0, &mut event), 1);
+        assert_eq!((event.flags, event.udata), (terminal, 23));
+        assert_eq!(poll(queue.0, &mut event), 0);
+        change_notes(queue.0, &[note]);
+        assert_eq!(poll(queue.0, &mut event), 1);
+        assert_eq!(
+            (event.flags, event.udata),
+            (EV_DELETE | EV_DISPATCH2 | EV_ONESHOT, 23)
+        );
+        assert_eq!(poll(queue.0, &mut event), 0);
+    }
+}
+
+#[test]
+fn touching_an_existing_mach_note_keeps_its_original_flags_and_requires_explicit_enable() {
+    let queue = QueueFd::new();
+    let port = receive_port();
+    let note = Kevent64 {
+        ident: u64::from(port),
+        filter: EVFILT_MACHPORT,
+        flags: EV_ADD | EV_DISABLE,
+        udata: 17,
+        ..Kevent64::default()
+    };
+    change_notes(queue.0, &[note]);
+    send(port, 38, &[]);
+    change_notes(
+        queue.0,
+        &[Kevent64 {
+            flags: EV_ADD | EV_ONESHOT,
+            udata: 18,
+            ..note
+        }],
+    );
+    let mut event = Kevent64::default();
+    assert_eq!(poll(queue.0, &mut event), 0);
+    change_notes(
+        queue.0,
+        &[Kevent64 {
+            flags: EV_ENABLE,
+            udata: 19,
+            ..note
+        }],
+    );
+    assert_eq!(poll(queue.0, &mut event), 1);
+    assert_eq!((event.flags, event.udata), (EV_ADD | EV_DISABLE, 19));
+    assert_eq!(
+        space::mach_port_destroy(space::TASK_SELF, port),
+        KERN_SUCCESS
+    );
+    assert_eq!(poll(queue.0, &mut event), 1);
+    assert_eq!(
+        (event.flags, event.data),
+        (EV_ADD | EV_DISABLE | EV_EOF | EV_ONESHOT, 0)
     );
     assert_eq!(poll(queue.0, &mut event), 0);
 }

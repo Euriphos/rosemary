@@ -165,7 +165,14 @@ impl Registration {
         Kevent {
             ident: self.ident,
             filter: self.filter,
-            flags: self.flags & (EV_ONESHOT | EV_CLEAR | EV_DISPATCH2),
+            // Mach's process callbacks copy the original knote flags. The
+            // vanish request is internal state, used to synthesize a separate
+            // terminal event instead of a normal delivery.
+            flags: if self.filter == EVFILT_MACHPORT {
+                self.flags & !EV_VANISHED
+            } else {
+                self.flags & (EV_ONESHOT | EV_CLEAR | EV_DISPATCH2)
+            },
             fflags: self.fflags & !NOTE_TRIGGER,
             data: 0,
             udata: self.udata,
@@ -1468,7 +1475,11 @@ fn apply<B: ReadinessBackend>(
         }
     }
     let mut mach_port = None;
-    let next = if change.flags & EV_ADD != 0 {
+    // EV_ADD attaches a new Mach knote; on an existing one it touches its
+    // filter values without replacing the original flags or its enabled state.
+    let new_or_replace =
+        change.flags & EV_ADD != 0 && !(change.filter == EVFILT_MACHPORT && existing.is_some());
+    let next = if new_or_replace {
         // A readiness filter names a descriptor, and one that is not open is
         // `EBADF` at registration rather than at the first `poll` - which is
         // where BSD reports it, and the only place a caller looks.
