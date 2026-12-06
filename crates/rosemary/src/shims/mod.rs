@@ -34,6 +34,7 @@ pub mod printf;
 pub mod process;
 pub mod pthread;
 pub mod runtime;
+pub mod security;
 pub mod stackprobe;
 pub mod stdio;
 pub mod sysvsem;
@@ -192,6 +193,7 @@ fn macos_shim_for(_name: &str) -> Option<Shim> {
 fn callback_shim_for(name: &str) -> Option<CallbackShim> {
     corefoundation::shim_for(name)
         .or_else(|| audiounit::shim_for(name))
+        .or_else(|| security::shim_for(name))
         .or_else(|| macos_callback_shim_for(name))
 }
 
