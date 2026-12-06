@@ -1055,6 +1055,9 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>, descriptor_li
         for slot in fds.iter_mut().filter(|fd| **fd == -1) {
             let fileport = fileports.next().expect("fileport transport slot");
             let Ok(fd) = fileport.materialize() else {
+                // Free already-materialized transport fds before restoring
+                // any receive transports or deallocated OOL regions.
+                drop(claims);
                 let mut status = MACH_SEND_NO_BUFFER;
                 for held in pending {
                     status |= held.return_to_sender(msg, &bytes);
@@ -1082,6 +1085,7 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>, descriptor_li
                 Some(token)
             }
             Err(_) => {
+                drop(claims);
                 let mut status = MACH_SEND_NO_BUFFER;
                 for held in pending {
                     status |= held.return_to_sender(msg, &bytes);
@@ -1185,6 +1189,8 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>, descriptor_li
             #[cfg(test)]
             audit_tests::reach_move_checkpoint(audit_tests::MoveCheckpoint::EnqueueFailed);
             let mut status = send_failure(error.raw_os_error().unwrap_or(libc::ECONNREFUSED));
+            drop(claims);
+            drop(token);
             for held in pending {
                 status |= held.return_to_sender(msg, &bytes);
             }
@@ -2130,6 +2136,83 @@ mod tests {
             )
         };
         name
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn exhausted_fileport_transport_returns_the_unsent_move_right() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        const CHILD: &str = "ROSEMARY_FILEPORT_SEND_RLIMIT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "mach::msg::tests::exhausted_fileport_transport_returns_the_unsent_move_right",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(result.success());
+            return;
+        }
+        let source = starnix::memory::object(4096).unwrap();
+        let mut original = MACH_PORT_NULL;
+        assert_eq!(
+            unsafe { super::super::fileport::fileport_makeport(source.as_raw_fd(), &mut original) },
+            0
+        );
+        let destination = allocate_receive();
+        let mut body = 1u32.to_le_bytes().to_vec();
+        body.extend_from_slice(&original.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&[0, 0, MOVE_SEND as u8, DESCRIPTOR_PORT]);
+        let mut sent = message(BITS_COMPLEX, destination, MACH_PORT_NULL, 123, &body);
+        let mut limit: libc::rlimit = unsafe { core::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        limit.rlim_cur = limit.rlim_cur.min(64);
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        let mut fillers = Vec::new();
+        loop {
+            let fd = unsafe { libc::fcntl(source.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+            if fd < 0 {
+                assert_eq!(crate::errno::get(), libc::EMFILE);
+                break;
+            }
+            fillers.push(unsafe { OwnedFd::from_raw_fd(fd) });
+        }
+        assert!(!fillers.is_empty());
+        assert_eq!(
+            unsafe { mach_msg_send(sent.as_mut_ptr().cast()) },
+            MACH_SEND_NO_BUFFER
+        );
+        let mut refs = 0;
+        assert_eq!(
+            unsafe {
+                space::mach_port_get_refs(space::TASK_SELF, original, space::RIGHT_SEND, &mut refs)
+            },
+            KERN_SUCCESS
+        );
+        assert_eq!(refs, 1);
+        drop(fillers);
+        assert!(take(destination, 0).is_none());
+        assert_eq!(
+            unsafe { mach_msg_send(sent.as_mut_ptr().cast()) },
+            MACH_MSG_SUCCESS
+        );
+        let received = take(destination, 1000).expect("retried moved fileport");
+        let name = word(&received, HEADER + BODY);
+        let fd = super::super::fileport::fileport_makefd(name);
+        assert!(fd >= 0);
+        unsafe { libc::close(fd) };
+        assert_eq!(
+            space::mach_port_deallocate(space::TASK_SELF, name),
+            KERN_SUCCESS
+        );
+        space::destroy(destination);
     }
 
     #[test]
