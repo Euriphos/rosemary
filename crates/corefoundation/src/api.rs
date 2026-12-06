@@ -3413,7 +3413,7 @@ pub unsafe extern "C" fn CFRunLoopGetCurrent() -> CFTypeRef {
 }
 
 pub unsafe extern "C" fn CFRunLoopGetMain() -> CFTypeRef {
-    Arc::as_ptr(&runloop::main()) as CFTypeRef
+    Arc::as_ptr(&runloop::main_for_guest()) as CFTypeRef
 }
 
 /// The mode name a guest passed, as a Rust string.
