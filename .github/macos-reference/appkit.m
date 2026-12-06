@@ -141,12 +141,36 @@ static void *completionWorker(void *unused) {
 static int transaction(const char *mode) {
     if (![CATransaction respondsToSelector:@selector(addCommitHandler:forPhase:)]) { puts("missing addCommitHandler:forPhase:"); return 3; }
     clear();
-    if (!strcmp(mode,"getter") || !strcmp(mode,"set-twice") || !strcmp(mode,"set-nil")) {
+    if (!strcmp(mode,"phase5-values")) {
         BOOL getter=[CATransaction respondsToSelector:@selector(completionBlock)];
         printf("getter=%d\n",!!getter);
         [CATransaction begin];
         [CATransaction setCompletionBlock:^{ mark('A'); }];
-        if (!strcmp(mode,"getter")) {
+        [CATransaction addCommitHandler:^{
+            printf("before value=%d disabled=%d\n", getter && [CATransaction completionBlock]!=nil,!![CATransaction disableActions]);
+            [CATransaction setCompletionBlock:^{ mark('B'); }];[CATransaction setDisableActions:YES];
+            printf("after value=%d disabled=%d\n", getter && [CATransaction completionBlock]!=nil,!![CATransaction disableActions]);mark('H');
+        } forPhase:5];
+        [CATransaction commit];runloop(); report("first tick");
+        [CATransaction begin]; [CATransaction commit]; [CATransaction flush]; runloop(); report("another tick");
+    } else if (!strcmp(mode,"getter") || !strcmp(mode,"set-twice") || !strcmp(mode,"set-nil")) {
+        BOOL getter=[CATransaction respondsToSelector:@selector(completionBlock)];
+        printf("getter=%d\n",!!getter);
+        [CATransaction begin];
+        [CATransaction setCompletionBlock:^{ mark('A'); }];
+        if (!strcmp(mode,"phase5-values")) {
+        BOOL getter=[CATransaction respondsToSelector:@selector(completionBlock)];
+        printf("getter=%d\n",!!getter);
+        [CATransaction begin];
+        [CATransaction setCompletionBlock:^{ mark('A'); }];
+        [CATransaction addCommitHandler:^{
+            printf("before value=%d disabled=%d\n", getter && [CATransaction completionBlock]!=nil,!![CATransaction disableActions]);
+            [CATransaction setCompletionBlock:^{ mark('B'); }];[CATransaction setDisableActions:YES];
+            printf("after value=%d disabled=%d\n", getter && [CATransaction completionBlock]!=nil,!![CATransaction disableActions]);mark('H');
+        } forPhase:5];
+        [CATransaction commit];runloop(); report("first tick");
+        [CATransaction begin]; [CATransaction commit]; [CATransaction flush]; runloop(); report("another tick");
+    } else if (!strcmp(mode,"getter")) {
             printf("outer getter=%d\n",getter && [CATransaction completionBlock]!=nil);
             [CATransaction begin];printf("nested inherits=%d\n", getter && [CATransaction completionBlock]!=nil);
             [CATransaction setCompletionBlock:nil];printf("nested after nil=%d\n",getter && [CATransaction completionBlock]!=nil);
@@ -170,12 +194,36 @@ static int transaction(const char *mode) {
         if(pthread_join(thread,NULL)) return 5;
         report("worker done"); runloop(); report("main tick");
     } else if (!strcmp(mode,"pending") || !strcmp(mode,"accepted-past") || !strcmp(mode,"rejected-past")) {
-        if (!strcmp(mode,"getter") || !strcmp(mode,"set-twice") || !strcmp(mode,"set-nil")) {
+        if (!strcmp(mode,"phase5-values")) {
         BOOL getter=[CATransaction respondsToSelector:@selector(completionBlock)];
         printf("getter=%d\n",!!getter);
         [CATransaction begin];
         [CATransaction setCompletionBlock:^{ mark('A'); }];
-        if (!strcmp(mode,"getter")) {
+        [CATransaction addCommitHandler:^{
+            printf("before value=%d disabled=%d\n", getter && [CATransaction completionBlock]!=nil,!![CATransaction disableActions]);
+            [CATransaction setCompletionBlock:^{ mark('B'); }];[CATransaction setDisableActions:YES];
+            printf("after value=%d disabled=%d\n", getter && [CATransaction completionBlock]!=nil,!![CATransaction disableActions]);mark('H');
+        } forPhase:5];
+        [CATransaction commit];runloop(); report("first tick");
+        [CATransaction begin]; [CATransaction commit]; [CATransaction flush]; runloop(); report("another tick");
+    } else if (!strcmp(mode,"getter") || !strcmp(mode,"set-twice") || !strcmp(mode,"set-nil")) {
+        BOOL getter=[CATransaction respondsToSelector:@selector(completionBlock)];
+        printf("getter=%d\n",!!getter);
+        [CATransaction begin];
+        [CATransaction setCompletionBlock:^{ mark('A'); }];
+        if (!strcmp(mode,"phase5-values")) {
+        BOOL getter=[CATransaction respondsToSelector:@selector(completionBlock)];
+        printf("getter=%d\n",!!getter);
+        [CATransaction begin];
+        [CATransaction setCompletionBlock:^{ mark('A'); }];
+        [CATransaction addCommitHandler:^{
+            printf("before value=%d disabled=%d\n", getter && [CATransaction completionBlock]!=nil,!![CATransaction disableActions]);
+            [CATransaction setCompletionBlock:^{ mark('B'); }];[CATransaction setDisableActions:YES];
+            printf("after value=%d disabled=%d\n", getter && [CATransaction completionBlock]!=nil,!![CATransaction disableActions]);mark('H');
+        } forPhase:5];
+        [CATransaction commit];runloop(); report("first tick");
+        [CATransaction begin]; [CATransaction commit]; [CATransaction flush]; runloop(); report("another tick");
+    } else if (!strcmp(mode,"getter")) {
             printf("outer getter=%d\n",getter && [CATransaction completionBlock]!=nil);
             [CATransaction begin];printf("nested inherits=%d\n", getter && [CATransaction completionBlock]!=nil);
             [CATransaction setCompletionBlock:nil];printf("nested after nil=%d\n",getter && [CATransaction completionBlock]!=nil);
