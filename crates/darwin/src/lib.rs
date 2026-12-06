@@ -184,6 +184,8 @@ pub fn c_name(symbol: &str) -> &str {
 pub fn base_name(symbol: &str) -> &str {
     let name = c_name(symbol);
     match name.split_once('$') {
+        // Objective-C embeds this separator in the symbol itself.
+        Some(("OBJC_CLASS_" | "OBJC_METACLASS_" | "OBJC_IVAR_", _)) => name,
         Some((base, variant)) if !base.is_empty() && !variant.is_empty() => base,
         _ => name,
     }
@@ -408,13 +410,13 @@ static SHARED_MODULES: &[exports::Module] = &[
     pam::MODULE,
     sip::MODULE,
     dispatch::MODULE,
+    xpc::MODULE,
     net::MODULE,
     kqueue::MODULE,
     modes::MODULE,
     printf_l::MODULE,
     sprintf::MODULE,
     strfmt::MODULE,
-    xpc::MODULE,
 ];
 
 /// Builtin modules whose guest exports are not yet ported to macOS.
@@ -517,7 +519,7 @@ pub fn library_of(symbol: &str) -> Option<&'static str> {
 }
 
 pub fn is_implemented(symbol: &str) -> bool {
-    implemented(base_name(symbol)).is_some()
+    implemented_variant(symbol, implemented).is_some()
 }
 
 /// The libraries libSystem re-exports, and a few they link, by install name:
