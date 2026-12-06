@@ -214,6 +214,7 @@ exports::exports! {
         "CGDisplayFade" => screen::CGDisplayFade,
         "CGShieldingWindowLevel" => screen::CGShieldingWindowLevel,
         "CGDisplayIsBuiltin" => screen::CGDisplayIsBuiltin,
+        "CGDisplayUsesForceToGray" | "SLDisplayUsesForceToGray" => screen::CGDisplayUsesForceToGray,
         "CGDisplayPrimaryDisplay" => screen::CGDisplayPrimaryDisplay,
         "CGDisplayRelease" => screen::CGDisplayRelease,
         "CGDisplayRotation" => screen::CGDisplayRotation,
@@ -508,6 +509,7 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
     text::DID_CHANGE_SELECTION,
     text::CONTROL_DID_CHANGE,
     application::DID_CHANGE_SCREEN_PARAMETERS,
+    screen::COLOR_SPACE_DID_CHANGE,
     workspace::WILL_SLEEP,
     "NSWorkspaceWillPowerOffNotification",
     workspace::DID_WAKE,
@@ -571,6 +573,8 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
     "NSPrintSpoolJob",
     "NSMenuDidChangeItemNotification",
     "NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification",
+    "NSWorkspaceSessionDidBecomeActiveNotification",
+    "NSWorkspaceSessionDidResignActiveNotification",
     "NSTextInputReplacementRangeAttributeName",
 ];
 
@@ -1188,6 +1192,26 @@ mod tests {
             unsafe { foundation::string::bytes(object) },
             window::DID_CHANGE_SCREEN.as_bytes()
         );
+    }
+
+    #[test]
+    fn the_screen_color_and_workspace_session_notifications_export_their_names() {
+        let data = data_symbols();
+        for name in [
+            "NSScreenColorSpaceDidChangeNotification",
+            "NSWorkspaceSessionDidBecomeActiveNotification",
+            "NSWorkspaceSessionDidResignActiveNotification",
+        ] {
+            let (_, cell) = data
+                .iter()
+                .find(|(symbol, _)| symbol == &format!("_{name}"))
+                .unwrap();
+            let object = unsafe { *(*cell as *const objc::object::Id) };
+            assert_eq!(
+                unsafe { foundation::string::bytes(object) },
+                name.as_bytes()
+            );
+        }
     }
 
     #[test]
