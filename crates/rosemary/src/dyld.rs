@@ -5064,6 +5064,129 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn a_dependency_without_imports_is_owned_and_unmapped_independently() {
+        use std::{fs, path::Path, process::Command};
+
+        if ["clang", "ld64.lld"]
+            .iter()
+            .any(|tool| Command::new(tool).arg("--version").output().is_err())
+        {
+            eprintln!("Mach-O fixture toolchain unavailable");
+            return;
+        }
+
+        const DIR: &str = "ROSEMARY_DYLD_OWNERSHIP_TEST";
+        let dir = match std::env::var_os(DIR) {
+            Some(directory) => std::path::PathBuf::from(directory),
+            None => {
+                let directory = std::env::temp_dir()
+                    .join(format!("rosemary-dyld-owners-{}", std::process::id()));
+                fs::create_dir(&directory).unwrap();
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "dyld::tests::a_dependency_without_imports_is_owned_and_unmapped_independently",
+                        "--nocapture",
+                    ])
+                    .env(DIR, &directory)
+                    .output()
+                    .unwrap();
+                fs::remove_dir_all(directory).unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return;
+            }
+        };
+
+        let compile = |name: &str, source: &str, dependency: Option<&Path>| {
+            let c = dir.join(format!("{name}.c"));
+            let image = dir.join(format!("{name}.dylib"));
+            fs::write(&c, source).unwrap();
+            let mut command = Command::new("clang");
+            command.args([
+                "-target",
+                "x86_64-apple-macos11",
+                "-fuse-ld=lld",
+                "-nostdlib",
+                "-shared",
+                "-Xlinker",
+                "-install_name",
+                "-Xlinker",
+            ]);
+            command.arg(&image);
+            if let Some(dependency) = dependency {
+                command
+                    .args(["-Xlinker", "-needed_library", "-Xlinker"])
+                    .arg(dependency);
+            }
+            let output = command.arg(&c).arg("-o").arg(&image).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            image
+        };
+
+        let leaf = compile("leaf", "int leaf_probe = 73;", None);
+        let left = compile("left", "int left_probe = 12;", Some(&leaf));
+        let right = compile("right", "int right_probe = 24;", Some(&leaf));
+        let alias = dir.join("alias.dylib");
+        std::os::unix::fs::symlink(&leaf, &alias).unwrap();
+
+        let first = link_without_running(left.to_str().unwrap()).unwrap();
+        let second = link_without_running(right.to_str().unwrap()).unwrap();
+        let shared = linked_images(first)
+            .into_iter()
+            .find(|i| i.path == leaf.to_str().unwrap())
+            .unwrap();
+        assert!(
+            linked_images(second)
+                .iter()
+                .any(|i| std::ptr::eq(*i, shared))
+        );
+        assert!(first.report.root().unwrap().bindings.is_empty());
+        assert_eq!(
+            open_if_loaded(alias.to_str().unwrap(), false),
+            Some(shared.handle)
+        );
+
+        let mapped = |image: &Image| {
+            for range in &image.report.root().unwrap().reservations {
+                let len = range.end - range.start;
+                let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+                let mut state = vec![0u8; len.div_ceil(page) as usize];
+                // SAFETY: mincore only queries mapping state; state has one byte per page.
+                let present = unsafe {
+                    libc::mincore(
+                        range.start as *mut libc::c_void,
+                        len as usize,
+                        state.as_mut_ptr(),
+                    )
+                };
+                if present != 0 {
+                    return false;
+                }
+            }
+            true
+        };
+        assert!(mapped(first) && mapped(second) && mapped(shared));
+        release(first).unwrap();
+        assert!(!mapped(first) && mapped(second) && mapped(shared));
+        assert!(Scope::of_handle(first.handle).is_none());
+        release(shared).unwrap();
+        assert!(mapped(shared));
+        release(second).unwrap();
+        assert!(!mapped(second) && !mapped(shared));
+        assert!(Scope::of_handle(shared.handle).is_none());
+    }
+
+    #[test]
     #[cfg(not(target_os = "macos"))]
     fn notification_and_resolver_symbols_have_their_own_sublibrary_handles() {
         use darwin::library::{SYSTEM_CONFIGURATION, SYSTEM_INFO, SYSTEM_NOTIFY};
