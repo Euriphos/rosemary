@@ -16,6 +16,8 @@ use core::ops::{Deref, Range};
 pub struct Bytes {
     backing: Arc<dyn AsRef<[u8]> + Send + Sync>,
     range: Range<usize>,
+    #[cfg(feature = "std")]
+    file: Option<(u64, u64)>,
 }
 
 impl Bytes {
@@ -34,6 +36,8 @@ impl Bytes {
         Bytes {
             backing: self.backing.clone(),
             range: self.range.start + start..self.range.start + start + part.len(),
+            #[cfg(feature = "std")]
+            file: self.file,
         }
     }
 
@@ -45,10 +49,35 @@ impl Bytes {
     pub fn map(path: impl AsRef<std::path::Path>) -> std::io::Result<Bytes> {
         let mapping = Mapping::open(path.as_ref())?;
         let len = mapping.len;
+        let file = mapping.file;
         Ok(Bytes {
             backing: Arc::new(mapping),
             range: 0..len,
+            file,
         })
+    }
+
+    /// Device and inode of the actual file opened by [`Bytes::map`]. Absent
+    /// for in-memory bytes and files without a reliable regular-file identity.
+    #[cfg(feature = "std")]
+    pub fn file_identity(&self) -> Option<(u64, u64)> {
+        self.file
+    }
+
+    /// Compare the actual opened files and their selected image slices. Unknown
+    /// for buffers supplied by an embedder rather than mapped from a file.
+    pub(crate) fn same_file_image(&self, other: &Self) -> Option<bool> {
+        #[cfg(feature = "std")]
+        {
+            self.file
+                .zip(other.file)
+                .map(|(a, b)| a == b && self.range == other.range)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = other;
+            None
+        }
     }
 }
 
@@ -58,6 +87,8 @@ impl From<Vec<u8>> for Bytes {
         Bytes {
             backing: Arc::new(bytes),
             range: 0..len,
+            #[cfg(feature = "std")]
+            file: None,
         }
     }
 }
@@ -100,6 +131,7 @@ impl core::fmt::Debug for Bytes {
 struct Mapping {
     base: *const u8,
     len: usize,
+    file: Option<(u64, u64)>,
 }
 
 // SAFETY: a read-only mapping this value alone unmaps.
@@ -112,16 +144,22 @@ unsafe impl Sync for Mapping {}
 #[cfg(feature = "std")]
 impl Mapping {
     fn open(path: &std::path::Path) -> std::io::Result<Mapping> {
-        use std::os::fd::AsRawFd;
+        use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
 
         let file = std::fs::File::open(path)?;
-        let len = usize::try_from(file.metadata()?.len())
+        // Identity belongs to the opened file, not the spelling used to search
+        // for it. Preserve the latter for @loader_path and diagnostics.
+        let metadata = file.metadata()?;
+        let identity =
+            (metadata.is_file() && metadata.ino() != 0).then_some((metadata.dev(), metadata.ino()));
+        let len = usize::try_from(metadata.len())
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::FileTooLarge))?;
         // `mmap` refuses a zero length; an empty file is an empty view.
         if len == 0 {
             return Ok(Mapping {
                 base: core::ptr::NonNull::dangling().as_ptr(),
                 len,
+                file: identity,
             });
         }
         // SAFETY: a fresh read-only private mapping of a file this call opened.
@@ -141,6 +179,7 @@ impl Mapping {
         Ok(Mapping {
             base: base.cast(),
             len,
+            file: identity,
         })
     }
 }
@@ -182,6 +221,37 @@ mod tests {
         let whole = Bytes::from(alloc::vec![1u8, 2, 3]);
         let other = [9u8; 3];
         let _ = whole.narrow(&other);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn file_identity_is_shared_by_aliases_but_not_by_distinct_slices_or_buffers() {
+        let path = std::env::temp_dir().join(alloc::format!(
+            "machish-file-identity-{}",
+            std::process::id()
+        ));
+        let alias = path.with_extension("alias");
+        std::fs::write(&path, b"firstsecond").unwrap();
+        std::fs::hard_link(&path, &alias).unwrap();
+        let first = Bytes::map(&path).unwrap();
+        let second = Bytes::map(&alias).unwrap();
+        assert!(first.file_identity().is_some());
+        assert_eq!(first.file_identity(), second.file_identity());
+        assert_eq!(
+            first
+                .narrow(&first[..5])
+                .same_file_image(&second.narrow(&second[..5])),
+            Some(true)
+        );
+        assert_eq!(
+            first
+                .narrow(&first[..5])
+                .same_file_image(&second.narrow(&second[5..])),
+            Some(false)
+        );
+        assert_eq!(first.same_file_image(&Bytes::from(&first[..])), None);
+        std::fs::remove_file(&alias).unwrap();
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[cfg(feature = "std")]
