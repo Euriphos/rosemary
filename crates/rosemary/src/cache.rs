@@ -166,7 +166,15 @@ impl EntryIndex {
     /// know of one - which a caller must read as "ask the regions", not as "there is
     /// none": a lift racing this probe publishes after it.
     fn get(&self, pc: u64) -> Option<*const Translation> {
-        self.table().get(pc)
+        loop {
+            let table = self.table();
+            let hit = table.get(pc);
+            // A grow racing a retraction can leave the old table with a
+            // pointer no longer published. Re-probe the current allocation.
+            if std::ptr::eq(table, self.table()) {
+                return hit;
+            }
+        }
     }
 
     /// Publish `translation` under every address it may be entered at.
@@ -247,6 +255,9 @@ impl EntryIndex {
 /// the hits the index answered without asking.
 pub struct CodeCache {
     published: RwLock<Published>,
+    /// Compilers and cache adoption may read guest memory. An image retirement
+    /// waits for all of them before it invalidates their publications.
+    mapping_lifetime: RwLock<()>,
     /// The lock-free half of [`published`](Self::published): what a hit reads.
     index: EntryIndex,
     /// How many translations have been inserted, and what [`CodeCache::len`] last
@@ -259,7 +270,7 @@ pub struct CodeCache {
     adopted: std::sync::Mutex<HashMap<(String, u64), Arc<std::sync::OnceLock<()>>>>,
     /// The cache files of those images, mapped; their regions are published as the
     /// run first reaches them.
-    cached: RwLock<Vec<Arc<crate::aot::Cached>>>,
+    cached: RwLock<Vec<CachedPart>>,
     /// Everything microlift needs to know before it lifts anything: the registered
     /// import addresses and the read-only segment hints. Immutable, so a lift reads it
     /// without taking anything.
@@ -276,8 +287,9 @@ pub struct CodeCache {
 
 /// A [`CodeCache`]'s locks, held across a fork.
 pub(crate) struct ForkHold {
+    mapping_lifetime: std::sync::RwLockWriteGuard<'static, ()>,
     adopted: std::sync::MutexGuard<'static, HashMap<(String, u64), Arc<std::sync::OnceLock<()>>>>,
-    cached: std::sync::RwLockWriteGuard<'static, Vec<Arc<crate::aot::Cached>>>,
+    cached: std::sync::RwLockWriteGuard<'static, Vec<CachedPart>>,
     counted: std::sync::MutexGuard<'static, (u64, usize)>,
     published: std::sync::RwLockWriteGuard<'static, Published>,
     in_flight: std::sync::MutexGuard<'static, HashMap<u64, Arc<InFlight>>>,
@@ -295,6 +307,7 @@ impl ForkHold {
             self.tiered.store(false, Ordering::Relaxed);
         }
         let ForkHold {
+            mapping_lifetime,
             adopted,
             cached,
             counted,
@@ -302,8 +315,21 @@ impl ForkHold {
             in_flight,
             tiered: _,
         } = self;
-        drop((in_flight, published, counted, cached, adopted));
+        drop((
+            in_flight,
+            published,
+            counted,
+            cached,
+            adopted,
+            mapping_lifetime,
+        ));
     }
+}
+
+struct CachedPart {
+    path: String,
+    slide: u64,
+    part: Arc<crate::aot::Cached>,
 }
 
 /// One lift in progress, which other threads can wait on.
@@ -402,14 +428,6 @@ pub enum Tier {
     Final,
 }
 
-impl Tier {
-    /// Whether code at this tier exits once its replacement is published, so a thread
-    /// that never returns to the run loop still reaches the replacement.
-    pub fn supersedable(self) -> bool {
-        self == Tier::Provisional
-    }
-}
-
 /// How many times a lift of generated code is retried when its bytes change before
 /// it can be published. Past it the translation is published anyway and its pages
 /// queued, so it runs at most until the next drain retires it: a write racing an
@@ -436,6 +454,7 @@ impl CodeCache {
                 snapshots: HashMap::new(),
                 provisional: HashSet::new(),
             }),
+            mapping_lifetime: RwLock::default(),
             index: EntryIndex::new(),
             inserts: AtomicU64::new(0),
             counted: std::sync::Mutex::new((0, 0)),
@@ -516,6 +535,10 @@ impl CodeCache {
         if let Some(hit) = self.lookup(pc) {
             return Ok((hit, None));
         }
+        let _lifetime = self
+            .mapping_lifetime
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         self.adopt_cached(program, pc);
         loop {
             match self.turn(pc) {
@@ -545,6 +568,10 @@ impl CodeCache {
         if self.lookup(pc).is_some() {
             return None;
         }
+        let _lifetime = self
+            .mapping_lifetime
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         self.adopt_cached(program, pc);
         match self.turn(pc) {
             Turn::Lift(claim) => self.lift_claimed(program, &claim).ok(),
@@ -640,6 +667,10 @@ impl CodeCache {
     /// [superseded](microlift::runtime::Translation::supersede). It stays mapped, so a
     /// thread still inside it finishes there.
     pub fn upgrade<M: Regions>(&self, program: &Program<M>, pc: u64) {
+        let _lifetime = self
+            .mapping_lifetime
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         if !self.is_provisional(pc) {
             return;
         }
@@ -650,6 +681,10 @@ impl CodeCache {
     /// rest of the cache takes them; see [`crate::fork`].
     pub(crate) fn hold_for_fork(&'static self) -> ForkHold {
         ForkHold {
+            mapping_lifetime: self
+                .mapping_lifetime
+                .write()
+                .unwrap_or_else(|e| e.into_inner()),
             adopted: self.adopted.lock().unwrap_or_else(|e| e.into_inner()),
             cached: self.cached.write().unwrap_or_else(|e| e.into_inner()),
             counted: self.counted.lock().unwrap_or_else(|e| e.into_inner()),
@@ -752,7 +787,11 @@ impl CodeCache {
         self.cached
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .extend(parts);
+            .extend(parts.into_iter().map(|part| CachedPart {
+                path: path.to_owned(),
+                slide,
+                part,
+            }));
         if crate::fork::in_child() {
             // No thread of this runtime's own in a fork's child; see `crate::fork`.
             cold.iter().for_each(|part| drop(part.map_code()));
@@ -778,7 +817,8 @@ impl CodeCache {
         pc: u64,
     ) -> Option<Arc<Translation>> {
         let cached = self.cached.read().unwrap_or_else(|e| e.into_inner());
-        let (part, region) = cached.iter().find_map(|part| {
+        let (part, region) = cached.iter().find_map(|cached| {
+            let part = &cached.part;
             // The thread mapping cold parts in the background was not forked.
             if crate::fork::in_child() && !part.code_mapped() {
                 let _ = part.map_code();
@@ -787,14 +827,17 @@ impl CodeCache {
             Some((part, part.region(&self.config, index)?))
         })?;
         let cold = !part.hot;
-        let translation = region.translation;
-        // `covered` is in lift-time addresses; the code runs `moved` from there.
+        let mut translation = region.translation;
+        // Microlift's invalidation index must use live guest addresses, including
+        // for AOT code that was lifted at a different slide.
+        for range in &mut translation.covered {
+            range.start = range.start.wrapping_add(part.moved());
+            range.end = range.end.wrapping_add(part.moved());
+        }
+        // AOT only admits translations with data dependencies at their original
+        // slide, so those ranges are already live addresses.
         let start = translation.covered.iter().map(|r| r.start).min()?;
         let end = translation.covered.iter().map(|r| r.end).max()?;
-        let (start, end) = (
-            start.wrapping_add(part.moved()),
-            end.wrapping_add(part.moved()),
-        );
         crate::fault::placed(
             translation.entry as usize as u64,
             translation.link_target as usize as u64,
@@ -1017,6 +1060,75 @@ impl CodeCache {
         Ok(Some((translation, fresh)))
     }
 
+    /// Forget translations and not-yet-published AOT code of images dyld has
+    /// unlisted. Their memory stays mapped until this method returns.
+    pub(crate) fn retire_dylib_mappings(&self, reports: &[machish::report::ImageReport]) {
+        let _lifetime = self
+            .mapping_lifetime
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let retiring =
+            |path: &str, slide| reports.iter().any(|r| r.path == path && r.slide == slide);
+        self.adopted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(path, slide), _| !retiring(path, *slide));
+        self.cached
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|cached| !retiring(&cached.path, cached.slide));
+
+        let mut published = self.write();
+        let mut retired = Vec::new();
+        let mut doomed = Vec::new();
+        for segment in reports
+            .iter()
+            .flat_map(|r| &r.segments)
+            .filter(|s| s.vmsize != 0)
+        {
+            let start = segment.vmaddr;
+            let end = start.wrapping_add(segment.vmsize);
+            // Includes displaced translations still reachable from an old thread
+            // link row. Their host mappings remain alive, but cannot be entered.
+            for translation in &published.retained {
+                if translation
+                    .covered
+                    .iter()
+                    .chain(&translation.data_dependencies)
+                    .any(|r| r.start < end && start < r.end)
+                {
+                    doomed.push(Arc::clone(translation));
+                    retired.extend_from_slice(&translation.resume_points);
+                }
+            }
+            for pc in published.cache.invalidate_range(start, segment.vmsize) {
+                self.index.retract(pc);
+                published.provisional.remove(&pc);
+                retired.push(pc);
+            }
+        }
+        // Invalidated generated-code snapshots can otherwise try to read old
+        // dependencies on a later write.
+        let published = &mut *published;
+        let cache = &published.cache;
+        published.snapshots.retain(|_, snapshots| {
+            snapshots.retain(|(translation, s)| {
+                cache
+                    .peek(s.entry)
+                    .is_some_and(|t| Arc::ptr_eq(t, translation))
+            });
+            !snapshots.is_empty()
+        });
+        retired.sort_unstable();
+        retired.dedup();
+        self.inserts.fetch_add(1, Ordering::Release);
+        crate::smc::retire(&retired);
+        for translation in doomed {
+            translation.supersede();
+        }
+        crate::dispatch::invalidate();
+    }
+
     /// Retire every translation whose guest bytes a write has changed since it was
     /// lifted. Called by the run loop before it looks anything up, whenever
     /// [`crate::smc::dirty`] says a guarded page was written.
@@ -1078,10 +1190,13 @@ impl CodeCache {
             // `retained`, which never gives one up. So the strong count is at least
             // one for as long as `&self` is borrowed, which is what makes an
             // increment off a bare pointer legal here and nowhere else.
-            return Some(unsafe {
+            let translation = unsafe {
                 Arc::increment_strong_count(hit);
                 Arc::from_raw(hit)
-            });
+            };
+            if !translation.is_superseded() {
+                return Some(translation);
+            }
         }
         // The one race the index cannot cover: a probe that overtook another thread's
         // publish. Counted by microlift as a host dispatch, which it is - the index
@@ -1170,7 +1285,7 @@ fn compile_region(
     // A JIT repoints its calls by storing new 64-bit immediates; read them as data
     // so that does not retire the region.
     config.live_immediates = generated;
-    config.supersedable = tier.supersedable();
+    config.supersedable = true;
 
     let lifted = lift_to_code::<X86_64>(bytes, region.range.start, config)?;
     let lift_took = clock.map(|c| c.elapsed());
@@ -1230,6 +1345,76 @@ mod tests {
     /// The table never dereferences what it stores, so a test may store anything.
     fn marker(n: u64) -> *const Translation {
         n as usize as *const Translation
+    }
+
+    #[test]
+    fn retiring_an_image_retracts_its_code_and_dependencies_before_address_reuse() {
+        use machish::report::{ImageReport, SegmentReport};
+
+        let config = LifterConfig {
+            address_mode: microlift::core::AddressMode::Relocated,
+            block_link: Some(crate::thread::link_config()),
+            link_cells: true,
+            supersedable: true,
+            ..LifterConfig::default()
+        };
+        let cache = CodeCache::new(config.clone());
+        let code = |address, value, deps: Vec<std::ops::Range<u64>>| {
+            let bytes = [0xb8, value, 0, 0, 0, 0xc3]; // mov eax,value; ret
+            let mut lifted = lift_to_code::<X86_64>(&bytes, address, config.clone()).unwrap();
+            lifted.data_dependencies = deps;
+            let compiled = crate::jit::region_compiler(Tier::Final)
+                .unwrap()
+                .compile(lifted)
+                .unwrap();
+            let translation = Translation::from_owned(
+                compiled.region,
+                address,
+                compiled.resume_points,
+                compiled.covered,
+                compiled.data_dependencies,
+                compiled.link_sites,
+                microlift::runtime::jit::JitRegion::owner(),
+            );
+            let mut published = cache.write();
+            let (translation, _) = published.cache.insert_displacing(translation);
+            cache
+                .index
+                .publish(&translation.resume_points, Arc::as_ptr(&translation));
+            published.retained.push(Arc::clone(&translation));
+            translation
+        };
+        let old = code(0x1000, 101, vec![]);
+        let dependent = code(0x3000, 102, vec![0x2000..0x2008]);
+        let unrelated = code(0x4000, 103, vec![]);
+        let segment = |name: &str, vmaddr, executable| SegmentReport {
+            name: name.into(),
+            vmaddr,
+            vmsize: 0x1000,
+            file_range: None,
+            executable,
+            writable: !executable,
+        };
+        let report = ImageReport {
+            segments: vec![
+                segment("__TEXT", 0x1000, true),
+                segment("__DATA", 0x2000, false),
+            ],
+            ..ImageReport::default()
+        };
+
+        cache.retire_dylib_mappings(&[report]);
+        assert!(old.is_superseded());
+        assert!(dependent.is_superseded());
+        assert!(!unrelated.is_superseded());
+        assert!(cache.lookup(0x1000).is_none());
+        assert!(cache.lookup(0x3000).is_none());
+        assert!(Arc::ptr_eq(&cache.lookup(0x4000).unwrap(), &unrelated));
+
+        let replacement = code(0x1000, 201, vec![]);
+        assert!(!replacement.is_superseded());
+        assert!(Arc::ptr_eq(&cache.lookup(0x1000).unwrap(), &replacement));
+        assert!(old.is_superseded());
     }
 
     #[test]

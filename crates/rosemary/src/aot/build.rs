@@ -794,7 +794,6 @@ fn lift(config: &LifterConfig, report: &ImageReport, planned: &Planned) -> Optio
     let mut region_config = config.clone();
     region_config.resume_points = planned.resume_points.clone();
     region_config.block_ranges = planned.region.blocks.clone();
-    region_config.supersedable = Tier::Final.supersedable();
     let lifted =
         lift_to_code::<X86_64>(&planned.bytes, planned.region.range.start, region_config).ok()?;
     let in_image = |va: u64| {
