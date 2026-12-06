@@ -31,7 +31,15 @@ pub unsafe fn components(color: Id) -> (f64, f64, f64, f64) {
         return (0.0, 0.0, 0.0, 1.0);
     }
     // SAFETY: the check above says it is one of this crate's colours.
-    let c = unsafe { &*(color as *const Color) };
+    unsafe { known_components(color) }
+}
+
+/// The color has this crate's Color layout, whether named or component-based.
+unsafe fn known_components(color: Id) -> (f64, f64, f64, f64) {
+    if is_catalog_control_text(color) {
+        return catalog_control_text_components();
+    }
+    let c = unsafe { &*color.cast::<Color>() };
     (c.red, c.green, c.blue, c.alpha)
 }
 
@@ -44,7 +52,12 @@ fn make(red: f64, green: f64, blue: f64, alpha: f64) -> Id {
 /// A colour object with a reference this function keeps.
 fn allocate(red: f64, green: f64, blue: f64, alpha: f64) -> Id {
     let class = objc::class::lookup(c"NSColor").expect("declared before its methods");
-    // SAFETY: `Color` is the layout the class was registered with.
+    allocate_with_class(class, (red, green, blue, alpha))
+}
+
+fn allocate_with_class(class: &'static objc::class::Class, rgba: (f64, f64, f64, f64)) -> Id {
+    let (red, green, blue, alpha) = rgba;
+    // SAFETY: both component and catalog color classes use the Color layout.
     let color = unsafe { corefoundation::base::allocate::<Color>(class) };
     // SAFETY: freshly allocated; every field is written before it is read.
     unsafe {
@@ -261,6 +274,122 @@ pub(crate) fn named_color(name: &str) -> Option<Id> {
         .map(|_| unsafe { named(std::ptr::null_mut(), objc::sel::get(name)) })
 }
 
+const SYSTEM_CATALOG: &str = "System";
+const BLUE_ACCENT: &str = "controlAccentBlueColor";
+const CONTROL_TEXT: &str = "controlTextColor";
+static CATALOG_CONTROL_TEXT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+fn is_catalog_control_text(color: Id) -> bool {
+    CATALOG_CONTROL_TEXT.get().copied() == Some(color as usize)
+}
+
+fn catalog_control_text_components() -> (f64, f64, f64, f64) {
+    let level = if crate::appearance::is_dark() {
+        1.0
+    } else {
+        0.0
+    };
+    (level, level, level, 216.0 / 255.0)
+}
+// AppKit's generic fallback and the SystemAppearance/DarkAqua catalog entries
+// for this named blue accent give the same sRGB components. This lookup is
+// deliberately for the blue entry, not the user's selected accent colour.
+const BLUE_ACCENT_RGBA: (f64, f64, f64, f64) = (0.0, 122.0 / 255.0, 1.0, 1.0);
+
+fn catalog_singleton(cache: &std::sync::OnceLock<usize>, rgba: (f64, f64, f64, f64)) -> Id {
+    *cache.get_or_init(|| {
+        let class = objc::class::lookup(c"NSDynamicSystemColor").expect("registered system color");
+        let color = allocate_with_class(class, rgba);
+        objc::arc::make_immortal(color);
+        color as usize
+    }) as Id
+}
+
+unsafe extern "C" fn control_accent_blue(_class: Id, _sel: Sel) -> Id {
+    static BLUE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    catalog_singleton(&BLUE, BLUE_ACCENT_RGBA)
+}
+
+/// The System color factories that this runtime implements. Other color lists
+/// and CoreUI bundle catalogs are not part of this lookup; an unknown name
+/// must not dispatch an arbitrary selector or silently turn into another color.
+unsafe extern "C" fn color_with_catalog(class: Id, sel: Sel, catalog: Id, name: Id) -> Id {
+    // SAFETY: the two parameters are nullable NSString objects.
+    let catalog = unsafe { foundation::string::bytes(catalog) };
+    if catalog != SYSTEM_CATALOG.as_bytes() {
+        return std::ptr::null_mut();
+    }
+    let name = unsafe { foundation::string::bytes(name) };
+    match std::str::from_utf8(&name) {
+        Ok(BLUE_ACCENT) => unsafe { control_accent_blue(class, sel) },
+        Ok(CONTROL_TEXT) => {
+            catalog_singleton(&CATALOG_CONTROL_TEXT, (0.0, 0.0, 0.0, 216.0 / 255.0))
+        }
+        Ok(other) => named_color(other).unwrap_or_default(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+unsafe extern "C" fn system_catalog_type(_receiver: Id, _sel: Sel) -> isize {
+    2 // NSColorTypeCatalog
+}
+
+unsafe extern "C" fn system_catalog_name(receiver: Id, sel: Sel) -> Id {
+    // SAFETY: a registered selector is a NUL-terminated interned name.
+    let name = match unsafe { std::ffi::CStr::from_ptr(sel) }.to_bytes() {
+        b"catalogNameComponent" => SYSTEM_CATALOG,
+        b"colorNameComponent" => {
+            if is_catalog_control_text(receiver) {
+                CONTROL_TEXT
+            } else {
+                BLUE_ACCENT
+            }
+        }
+        _ => "NSNamedColorSpace",
+    };
+    foundation::notification::name_object(name) as Id
+}
+
+unsafe extern "C" fn system_catalog_resolved(receiver: Id, _sel: Sel) -> Id {
+    let (key, (r, g, b, a)) = if is_catalog_control_text(receiver) {
+        let rgba = catalog_control_text_components();
+        let key = if rgba.0 == 0.0 {
+            "System:controlTextColor:light"
+        } else {
+            "System:controlTextColor:dark"
+        };
+        (key, rgba)
+    } else {
+        ("System:controlAccentBlueColor:component", BLUE_ACCENT_RGBA)
+    };
+    singleton(key, r, g, b, a)
+}
+
+unsafe extern "C" fn system_catalog_using_space(receiver: Id, sel: Sel, space: Id) -> Id {
+    // SAFETY: the color-space parameter is nullable. AppKit currently exposes
+    // one RGB space under the three supported NSColorSpace factories.
+    if space.is_null() || space == unsafe { crate::backing::shared_color_space(receiver, sel) } {
+        unsafe { system_catalog_resolved(receiver, sel) }
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+unsafe extern "C" fn system_catalog_using_name(receiver: Id, sel: Sel, name: Id) -> Id {
+    // SAFETY: the component color and the caller's nullable color space name.
+    let resolved = unsafe { system_catalog_resolved(receiver, sel) };
+    unsafe { color_using_color_space_name(resolved, sel, name) }
+}
+
+unsafe extern "C" fn system_catalog_using_name_device(
+    receiver: Id,
+    sel: Sel,
+    name: Id,
+    _device: Id,
+) -> Id {
+    unsafe { system_catalog_using_name(receiver, sel, name) }
+}
+
 /// `+colorNamed:bundle:`: the colour asset of that name in the bundle's asset
 /// catalog, the main bundle's for nil, or nil for a name it does not have.
 ///
@@ -373,20 +502,20 @@ unsafe extern "C" fn color_with_white(_class: Id, _sel: Sel, white: CGFloat, alp
 
 unsafe extern "C" fn component(receiver: Id, sel: Sel) -> CGFloat {
     // SAFETY: a colour of this crate's.
-    let c = unsafe { &*(receiver as *const Color) };
+    let (r, g, b, a) = unsafe { known_components(receiver) };
     // SAFETY: a registered selector is a NUL-terminated interned name.
     match unsafe { std::ffi::CStr::from_ptr(sel) }.to_bytes() {
-        b"redComponent" => c.red,
-        b"greenComponent" => c.green,
-        b"blueComponent" => c.blue,
-        _ => c.alpha,
+        b"redComponent" => r,
+        b"greenComponent" => g,
+        b"blueComponent" => b,
+        _ => a,
     }
 }
 
 /// `NSColorTypeComponentBased`.
 const NS_COLOR_TYPE_COMPONENT_BASED: isize = 0;
 
-/// `-type`: component-based, which every colour here is - see
+/// `-type`: component-based, the default for an ordinary NSColor - see
 /// [`color_space_name`] and [`name_component`].
 unsafe extern "C" fn color_type(_receiver: Id, _sel: Sel) -> isize {
     NS_COLOR_TYPE_COMPONENT_BASED
@@ -449,9 +578,8 @@ unsafe extern "C" fn color_using_color_space(receiver: Id, _sel: Sel, _space: Id
 
 /// `-catalogNameComponent` and `-colorNameComponent`.
 ///
-/// Nil, because a colour here is not a catalog colour: it is four components, and
-/// `+controlTextColor` resolved them when it was sent rather than handing back a
-/// named reference into a catalog that is resolved later.
+/// Nil on the component color class. `+controlTextColor` resolves its components
+/// when requested rather than handing back a named catalog reference.
 ///
 /// The distinction is one a caller acts on. Qt asks whether the catalog is
 /// `System`, and renders a colour that says yes into a pattern image instead of
@@ -477,9 +605,9 @@ unsafe extern "C" fn get_component_array(receiver: Id, _sel: Sel, out: *mut CGFl
         return;
     }
     // SAFETY: a colour of this crate's.
-    let c = unsafe { &*(receiver as *const Color) };
+    let (r, g, b, a) = unsafe { known_components(receiver) };
     // SAFETY: the caller states there is room for every component.
-    unsafe { std::ptr::copy_nonoverlapping([c.red, c.green, c.blue, c.alpha].as_ptr(), out, 4) };
+    unsafe { std::ptr::copy_nonoverlapping([r, g, b, a].as_ptr(), out, 4) };
 }
 
 /// `-whiteComponent`, the brightness of a grey colour.
@@ -489,8 +617,8 @@ unsafe extern "C" fn get_component_array(receiver: Id, _sel: Sel, out: *mut CGFl
 /// any weighting gives the same number back.
 unsafe extern "C" fn white_component(receiver: Id, _sel: Sel) -> CGFloat {
     // SAFETY: a colour of this crate's.
-    let c = unsafe { &*(receiver as *const Color) };
-    0.299 * c.red + 0.587 * c.green + 0.114 * c.blue
+    let (r, g, b, _) = unsafe { known_components(receiver) };
+    0.299 * r + 0.587 * g + 0.114 * b
 }
 
 /// `-getWhite:alpha:`
@@ -500,14 +628,14 @@ unsafe extern "C" fn white_component(receiver: Id, _sel: Sel) -> CGFloat {
 /// Each out-parameter is null or writable for one `CGFloat`.
 unsafe extern "C" fn get_white(receiver: Id, sel: Sel, white: *mut CGFloat, alpha: *mut CGFloat) {
     // SAFETY: a colour of this crate's.
-    let c = unsafe { &*(receiver as *const Color) };
+    let (_, _, _, a) = unsafe { known_components(receiver) };
     // SAFETY: the caller states each is null or writable.
     unsafe {
         if !white.is_null() {
             *white = white_component(receiver, sel);
         }
         if !alpha.is_null() {
-            *alpha = c.alpha;
+            *alpha = a;
         }
     }
 }
@@ -521,16 +649,11 @@ unsafe extern "C" fn get_components(
     alpha: *mut CGFloat,
 ) {
     // SAFETY: a colour of this crate's.
-    let c = unsafe { &*(receiver as *const Color) };
+    let (r, g, b, a) = unsafe { known_components(receiver) };
     // SAFETY: four out-parameters, each null or writable, as the method's
     // contract says.
     unsafe {
-        for (slot, value) in [
-            (red, c.red),
-            (green, c.green),
-            (blue, c.blue),
-            (alpha, c.alpha),
-        ] {
+        for (slot, value) in [(red, r), (green, g), (blue, b), (alpha, a)] {
             if !slot.is_null() {
                 *slot = value;
             }
@@ -629,6 +752,8 @@ pub(crate) fn install() {
         "currentControlTint" => current_control_tint, c"Q16@0:8";
         "colorNamed:" => color_named, c"@24@0:8@16";
         "colorNamed:bundle:" => color_named_bundle, c"@32@0:8@16@24";
+        "colorWithCatalogName:colorName:" => color_with_catalog, c"@32@0:8@16@24";
+        "controlAccentBlueColor" => control_accent_blue, c"@16@0:8";
         "controlAlternatingRowBackgroundColors" => alternating_row_colors, c"@16@0:8";
         "alternatingContentBackgroundColors" => alternating_row_colors, c"@16@0:8";
         "colorWithCalibratedRed:green:blue:alpha:" => color_with_rgba, c"@48@0:8d16d24d32d40";
@@ -666,11 +791,123 @@ pub(crate) fn install() {
         "localizedCatalogNameComponent" => name_component, c"@16@0:8";
         "localizedColorNameComponent" => name_component, c"@16@0:8";
     });
+
+    // The catalog entry carries the same initialized components as NSColor
+    // for drawing, but conversion returns a separate component-based color.
+    let dynamic =
+        corefoundation::base::register(c"NSDynamicSystemColor", Some(class), INSTANCE_SIZE, false);
+    methods!(dynamic, {
+        "type" => system_catalog_type, c"q16@0:8";
+        "catalogNameComponent" => system_catalog_name, c"@16@0:8";
+        "colorNameComponent" => system_catalog_name, c"@16@0:8";
+        "colorSpaceName" => system_catalog_name, c"@16@0:8";
+        "resolvedColor" => system_catalog_resolved, c"@16@0:8";
+        "colorUsingColorSpace:" => system_catalog_using_space, c"@24@0:8@16";
+        "colorUsingColorSpaceName:" => system_catalog_using_name, c"@24@0:8@16";
+        "colorUsingColorSpaceName:device:" => system_catalog_using_name_device, c"@32@0:8@16@24";
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_catalog_colors_keep_their_names_and_resolve_in_the_current_appearance() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let class = |name| objc::class::ptr(objc::class::lookup(name).unwrap()) as Id;
+        let string = |text| foundation::notification::name_object(text) as Id;
+        // SAFETY: the typed sends below match the installed methods.
+        unsafe {
+            let send0: unsafe extern "C" fn(Id, Sel) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let send1: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let send2: unsafe extern "C" fn(Id, Sel, Id, Id) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let set: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
+            let kind: unsafe extern "C" fn(Id, Sel) -> isize =
+                std::mem::transmute(objc::msg::entry());
+            let colors = class(c"NSColor");
+            let appearances = class(c"NSAppearance");
+            let srgb = send0(class(c"NSColorSpace"), objc::sel::get("sRGBColorSpace"));
+            let lookup = |catalog, name| {
+                send2(
+                    colors,
+                    objc::sel::get("colorWithCatalogName:colorName:"),
+                    catalog,
+                    name,
+                )
+            };
+            let system = string("System");
+            let blue = lookup(system, string("controlAccentBlueColor"));
+            let text = lookup(system, string("controlTextColor"));
+            assert_eq!(
+                blue,
+                send0(colors, objc::sel::get("controlAccentBlueColor"))
+            );
+            assert_eq!(text, lookup(system, string("controlTextColor")));
+            for (color, name) in [(blue, "controlAccentBlueColor"), (text, "controlTextColor")] {
+                assert_eq!(
+                    objc::object::class_of(color).unwrap().name_str(),
+                    "NSDynamicSystemColor"
+                );
+                assert_eq!(kind(color, objc::sel::get("type")), 2);
+                assert_eq!(send0(color, objc::sel::get("catalogNameComponent")), system);
+                assert_eq!(
+                    send0(color, objc::sel::get("colorNameComponent")),
+                    string(name)
+                );
+                assert_eq!(
+                    send0(color, objc::sel::get("colorSpaceName")),
+                    string("NSNamedColorSpace")
+                );
+            }
+            for (appearance, gray) in [
+                (crate::appearance::AQUA, 0.0),
+                (crate::appearance::DARK_AQUA, 1.0),
+            ] {
+                let appearance = send1(
+                    appearances,
+                    objc::sel::get("appearanceNamed:"),
+                    string(appearance),
+                );
+                set(
+                    appearances,
+                    objc::sel::get("setCurrentAppearance:"),
+                    appearance,
+                );
+                for (color, expected) in [
+                    (blue, (0.0, 122.0 / 255.0, 1.0, 1.0)),
+                    (text, (gray, gray, gray, 216.0 / 255.0)),
+                ] {
+                    let resolved = send1(color, objc::sel::get("colorUsingColorSpace:"), srgb);
+                    assert!(!resolved.is_null());
+                    assert_ne!(color, resolved);
+                    assert_eq!(kind(resolved, objc::sel::get("type")), 0);
+                    assert_eq!(components(resolved), expected);
+                    assert_eq!(components(color), expected);
+                }
+            }
+            assert!(lookup(system, string("RosemaryNoSuchColor")).is_null());
+            assert!(
+                lookup(
+                    string("RosemaryNoSuchCatalog"),
+                    string("controlAccentBlueColor")
+                )
+                .is_null()
+            );
+            assert!(lookup(system, string("alloc")).is_null());
+            assert!(lookup(system, std::ptr::null_mut()).is_null());
+            set(
+                appearances,
+                objc::sel::get("setCurrentAppearance:"),
+                std::ptr::null_mut(),
+            );
+        }
+        objc::arc::pool_pop(pool);
+    }
 
     /// Every named colour answers, and answers with its own components - which
     /// is the claim one shared implementation has to earn.
