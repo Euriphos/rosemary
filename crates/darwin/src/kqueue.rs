@@ -393,7 +393,10 @@ trait ReadinessBackend: Sized {
 
 /// The portable reconstruction of a readiness set. It remains the complete
 /// implementation on hosts with neither epoll nor a Darwin kqueue.
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+#[cfg(any(
+    all(test, target_os = "linux"),
+    not(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))
+))]
 struct PollBackend {
     /// Private rather than the guest's descriptor: a duplicate keeps the queue
     /// alive after the guest closes the number it was created under.
@@ -402,7 +405,10 @@ struct PollBackend {
     levels: Mutex<HashMap<c_int, i16>>,
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+#[cfg(any(
+    all(test, target_os = "linux"),
+    not(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))
+))]
 impl Drop for PollBackend {
     fn drop(&mut self) {
         forget_waker(self.wake);
@@ -410,7 +416,10 @@ impl Drop for PollBackend {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+#[cfg(any(
+    all(test, target_os = "linux"),
+    not(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))
+))]
 impl ReadinessBackend for PollBackend {
     fn new() -> Result<(Self, c_int), c_int> {
         let wake = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
@@ -1429,10 +1438,15 @@ fn apply<B: ReadinessBackend>(
         return remove_registration(state, key);
     }
 
-    if let Some(mut pending) = state.registrations.get(&key).copied().filter(|r| {
+    let existing = state.registrations.get(&key).copied();
+    if let Some(mut pending) = existing.filter(|r| {
         r.deferred_delete
-            || (r.filter == EVFILT_MACHPORT && mach_note_vanished(r, &state.mach_ports))
+            || (r.filter == EVFILT_MACHPORT
+                && r.flags & EV_VANISHED != 0
+                && mach_note_vanished(r, &state.mach_ports))
     }) {
+        // Unlike a synthetic notification, legacy EOF leaves the filter's
+        // touch callback in play until its terminal event is delivered.
         if change.flags & EV_ENABLE != 0 {
             pending.enabled = true;
         }
@@ -1444,7 +1458,11 @@ fn apply<B: ReadinessBackend>(
         return Ok(());
     }
 
-    if change.flags & EV_ADD != 0
+    // EV_ADD attaches a new Mach knote; on an existing one it touches its
+    // filter values without replacing the original flags or its enabled state.
+    let new_or_replace =
+        change.flags & EV_ADD != 0 && !(change.filter == EVFILT_MACHPORT && existing.is_some());
+    if new_or_replace
         && change.flags & EV_CLEAR != 0
         && matches!(change.filter, EVFILT_READ | EVFILT_WRITE | EVFILT_MACHPORT)
         && !B::EDGE
@@ -1462,7 +1480,6 @@ fn apply<B: ReadinessBackend>(
         return Ok(());
     }
 
-    let existing = state.registrations.get(&key).copied();
     if change.filter == EVFILT_MACHPORT {
         if change.fflags & MACH_RCV_SYNC_PEEK != 0 {
             // FIXME (ACCURACY): sync peek requires Mach's scheduling policy.
@@ -1475,10 +1492,6 @@ fn apply<B: ReadinessBackend>(
         }
     }
     let mut mach_port = None;
-    // EV_ADD attaches a new Mach knote; on an existing one it touches its
-    // filter values without replacing the original flags or its enabled state.
-    let new_or_replace =
-        change.flags & EV_ADD != 0 && !(change.filter == EVFILT_MACHPORT && existing.is_some());
     let next = if new_or_replace {
         // A readiness filter names a descriptor, and one that is not open is
         // `EBADF` at registration rather than at the first `poll` - which is
