@@ -1,0 +1,38 @@
+name: Native Apple external reexport and loader handles oracle
+on:
+  push:
+    branches:
+      - qa/macos-reference-994bbdf9
+    paths:
+      - .github/workflows/macos-nsaddimage-external-reexport-apple.yml
+      - .github/qa/nsaddimage-external-reexport-apple/**
+permissions:
+  contents: read
+jobs:
+  apple-oracle:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Observe native re-export alias and loader visibility behavior
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nsaddimage-external-oracle"
+          {
+            git rev-parse HEAD
+            uname -m
+            sw_vers
+            clang --version
+          } | tee "$RUNNER_TEMP/nsaddimage-external-oracle/host.txt"
+          test "$(uname -m)" = x86_64
+          bash .github/qa/nsaddimage-external-reexport-apple/run.sh 2>&1 | tee "$RUNNER_TEMP/nsaddimage-external-oracle/native.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: macos-nsaddimage-external-reexport-apple
+          path: ${{ runner.temp }}/nsaddimage-external-oracle
+          if-no-files-found: error
+          retention-days: 7
