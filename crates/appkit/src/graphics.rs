@@ -4,6 +4,8 @@ use std::ffi::c_void;
 
 use corefoundation::base::CFTypeRef;
 
+const SRGB_SPACE_NAME: &str = "kCGColorSpaceSRGB";
+
 #[repr(C)]
 struct ColorSpace {
     isa: *const c_void,
@@ -741,6 +743,13 @@ fn make_space(name: CFTypeRef, components: usize) -> CFTypeRef {
     space as CFTypeRef
 }
 
+pub(crate) fn make_srgb_space() -> CFTypeRef {
+    make_space(
+        foundation::notification::name_object(SRGB_SPACE_NAME) as _,
+        3,
+    )
+}
+
 pub unsafe extern "C" fn CGColorSpaceCreateDeviceGray() -> CFTypeRef {
     make_space(std::ptr::null(), 1)
 }
@@ -793,6 +802,27 @@ pub unsafe extern "C" fn CGColorSpaceCopyName(space: CFTypeRef) -> CFTypeRef {
     }
 }
 
+/// Returns owned ICC data when the space has a supported profile. A device
+/// space describes an uncalibrated set of components and has no profile.
+pub unsafe extern "C" fn CGColorSpaceCopyICCData(space: CFTypeRef) -> CFTypeRef {
+    let Some(space) = color_space_of(space) else {
+        return std::ptr::null();
+    };
+    // SAFETY: this live space retains its name, when it has one.
+    if space.name.is_null()
+        || unsafe { foundation::string::bytes(space.name as _) } != SRGB_SPACE_NAME.as_bytes()
+    {
+        return std::ptr::null();
+    }
+    corefoundation::collections::new_data(crate::icc::srgb_profile())
+}
+
+/// Deprecated spelling of `CGColorSpaceCopyICCData`.
+pub unsafe extern "C" fn CGColorSpaceCopyICCProfile(space: CFTypeRef) -> CFTypeRef {
+    // SAFETY: the two entry points have the same input and ownership contract.
+    unsafe { CGColorSpaceCopyICCData(space) }
+}
+
 /// `CFPropertyListRef CGColorSpaceCopyPropertyList(CGColorSpaceRef)`: a named
 /// space is represented by its name. One made without a name - the device
 /// space - has no representation to give, and gets NULL.
@@ -814,6 +844,73 @@ pub unsafe extern "C" fn CGColorSpaceRelease(space: CFTypeRef) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use corefoundation::api::{CFDataGetBytePtr, CFDataGetLength, CFRelease};
+
+    fn profile_bytes(data: CFTypeRef) -> Vec<u8> {
+        assert!(!data.is_null());
+        // SAFETY: all callers hold a live CFData for the duration of this copy.
+        unsafe {
+            std::slice::from_raw_parts(CFDataGetBytePtr(data), CFDataGetLength(data) as usize)
+                .to_vec()
+        }
+    }
+
+    #[test]
+    fn color_space_profile_copies_own_usable_srgb_data() {
+        crate::bootstrap();
+        // SAFETY: owned spaces and data are released exactly once below.
+        unsafe {
+            let name = foundation::notification::name_object(SRGB_SPACE_NAME);
+            let space = CGColorSpaceCreateWithName(name as _);
+            let modern = CGColorSpaceCopyICCData(space);
+            let deprecated = CGColorSpaceCopyICCProfile(space);
+            CGColorSpaceRelease(space);
+
+            let bytes = profile_bytes(modern);
+            CFRelease(modern);
+            assert_eq!(profile_bytes(deprecated), bytes);
+            assert_eq!(&bytes[0..4], &(bytes.len() as u32).to_be_bytes());
+            assert_eq!(&bytes[16..20], b"RGB ");
+            assert_eq!(&bytes[36..40], b"acsp");
+            CFRelease(deprecated);
+
+            let unknown = foundation::notification::name_object("unsupported-space");
+            for space in [
+                CGColorSpaceCreateDeviceRGB(),
+                CGColorSpaceCreateDeviceGray(),
+                CGColorSpaceCreatePattern(std::ptr::null()),
+                CGColorSpaceCreateWithName(unknown as _),
+                std::ptr::null(),
+            ] {
+                assert!(CGColorSpaceCopyICCData(space).is_null());
+                assert!(CGColorSpaceCopyICCProfile(space).is_null());
+                CGColorSpaceRelease(space);
+            }
+        }
+    }
+
+    #[test]
+    fn appkit_color_space_shares_the_core_graphics_srgb_profile() {
+        use objc::{object::Id, sel::Sel};
+        crate::bootstrap();
+        let screen = objc::object::create_instance(objc::class::lookup(c"NSScreen").unwrap(), 0);
+        // SAFETY: typed sends match AppKit's registered methods.
+        unsafe {
+            let send: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+            let send_cg: unsafe extern "C" fn(Id, Sel) -> CFTypeRef =
+                std::mem::transmute(objc::msg::entry());
+            let space = send(screen, objc::sel::get("colorSpace"));
+            assert!(!space.is_null());
+
+            let cg_space = send_cg(space, objc::sel::get("CGColorSpace"));
+            let from_cg = CGColorSpaceCopyICCProfile(cg_space);
+            let from_appkit = send_cg(space, objc::sel::get("ICCProfileData"));
+            assert_eq!(profile_bytes(from_cg), profile_bytes(from_appkit));
+            CFRelease(from_cg);
+            assert_eq!(profile_bytes(from_appkit), crate::icc::srgb_profile());
+            objc::arc::release(screen);
+        }
+    }
 
     #[test]
     fn image_source_decodes_its_first_image() {
