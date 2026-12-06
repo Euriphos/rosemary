@@ -223,6 +223,7 @@ fn audit_identity_is_snapshotted_before_later_task_credential_changes() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn a_snapshot_cannot_claim_a_different_kernel_sender_pid() {
     let port = port();
     let address = space::address_of(port).unwrap();
@@ -352,7 +353,18 @@ fn move_message(destination: Name, names: &[Name], timeout: bool) -> i32 {
 
 fn take_moved_receive(destination: Name) -> Name {
     let mut output = [0xa5u8; 128];
-    assert_eq!(receive(destination, 0, &mut output, false), KERN_SUCCESS);
+    let status = unsafe {
+        mach_msg(
+            output.as_mut_ptr().cast(),
+            RCV_MSG | RCV_TIMEOUT,
+            0,
+            output.len() as u32,
+            destination,
+            2000,
+            MACH_PORT_NULL,
+        )
+    };
+    assert_eq!(status, KERN_SUCCESS);
     assert_eq!(word(&output, HEADER), 1);
     word(&output, HEADER + BODY)
 }
@@ -388,10 +400,12 @@ fn local_no_senders_notification_has_canonical_kernel_audit() {
 fn local_no_senders_notification_survives_failed_mach_message_move() {
     let (monitored, notify) = queued_local_no_senders();
     let destination = port();
+    let address = space::address_of(notify).unwrap();
     assert_eq!(
         move_message(destination, &[notify, notify], false),
         MACH_SEND_INVALID_RIGHT
     );
+    assert!(wire::in_transit_provenance(address).is_none());
     assert_local_kernel_notification(notify);
     for name in [monitored, notify, destination] {
         assert_eq!(
@@ -408,6 +422,7 @@ fn local_no_senders_notification_survives_failed_mach_message_move() {
 fn local_no_senders_notification_survives_mach_message_send_timeout() {
     let (monitored, notify) = queued_local_no_senders();
     let destination = port();
+    let address = space::address_of(notify).unwrap();
     space::receiver(destination)
         .unwrap()
         .set_queue_limit(0)
@@ -416,6 +431,7 @@ fn local_no_senders_notification_survives_mach_message_send_timeout() {
         move_message(destination, &[notify], true),
         MACH_SEND_TIMED_OUT
     );
+    assert!(wire::in_transit_provenance(address).is_none());
     assert_local_kernel_notification(notify);
     for name in [monitored, notify, destination] {
         assert_eq!(
@@ -449,6 +465,168 @@ fn local_no_senders_notification_survives_mach_message_move() {
             KERN_SUCCESS
         );
     }
+}
+
+/// A queued receive right still has a destination in this process before it
+/// has been adopted from the enclosing message.
+#[test]
+fn local_no_senders_notification_survives_move_to_mailbox_in_transit() {
+    let (monitored, notify) = queued_local_no_senders();
+    let mailbox = port();
+    let outer = port();
+    let mailbox_address = space::address_of(mailbox).unwrap();
+    let notify_address = space::address_of(notify).unwrap();
+    assert_eq!(move_message(outer, &[mailbox], false), KERN_SUCCESS);
+    assert_eq!(move_message(mailbox, &[notify], false), KERN_SUCCESS);
+    assert!(wire::in_transit_provenance(mailbox_address).is_some());
+    assert!(wire::in_transit_provenance(notify_address).is_some());
+    let new_mailbox = take_moved_receive(outer);
+    assert!(wire::in_transit_provenance(mailbox_address).is_none());
+    let new_notify = take_moved_receive(new_mailbox);
+    assert!(wire::in_transit_provenance(notify_address).is_none());
+    assert_local_kernel_notification(new_notify);
+    for name in [notify, mailbox] {
+        assert_eq!(
+            space::mach_port_deallocate(space::TASK_SELF, name),
+            KERN_SUCCESS
+        );
+    }
+    for name in [monitored, outer, new_mailbox, new_notify] {
+        assert_eq!(
+            space::mach_port_destroy(space::TASK_SELF, name),
+            KERN_SUCCESS
+        );
+    }
+}
+
+#[test]
+fn destroying_a_mailbox_discards_its_local_transit_index() {
+    let (monitored, notify) = queued_local_no_senders();
+    let mailbox = port();
+    let address = space::address_of(notify).unwrap();
+    assert_eq!(move_message(mailbox, &[notify], false), KERN_SUCCESS);
+    assert!(wire::in_transit_provenance(address).is_some());
+    assert_eq!(
+        space::mach_port_destroy(space::TASK_SELF, mailbox),
+        KERN_SUCCESS
+    );
+    assert!(wire::in_transit_provenance(address).is_none());
+    assert_eq!(
+        space::mach_port_deallocate(space::TASK_SELF, notify),
+        KERN_SUCCESS
+    );
+    assert_eq!(
+        space::mach_port_destroy(space::TASK_SELF, monitored),
+        KERN_SUCCESS
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn circular_local_receive_moves_do_not_retain_a_provenance_cycle() {
+    const ISOLATED: &str = "ROSEMARY_TEST_CIRCULAR_LOCAL_RECEIVE_MOVES";
+    if std::env::var_os(ISOLATED).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "mach::msg::audit_tests::circular_local_receive_moves_do_not_retain_a_provenance_cycle"])
+            .env(ISOLATED, "1").output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    // The two actual queues may carry circular receive rights until this
+    // isolated process exits, but the local receipt ownership must not.
+    let first = port();
+    let second = port();
+    let first_address = space::address_of(first).unwrap();
+    let second_address = space::address_of(second).unwrap();
+    assert_eq!(move_message(second, &[first], false), KERN_SUCCESS);
+    assert!(wire::in_transit_provenance(first_address).is_some());
+    assert_eq!(move_message(first, &[second], true), KERN_SUCCESS);
+    assert!(wire::in_transit_provenance(first_address).is_none());
+    assert!(wire::in_transit_provenance(second_address).is_none());
+}
+
+#[test]
+fn a_mailbox_moved_to_another_process_does_not_export_local_provenance() {
+    use std::io::{BufRead, Write};
+    const ISOLATED: &str = "ROSEMARY_TEST_REMOTE_TRANSIT_DESTINATION";
+    const ADDRESS: &str = "local-transit-test-address:";
+    if std::env::var_os(ISOLATED).is_some() {
+        let inbox = port();
+        println!("{ADDRESS}{}", space::address_of(inbox).unwrap());
+        std::io::stdout().flush().unwrap();
+        let mailbox = take_moved_receive(inbox);
+        let notify = take_moved_receive(mailbox);
+        let mut sequence = 0;
+        let mut size = 0;
+        let mut id = 0;
+        let mut trailer = [0xa5; 52];
+        let mut count = trailer.len() as u32;
+        // The genuinely queued notification is present, but its old process
+        // is the only one that could establish the origin.
+        assert_eq!(
+            unsafe {
+                mach_port_peek(
+                    space::TASK_SELF,
+                    notify,
+                    3 << 24,
+                    &mut sequence,
+                    &mut size,
+                    &mut id,
+                    trailer.as_mut_ptr(),
+                    &mut count,
+                )
+            },
+            KERN_FAILURE
+        );
+        let mut output = [0xa5u8; 128];
+        assert_eq!(receive(notify, 0, &mut output, false), KERN_SUCCESS);
+        assert_eq!(word(&output, 20), space::NOTIFY_NO_SENDERS as u32);
+        for name in [inbox, mailbox, notify] {
+            assert_eq!(
+                space::mach_port_destroy(space::TASK_SELF, name),
+                KERN_SUCCESS
+            );
+        }
+        return;
+    }
+
+    let (monitored, notify) = queued_local_no_senders();
+    let mailbox = port();
+    let address = space::address_of(notify).unwrap();
+    assert_eq!(move_message(mailbox, &[notify], false), KERN_SUCCESS);
+    assert!(wire::in_transit_provenance(address).is_some());
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "mach::msg::audit_tests::a_mailbox_moved_to_another_process_does_not_export_local_provenance", "--nocapture"])
+        .env(ISOLATED, "1").stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let destination: wire::Address = (&mut stdout)
+        .lines()
+        .map_while(Result::ok)
+        .find_map(|line| {
+            line.find(ADDRESS)
+                .map(|at| line[at + ADDRESS.len()..].to_string())
+        })
+        .expect("child published a normal Mach mailbox")
+        .parse()
+        .unwrap();
+    let remote = space::insert_send(destination);
+    assert_eq!(move_message(remote, &[mailbox], false), KERN_SUCCESS);
+    assert!(wire::in_transit_provenance(address).is_none());
+    assert!(child.wait().unwrap().success());
+    for name in [remote, mailbox, notify] {
+        assert_eq!(
+            space::mach_port_deallocate(space::TASK_SELF, name),
+            KERN_SUCCESS
+        );
+    }
+    assert_eq!(
+        space::mach_port_destroy(space::TASK_SELF, monitored),
+        KERN_SUCCESS
+    );
 }
 
 /// A remote runtime still sends genuine notifications, but the receiver
