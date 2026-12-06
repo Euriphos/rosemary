@@ -4411,6 +4411,19 @@ pub static SIGNATURES: &[FunctionAbi] = &[
         U32,
         P
     ),
+    sig!("mach_port_peek", I32, U32, U32, U32, P, P, P, P, P),
+    sig!(
+        "_kernelrpc_mach_port_peek",
+        I32,
+        U32,
+        U32,
+        U32,
+        P,
+        P,
+        P,
+        P,
+        P
+    ),
     sig!("mach_vm_read", I32, U32, U64, U64, P, P),
     sig!("mach_vm_region_recurse", I32, U32, P, P, P, P, P),
     sig!("mig_dealloc_reply_port", V, U32),
@@ -4429,6 +4442,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // pointers to arrays of those, so none of them needs translating - see the
     // note on the MIG routines above.
     sig!("mach_task_self", U32),
+    sig!("task_self_trap", U32),
     sig!("mach_continuous_time", U64),
     sig!("mach_error", V, P, I32),
     // `mach_msg` with a separate reply buffer: the same seven arguments, then
