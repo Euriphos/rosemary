@@ -722,8 +722,10 @@ mod tests {
                     );
                     assert!(
                         pixels
-                            .chunks_exact(4)
-                            .all(|pixel| pixel == [246, 246, 246, 255])
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .all(|pixel| *pixel == [246, 246, 246, 255])
                     );
                     cg::CGContextRelease(context);
                 }
