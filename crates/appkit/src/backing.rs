@@ -4776,17 +4776,18 @@ pub(crate) unsafe extern "C" fn shared_color_space(_receiver: Id, _sel: Sel) -> 
 /// `-[NSColorSpace CGColorSpace]`, which the caller does not own.
 unsafe extern "C" fn cg_color_space(_receiver: Id, _sel: Sel) -> *const c_void {
     static SPACE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    // SAFETY: creates an object this runtime keeps for the process.
-    *SPACE.get_or_init(|| unsafe { crate::graphics::CGColorSpaceCreateDeviceRGB() } as usize)
-        as *const c_void
+    // The virtual display and AppKit both draw in this named sRGB space.
+    *SPACE.get_or_init(|| crate::graphics::make_srgb_space() as usize) as *const c_void
 }
 
 /// `-[NSColorSpace ICCProfileData]`: the one space's sRGB profile, kept for
 /// the process like the space itself.
-unsafe extern "C" fn icc_profile_data(_receiver: Id, _sel: Sel) -> Id {
+unsafe extern "C" fn icc_profile_data(receiver: Id, sel: Sel) -> Id {
     static DATA: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *DATA.get_or_init(|| corefoundation::collections::new_data(crate::icc::srgb_profile()) as usize)
-        as Id
+    *DATA.get_or_init(|| {
+        // SAFETY: the backing space is live for the process, and we keep the copy.
+        unsafe { crate::graphics::CGColorSpaceCopyICCData(cg_color_space(receiver, sel)) as usize }
+    }) as Id
 }
 
 pub(crate) fn install() {
