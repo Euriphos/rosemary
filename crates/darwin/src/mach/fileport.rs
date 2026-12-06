@@ -196,13 +196,14 @@ fn fail(error: libc::c_int) -> libc::c_int {
 
 /// `int fileport_makeport(int fd, fileport_t *port)`.
 pub unsafe extern "C" fn fileport_makeport(fd: libc::c_int, out: *mut Name) -> libc::c_int {
-    if out.is_null() {
-        return fail(libc::EFAULT);
-    }
     let fileport = match created(fd) {
         Ok(fileport) => fileport,
         Err(error) => return fail(error),
     };
+    if out.is_null() {
+        drop(fileport);
+        return fail(libc::EFAULT);
+    }
     let name = space::insert(space::Right::Fileport { fileport, refs: 1 });
     if unsafe { super::local::write(out as u64, &name.to_ne_bytes()) }.is_err() {
         space::mach_port_deallocate(space::TASK_SELF, name);
@@ -382,13 +383,42 @@ mod tests {
     }
 
     #[test]
+    fn fileport_validates_the_descriptor_before_copyout() {
+        // SAFETY: null is a supported error path for the output pointer.
+        assert_eq!(unsafe { fileport_makeport(-1, core::ptr::null_mut()) }, -1);
+        assert_eq!(crate::errno::get(), libc::EBADF);
+
+        let (reader, writer) = std::io::pipe().unwrap();
+        // SAFETY: the writer is a live descriptor and null is checked.
+        assert_eq!(
+            unsafe { fileport_makeport(writer.as_raw_fd(), core::ptr::null_mut()) },
+            -1
+        );
+        assert_eq!(crate::errno::get(), libc::EFAULT);
+        drop(writer);
+
+        // No HLE descriptor or transient native right should keep the write end
+        // open. Allow time for the host to dispose of the native fileport.
+        let fd = reader.as_raw_fd();
+        let mut byte = 0u8;
+        let mut ready = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: fd is live and both passed buffers are writable.
+        unsafe {
+            assert_eq!(libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK), 0);
+            assert_eq!(libc::poll(&raw mut ready, 1, 2000), 1);
+            assert_eq!(libc::read(fd, (&raw mut byte).cast(), 1), 0);
+        }
+    }
+
+    #[test]
     fn invalid_and_non_file_descriptors_are_refused_by_name() {
         let mut port = MACH_PORT_NULL;
         assert_eq!(unsafe { fileport_makeport(-1, &mut port) }, -1);
         assert_eq!(crate::errno::get(), libc::EBADF);
-        assert_eq!(unsafe { fileport_makeport(0, core::ptr::null_mut()) }, -1);
-        assert_eq!(crate::errno::get(), libc::EFAULT);
-
         #[cfg(target_os = "linux")]
         {
             let event = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
