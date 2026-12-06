@@ -344,6 +344,18 @@ pub fn receiver(name: Name) -> Option<Arc<Receiver>> {
     }
 }
 
+/// Resolve a destination to its local receive right, if this process still
+/// owns it. Remote rights never carry the local notification registry.
+pub(super) fn receiver_at(address: Address) -> Option<Arc<Receiver>> {
+    let guard = space().read().unwrap_or_else(|e| e.into_inner());
+    guard.names.values().find_map(|right| match right {
+        Right::Receive(port) if port.receiver.address() == address => {
+            Some(Arc::clone(&port.receiver))
+        }
+        _ => None,
+    })
+}
+
 /// XNU `ipc_port_translate_receive`: resolves `name` in `task` to a receive
 /// right, distinguishing `KERN_INVALID_TASK`, `KERN_INVALID_NAME`, and
 /// `KERN_INVALID_RIGHT`.
