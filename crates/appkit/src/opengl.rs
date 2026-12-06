@@ -930,8 +930,39 @@ fn gl_debug() -> bool {
 /// does: a thread binding a window another thread still has bound - often only
 /// lingering, see [`clear_current_context`] - asks that thread's context to be
 /// let go first.
-static BOUND: std::sync::Mutex<Vec<(std::thread::ThreadId, usize, usize)>> =
-    std::sync::Mutex::new(Vec::new());
+struct Bindings {
+    current: Vec<(std::thread::ThreadId, usize, usize)>,
+    in_flight: usize,
+    shutting_down: bool,
+}
+
+static BOUND: std::sync::Mutex<Bindings> = std::sync::Mutex::new(Bindings {
+    current: Vec::new(),
+    in_flight: 0,
+    shutting_down: false,
+});
+
+/// SDL can bind while creating a context, before the final make-current.
+/// Reserve the whole operation without holding the gate across window setup
+/// or the wait for a context another thread owns.
+struct BindingAttempt;
+
+impl BindingAttempt {
+    fn begin() -> Option<Self> {
+        let mut bound = BOUND.lock().unwrap_or_else(|e| e.into_inner());
+        if bound.shutting_down {
+            return None;
+        }
+        bound.in_flight += 1;
+        Some(Self)
+    }
+}
+
+impl Drop for BindingAttempt {
+    fn drop(&mut self) {
+        BOUND.lock().unwrap_or_else(|e| e.into_inner()).in_flight -= 1;
+    }
+}
 
 /// Physical SDL family retirement waits until every thread that had an old
 /// GL drawable bound relinquishes that drawable. The SDL Vulkan lifetime
@@ -956,7 +987,7 @@ pub(crate) fn protect_family_for_teardown(root: sdl3::Window) {
     }
     let bound = BOUND.lock().unwrap_or_else(|e| e.into_inner());
     let mut retired = RETIRED_DRAWABLES.lock().unwrap_or_else(|e| e.into_inner());
-    for &(thread, window, _) in bound.iter() {
+    for &(thread, window, _) in &bound.current {
         if !keys.contains(&window) {
             continue;
         }
@@ -1012,6 +1043,9 @@ fn bind_native_context(
     native: sdl3::GlContext,
 ) -> Option<bool> {
     let mut bound = BOUND.lock().unwrap_or_else(|e| e.into_inner());
+    if bound.shutting_down {
+        return None;
+    }
     let already =
         sdl3::video::gl_current_context() == native && sdl3::video::gl_current_window() == window;
     if !already && !sdl3::video::gl_make_current(window, native) {
@@ -1019,7 +1053,7 @@ fn bind_native_context(
     }
     #[cfg(test)]
     pause_native_bind_for_test(window);
-    note_bound_locked(&mut bound, receiver, window);
+    note_bound_locked(&mut bound.current, receiver, window);
     Some(already)
 }
 
@@ -1090,7 +1124,8 @@ fn restore_popup_swap_interval(receiver: Id, native: sdl3::GlContext, window: sd
 /// Only its owning thread may call SDL_GL_MakeCurrent. A context current on
 /// another thread is repaired from that thread's next GL/AppKit boundary.
 pub(crate) fn popup_rehomed(old: sdl3::Window, new: sdl3::Window) {
-    if sdl3::video::gl_current_window() != old {
+    let mut bound = BOUND.lock().unwrap_or_else(|e| e.into_inner());
+    if bound.shutting_down || sdl3::video::gl_current_window() != old {
         return;
     }
     let native = sdl3::video::gl_current_context();
@@ -1098,8 +1133,8 @@ pub(crate) fn popup_rehomed(old: sdl3::Window, new: sdl3::Window) {
         return;
     }
     let me = std::thread::current().id();
-    let mut bound = BOUND.lock().unwrap_or_else(|e| e.into_inner());
     let receiver = bound
+        .current
         .iter()
         .find(|(thread, window, _)| *thread == me && *window == old as usize)
         .map(|(_, _, context)| *context as Id);
@@ -1107,7 +1142,7 @@ pub(crate) fn popup_rehomed(old: sdl3::Window, new: sdl3::Window) {
         return;
     };
     if sdl3::video::gl_make_current(new, native) {
-        note_bound_locked(&mut bound, receiver, new);
+        note_bound_locked(&mut bound.current, receiver, new);
         drop(bound);
         restore_popup_swap_interval(receiver, native, new);
         chrome_blit::fit_viewport(drawable_window(context_of(receiver)), new, native);
@@ -1128,6 +1163,9 @@ fn restore_current_drawable(receiver: Id) {
     if window.is_null() || sdl3::video::gl_current_window() == window {
         return;
     }
+    let Some(_attempt) = BindingAttempt::begin() else {
+        return;
+    };
     let cell = shared_of(context);
     let state = cell.state.lock().unwrap_or_else(|e| e.into_inner());
     let me = std::thread::current().id();
@@ -1155,19 +1193,41 @@ fn restore_current_drawable(receiver: Id) {
 
 /// Unbind whatever SDL has current on this thread.
 fn unbind_here() {
-    let me = std::thread::current().id();
     let mut bound = BOUND.lock().unwrap_or_else(|e| e.into_inner());
-    if sdl3::video::gl_make_current(std::ptr::null_mut(), std::ptr::null_mut()) {
-        bound.retain(|(thread, _, _)| *thread != me);
-        release_retired_drawables(me, None);
+    if !bound.shutting_down {
+        unbind_locked(&mut bound);
     }
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn unbind_for_video_shutdown() {
-    if !sdl3::video::gl_current_context().is_null() {
-        unbind_here();
+fn unbind_locked(bound: &mut Bindings) -> bool {
+    // SDL's current context belongs to this thread. When SDL already reports
+    // none, our bookkeeping for this thread can be stale.
+    if !sdl3::video::gl_current_context().is_null()
+        && !sdl3::video::gl_make_current(std::ptr::null_mut(), std::ptr::null_mut())
+    {
+        return false;
     }
+    let me = std::thread::current().id();
+    bound.current.retain(|(thread, _, _)| *thread != me);
+    release_retired_drawables(me, None);
+    true
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn prepare_for_video_shutdown() -> bool {
+    let mut bound = match BOUND.try_lock() {
+        Ok(bound) => bound,
+        Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+        // A native make-current may require the video owner's attention.
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    if bound.in_flight != 0 || !unbind_locked(&mut bound) || !bound.current.is_empty() {
+        // Another thread may be parked with EGL still current. Its drawable
+        // must remain live unless that thread actually relinquishes it.
+        return false;
+    }
+    bound.shutting_down = true;
+    true
 }
 
 /// Wait for any other thread that has `window` bound through a context other
@@ -1180,6 +1240,7 @@ fn claim_window(receiver: Id, window: sdl3::Window) {
     let holder = BOUND
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .current
         .iter()
         .find(|(thread, held, context)| {
             *thread != me && *held == window as usize && *context != receiver as usize
@@ -1339,6 +1400,13 @@ pub fn going_idle(idle: darwin::idle::Idle) {
 }
 
 unsafe extern "C" fn make_current_context(receiver: Id, _sel: Sel) {
+    make_current(receiver);
+}
+
+fn make_current(receiver: Id) -> bool {
+    let Some(_attempt) = BindingAttempt::begin() else {
+        return false;
+    };
     // A different context still bound here underneath is let go properly, so
     // its owner is cleared and any thread waiting for it is woken.
     let lingering = LINGERING.replace(std::ptr::null_mut());
@@ -1442,6 +1510,7 @@ unsafe extern "C" fn make_current_context(receiver: Id, _sel: Sel) {
 
     CURRENT.set(receiver);
     BINDING.with(|binding| binding.0.set(receiver));
+    true
 }
 
 /// `ROSEMARY_GL_DEBUG`: report every message the GL driver has about the calls
@@ -1701,9 +1770,11 @@ pub unsafe extern "C" fn CGLSetCurrentContext(ctx: CGLContextObj) -> i32 {
         return 0;
     }
     if let Some(receiver) = handle_in(ctx) {
-        // SAFETY: a context of this crate's, which is what the registry says.
-        unsafe { make_current_context(receiver, objc::sel::register(c"makeCurrentContext")) };
-        return 0;
+        return if make_current(receiver) {
+            0
+        } else {
+            kCGLBadContext
+        };
     }
     kCGLBadContext
 }
@@ -2873,6 +2944,87 @@ mod chrome_blit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_shutdown_preserves_foreign_gl_and_clears_the_owners_record() {
+        use std::sync::mpsc::channel;
+        use std::time::{Duration, Instant};
+
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() || !sdl3::isolated::run_here() {
+            return;
+        }
+        assert!(sdl3::video::init_video(), "SDL video: {}", sdl3::error());
+        if !sdl3::video::host_is_wayland() {
+            return;
+        }
+        let flags = sdl3::video::flags::OPENGL | sdl3::video::flags::HIDDEN;
+        let make = |name| {
+            let window = sdl3::video::create_window(name, 16, 16, flags).expect("SDL GL window");
+            let context = sdl3::video::gl_create_context(window).expect("SDL GL context");
+            (window, context)
+        };
+        let (owner_window, owner_context) = make(c"owner OpenGL");
+        let (worker_window, worker_context) = make(c"parked OpenGL");
+        let receiver = std::ptr::null_mut();
+        assert!(bind_native_context(receiver, owner_window, owner_context).is_some());
+
+        let in_flight = BindingAttempt::begin().unwrap();
+        assert!(!prepare_for_video_shutdown());
+        assert_eq!(sdl3::video::gl_current_context(), owner_context);
+        drop(in_flight);
+
+        let (ready, parked) = channel();
+        let (resume, next) = channel();
+        let worker_addr = worker_window as usize;
+        let context_addr = worker_context as usize;
+        let worker = std::thread::spawn(move || {
+            let window = worker_addr as sdl3::Window;
+            let context = context_addr as sdl3::GlContext;
+            assert!(bind_native_context(std::ptr::null_mut(), window, context).is_some());
+            ready.send(()).unwrap();
+            next.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(sdl3::video::gl_current_context(), context);
+            assert_eq!(sdl3::video::gl_current_window(), window);
+            unbind_here();
+            assert!(sdl3::video::gl_current_context().is_null());
+        });
+        parked.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        assert!(!crate::window::shutdown_wayland_video());
+        assert!(sdl3::video::gl_current_context().is_null());
+        assert!(sdl3::video::live_window_id(worker_window).is_some());
+
+        // Clear through SDL directly to leave the owner's bookkeeping stale.
+        assert!(bind_native_context(receiver, owner_window, owner_context).is_some());
+        assert!(sdl3::video::gl_make_current(
+            std::ptr::null_mut(),
+            std::ptr::null_mut()
+        ));
+        let me = std::thread::current().id();
+        let has_owner = || {
+            BOUND
+                .lock()
+                .unwrap()
+                .current
+                .iter()
+                .any(|entry| entry.0 == me)
+        };
+        assert!(has_owner());
+        let start = Instant::now();
+        assert!(!crate::window::shutdown_wayland_video());
+        assert!(start.elapsed() < HANDOFF);
+        assert!(!has_owner());
+        assert!(sdl3::video::video_up());
+
+        resume.send(()).unwrap();
+        worker.join().unwrap();
+        sdl3::video::gl_destroy_context(owner_context);
+        sdl3::video::gl_destroy_context(worker_context);
+        assert!(crate::window::shutdown_wayland_video());
+        assert!(!sdl3::video::video_up());
+        assert!(BindingAttempt::begin().is_none());
+    }
 
     fn test_context() -> Id {
         crate::bootstrap();

@@ -721,7 +721,9 @@ pub fn shutdown_wayland_video() -> bool {
         // Entering host finalizers would race SDL's live Wayland reader.
         return false;
     }
-    crate::opengl::unbind_for_video_shutdown();
+    if !crate::opengl::prepare_for_video_shutdown() {
+        return false;
+    }
     for (window, id) in sdl3::video::live_windows() {
         if sdl3::video::live_window_id(window) == Some(id) {
             destroy_sdl_window(window, true);
