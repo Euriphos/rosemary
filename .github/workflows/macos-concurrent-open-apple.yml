@@ -1,0 +1,48 @@
+name: Native Apple concurrent dlopen and ordinary replacement control
+on:
+  push:
+    branches:
+      - qa/macos-concurrent-open-20261206
+    paths:
+      - .github/workflows/macos-concurrent-open-apple.yml
+      - .github/qa/concurrent-open-apple/**
+permissions:
+  contents: read
+jobs:
+  apple-oracle:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Observe Apple constructor serialization and live pathname replacement
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/concurrent-open-apple"
+          mkdir -p "$out/bin" "$RUNNER_TEMP/concurrent-open-scratch"
+          {
+            git rev-parse HEAD
+            uname -m
+            sw_vers
+            clang --version
+            printf 'runner=%s os=%s arch=%s image=%s version=%s\n' "$RUNNER_NAME" "$RUNNER_OS" "$RUNNER_ARCH" "${ImageOS:-}" "${ImageVersion:-}"
+            printf 'workflow_run=%s attempt=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          } | tee "$out/host.txt"
+          test "$(uname -m)" = x86_64
+          src=.github/qa/concurrent-open-apple
+          clang -arch x86_64 -Wall -Wextra -Werror -dynamiclib -DGENERATION=101 "$src/library.c" -install_name @loader_path/libConcurrent173471.dylib -o "$out/bin/libConcurrent173471.dylib"
+          clang -arch x86_64 -Wall -Wextra -Werror -dynamiclib -DGENERATION=201 "$src/library.c" -install_name @loader_path/libConcurrent173471.dylib -o "$out/bin/libNext173471.dylib"
+          clang -arch x86_64 -Wall -Wextra -Werror "$src/probe.c" -o "$out/bin/probe"
+          scratch="$RUNNER_TEMP/concurrent-open-scratch"
+          cp "$out/bin/"* "$scratch/"
+          "$scratch/probe" concurrent "$scratch/libConcurrent173471.dylib" 2>&1 | tee "$out/concurrent.log"
+          "$scratch/probe" replacement "$scratch/libConcurrent173471.dylib" "$scratch/libNext173471.dylib" 2>&1 | tee "$out/replacement.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: macos-concurrent-open-apple
+          path: ${{ runner.temp }}/concurrent-open-apple
+          if-no-files-found: error
+          retention-days: 7
