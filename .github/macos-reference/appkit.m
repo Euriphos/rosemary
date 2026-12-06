@@ -1,0 +1,147 @@
+#import <AppKit/AppKit.h>
+#import <CoreServices/CoreServices.h>
+#import <QuartzCore/QuartzCore.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+
+@interface CATransaction (Probe)
++ (BOOL)addCommitHandler:(void (^)(void))block forPhase:(int)phase;
+@end
+
+static const char *text(NSString *value) { return value ? value.UTF8String : "(nil)"; }
+
+static int colors(int dark) {
+    NSAppearance *appearance = [NSAppearance appearanceNamed:dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+    if (appearance) [NSAppearance setCurrentAppearance:appearance];
+    const char *names[] = {"alternateSelectedControlColor","controlAccentColor","controlBackgroundColor",
+        "controlDarkShadowColor","controlHighlightColor","controlLightHighlightColor","controlShadowColor",
+        "controlTextColor","disabledControlTextColor","headerColor","highlightColor","keyboardFocusIndicatorColor",
+        "scrollBarColor","secondarySelectedControlColor","selectedMenuItemTextColor","selectedTextColor",
+        "selectedTextBackgroundColor","shadowColor","textColor","windowBackgroundColor","windowFrameColor","windowFrameTextColor"};
+    for (unsigned i=0;i<sizeof(names)/sizeof(names[0]);i++) {
+        SEL sel=sel_registerName(names[i]);
+        printf("%s ",names[i]);
+        if (![NSColor respondsToSelector:sel]) { puts("missing"); continue; }
+        NSColor *color=((id(*)(id,SEL))objc_msgSend)([NSColor class],sel);
+        if (!color) { puts("nil"); continue; }
+        long type = [color respondsToSelector:@selector(type)] ? color.type : -1;
+        printf("class=%s type=%ld",object_getClassName(color),type);
+        if (type==NSColorTypeCatalog) {
+            printf(" labels=%s/%s",text(color.catalogNameComponent),text(color.colorNameComponent));
+        }
+        if ([color respondsToSelector:@selector(colorUsingColorSpace:)] && [NSColorSpace respondsToSelector:@selector(sRGBColorSpace)]) {
+            NSColor *rgb=[color colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+            if (rgb) {
+                CGFloat r=0,g=0,b=0,a=0;
+                [rgb getRed:&r green:&g blue:&b alpha:&a];
+                printf(" rgba=%.6f,%.6f,%.6f,%.6f",(double)r,(double)g,(double)b,(double)a);
+            } else printf(" rgba=(nil)");
+        }
+        putchar('\n'); fflush(stdout);
+    }
+    return 0;
+}
+
+static NSString *symbol_string(void *lib,const char *name) {
+    if (!lib) return nil;
+    NSString **slot=(NSString **)dlsym(lib,name);
+    return slot ? *slot : nil;
+}
+
+static int workspace(void) {
+    void *lib=dlopen("/System/Library/Frameworks/AppKit.framework/AppKit",RTLD_LAZY);
+    for (NSString *name in @[@"NSWorkspaceWillPowerOffNotification",@"NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification"]) {
+        NSString *s=symbol_string(lib,name.UTF8String);
+        NSString *g=symbol_string(RTLD_DEFAULT,name.UTF8String);
+        printf("%s=%s same=%d\n",name.UTF8String,text(s),s && s==g);
+    }
+    return 0;
+}
+
+static int uti(void) {
+    void *lib=dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices",RTLD_LAZY);
+    NSString *tag=symbol_string(lib,"kUTTagClassNSPboardType");
+    NSString *g=symbol_string(RTLD_DEFAULT,"kUTTagClassNSPboardType");
+    printf("tag=%s same=%d\n",text(tag),tag && tag==g);
+    if (!tag) return 3;
+    for (NSString *v in @[@"WebURLsWithTitlesPboardType",@"NSStringPboardType",@"NSFilenamesPboardType",@"public.utf8-plain-text"]) {
+        CFStringRef id=UTTypeCreatePreferredIdentifierForTag((CFStringRef)tag,(CFStringRef)v,NULL);
+        CFStringRef back=id ? UTTypeCopyPreferredTagWithClass(id,(CFStringRef)tag) : NULL;
+        printf("%s type=%s tag=%s\n",text(v),text((NSString *)id),text((NSString *)back));
+        if (back) CFRelease(back);
+        if (id) CFRelease(id);
+    }
+    return 0;
+}
+
+static char trace[200];
+static unsigned used;
+static void mark(char v) { if (used+1<sizeof(trace)) { trace[used++]=v; trace[used]='\0'; } }
+static void clear(void) { used=0; trace[0]='\0'; }
+static void report(const char *point) { printf("%s trace=%s\n",point,trace); fflush(stdout); }
+static void add(char marker,int phase) {
+    @try {
+        BOOL result=[CATransaction addCommitHandler:^{mark(marker);} forPhase:phase];
+        printf("add %c phase=%d accepted=%d\n",marker,phase,!!result);
+    } @catch(NSException *exception) { printf("add %c phase=%d exception=%s\n",marker,phase,text(exception.name)); }
+}
+static void tick(CFRunLoopTimerRef timer,void *unused) { (void)timer;(void)unused; }
+static void runloop(void) {
+    CFRunLoopTimerRef timer=CFRunLoopTimerCreate(NULL,CFAbsoluteTimeGetCurrent()+0.02,0,0,0,tick,NULL);
+    CFRunLoopAddTimer(CFRunLoopGetCurrent(),timer,kCFRunLoopDefaultMode);
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.06,false);
+    CFRunLoopTimerInvalidate(timer);
+    CFRelease(timer);
+}
+static int transaction(const char *mode) {
+    if (![CATransaction respondsToSelector:@selector(addCommitHandler:forPhase:)]) { puts("missing addCommitHandler:forPhase:"); return 3; }
+    clear();
+    if (!strcmp(mode,"nested")) {
+        [CATransaction begin];
+        add('a',1);
+        [CATransaction begin]; add('b',1); add('c',2); [CATransaction commit];
+        report("inner commit");
+        [CATransaction commit]; report("outer commit");
+        [CATransaction flush]; report("flush");
+    } else if (!strcmp(mode,"order")) {
+        [CATransaction begin];
+        for (int i=0;i<6;i++) add((char)('0'+i),i);
+        add('A',1);
+        [CATransaction setCompletionBlock:^{mark('C');}];
+        [CATransaction commit]; report("commit");
+        [CATransaction flush]; report("flush");
+        runloop(); report("runloop");
+    } else if (!strcmp(mode,"reentrant1") || !strcmp(mode,"reentrant2")) {
+        int phase=!strcmp(mode,"reentrant1") ? 1:2;
+        [CATransaction begin];
+        BOOL installed=[CATransaction addCommitHandler:^{
+            mark('X'); add('p',0); add('s',phase); add('n',phase==1 ? 2:5);
+        } forPhase:phase];
+        printf("outer installed=%d\n",!!installed);
+        [CATransaction commit]; report("commit");
+        [CATransaction flush]; report("first flush");
+        runloop(); report("runloop"); [CATransaction flush]; report("second flush");
+    } else {
+        if (strstr(mode,"setting")) [CATransaction setDisableActions:YES];
+        add('a',1); report("added");
+        if (strstr(mode,"commit")) {
+            @try { [CATransaction commit]; } @catch(NSException *e) { printf("commit exception=%s\n",text(e.name)); }
+        } else if (strstr(mode,"flush")) [CATransaction flush];
+        else runloop();
+        report("after");
+    }
+    return 0;
+}
+
+int main(int argc,char **argv) {
+    if (argc!=2) return 64;
+    @autoreleasepool {
+        if (!strncmp(argv[1],"colors-",7)) return colors(!strcmp(argv[1],"colors-dark"));
+        if (!strcmp(argv[1],"workspace")) return workspace();
+        if (!strcmp(argv[1],"uti")) return uti();
+        return transaction(argv[1]);
+    }
+}

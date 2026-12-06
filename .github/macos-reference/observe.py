@@ -16,6 +16,8 @@ CASES = (
     ("ports", "moved-context"),
     ("ports", "empty-set"), ("events", "all"), ("extra", "all"),
     ("colors", "light"), ("colors", "dark"),
+    *(("appkit", mode) for mode in ("colors-light", "colors-dark", "workspace", "uti", "order", "nested", "reentrant1", "reentrant2", "implicit-flush", "implicit-commit", "implicit-runloop", "setting-flush", "setting-commit", "setting-runloop")),
+    ("media","aperture"), ("media","key"),
 )
 
 
@@ -74,7 +76,9 @@ def main():
     for name, file, flags in (("bundle", "bundle.m", ["-framework", "Foundation"]),
                               ("ports", "ports.c", []), ("events", "events.c", []),
                               ("extra", "extra.m", ["-framework", "Foundation"]),
-                              ("colors", "colors.m", ["-framework", "AppKit", "-framework", "Foundation"])):
+                              ("colors", "colors.m", ["-framework", "AppKit", "-framework", "Foundation"]),
+                              ("appkit","appkit.m",["-framework","AppKit","-framework","Foundation","-framework","QuartzCore","-framework","CoreServices","-framework","CoreFoundation","-fblocks"]),
+                              ("media","media.m",["-framework","Foundation","-framework","CoreMedia","-framework","CoreFoundation","-framework","VideoToolbox"])):
         command = ["xcrun", "--sdk", "macosx", "clang", "-arch", "x86_64",
                    "-mmacosx-version-min=10.15", "-O1", "-Wall", "-Wextra",
                    str(HERE / file), *flags, "-o", str(out / name)]

@@ -1,0 +1,38 @@
+#import <Foundation/Foundation.h>
+#import <CoreMedia/CoreMedia.h>
+#import <VideoToolbox/VideoToolbox.h>
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+
+static void aperture(NSDictionary *aperture, const char *label) {
+    NSDictionary *ext=aperture ? @{(NSString *)kCMFormatDescriptionExtension_CleanAperture:aperture} : nil;
+    CMVideoFormatDescriptionRef description=NULL;
+    OSStatus rc=CMVideoFormatDescriptionCreate(NULL,kCMVideoCodecType_H264,640,480,(CFDictionaryRef)ext,&description);
+    printf("%s create=%d",label,(int)rc);
+    if (rc==0 && description) {
+        for (int flip=0;flip<2;flip++) {
+            CGRect r=CMVideoFormatDescriptionGetCleanAperture(description,flip);
+            printf(" rect%d=%.3f,%.3f,%.3f,%.3f",flip,(double)r.origin.x,(double)r.origin.y,(double)r.size.width,(double)r.size.height);
+        }
+        CFRelease(description);
+    }
+    putchar('\n');fflush(stdout);
+}
+int main(int argc, char **argv) {
+    if (argc!=2) return 64;
+    @autoreleasepool {
+        if (!strcmp(argv[1],"aperture")) {
+            aperture(nil,"no extension");
+            aperture(@{@"Width":@600,@"Height":@440,@"HorizontalOffset":@3,@"VerticalOffset":@7},"integer");
+            aperture(@{@"Width":@630.5,@"Height":@470,@"HorizontalOffset":@(-1.25),@"VerticalOffset":@2.5},"fractional");
+        } else {
+            void *lib=dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox",RTLD_LAZY);
+            const char *key="kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder";
+            CFStringRef *slot=lib ? dlsym(lib,key):NULL;
+            CFStringRef *flat=dlsym(RTLD_DEFAULT,key);
+            printf("require-hardware=%s same=%d\n",slot && *slot ? [(NSString *)*slot UTF8String]:"(missing)",slot && flat && *slot==*flat);
+        }
+        return 0;
+    }
+}
