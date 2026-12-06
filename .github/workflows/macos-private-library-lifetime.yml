@@ -1,0 +1,56 @@
+name: Native Apple private library lifetime fixture
+on:
+  push:
+    branches:
+      - qa/macos-reference-994bbdf9
+    paths:
+      - .github/workflows/macos-private-library-lifetime.yml
+      - .github/qa/private-library-lifetime-fixture/**
+permissions:
+  contents: read
+jobs:
+  apple-lifetime:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build and run every independent private fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          results="$RUNNER_TEMP/private-lifetime"
+          mkdir -p "$results"
+          {
+            git rev-parse HEAD
+            uname -m
+            sw_vers
+            clang --version
+          } | tee "$results/host.txt"
+          test "$(uname -m)" = x86_64
+          cd .github/qa/private-library-lifetime-fixture
+          bash build.sh 2>&1 | tee "$results/build.log"
+          find build -type f -exec file {} \; | tee "$results/file.txt"
+          find build -type f -exec otool -L {} \; | tee "$results/dependencies.txt"
+          tar -czf "$results/compiled-x86_64-fixtures.tar.gz" -C build .
+          shasum -a 256 "$results/compiled-x86_64-fixtures.tar.gz" | tee "$results/compiled.sha256"
+          printf 'graph\tmode\texit\n' > "$results/cases.tsv"
+          status=0
+          for graph in linear diamond; do
+            for mode in none root middle leaf; do
+              rc=0
+              (cd "build/$graph" && ./guest "$graph" "$mode") 2>&1 | tee "$results/$graph-$mode.log" || rc=$?
+              printf '%s\t%s\t%s\n' "$graph" "$mode" "$rc" >> "$results/cases.tsv"
+              if [[ "$rc" != 0 ]]; then status=1; fi
+            done
+          done
+          cat "$results/cases.tsv"
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: macos-private-library-lifetime-fixture
+          path: ${{ runner.temp }}/private-lifetime
+          if-no-files-found: error
+          retention-days: 7
