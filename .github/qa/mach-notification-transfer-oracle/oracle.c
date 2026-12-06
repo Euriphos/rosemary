@@ -56,6 +56,21 @@ static transfer_t transfer(mach_port_t destination, mach_port_t moved) {
     msg.port.type = MACH_MSG_PORT_DESCRIPTOR;
     return msg;
 }
+static void send_move(mach_port_t destination, mach_port_t moved) {
+    transfer_t tx = transfer(destination, moved);
+    check(mach_msg(&tx.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT, sizeof(tx), 0,
+                   MACH_PORT_NULL, 1000, MACH_PORT_NULL), "send move-receive descriptor");
+}
+static mach_port_t take_move(mach_port_t destination) {
+    union { transfer_t message; unsigned char bytes[1024]; } received = {0};
+    check(mach_msg(&received.message.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof(received),
+                   destination, 1000, MACH_PORT_NULL), "receive moved right");
+    assert(received.message.header.msgh_id == 1337);
+    assert(received.message.body.msgh_descriptor_count == 1);
+    assert(received.message.port.disposition == MACH_MSG_TYPE_PORT_RECEIVE);
+    assert(received.message.port.type == MACH_MSG_PORT_DESCRIPTOR);
+    return received.message.port.name;
+}
 static void consume_notification(mach_port_t p, const char *label) {
     union { mach_msg_header_t header; unsigned char bytes[1024]; } buffer = {0};
     mach_msg_option_t options = MACH_RCV_MSG | MACH_RCV_TIMEOUT |
@@ -115,5 +130,18 @@ int main(void) {
     check(mach_port_type(space, tx.port.name, &type), "check rollback receive right");
     assert(type & MACH_PORT_TYPE_RECEIVE);
     consume_notification(tx.port.name, "failed MOVE_RECEIVE rollback");
+
+    mach_port_t outer = receive_right();
+    mach_port_t mailbox = receive_right();
+    add_send(outer);
+    add_send(mailbox);
+    mach_port_t notify_in_transit = queued_notification();
+    send_move(outer, mailbox);
+    // The mailbox receive right is already in transit, but its existing send
+    // right can receive another legitimate sent message before adoption.
+    send_move(mailbox, notify_in_transit);
+    mach_port_t adopted_mailbox = take_move(outer);
+    mach_port_t adopted_notify = take_move(adopted_mailbox);
+    consume_notification(adopted_notify, "reverse-order local transit");
     return 0;
 }
