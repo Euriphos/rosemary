@@ -10,9 +10,9 @@
 //! Three backends, fixed at build time:
 //!
 //! * **macOS**: the host's keys. The host's array *is* the Darwin array.
-//! * **x86-64 Linux and FreeBSD**: an allocator over the synthetic array
+//! * **x86-64 and AArch64 Linux, and x86-64 FreeBSD**: an allocator over the synthetic array
 //!   [`super::tsd_base`] builds, with libpthread's layout and teardown.
-//! * **Anywhere else** (AArch64 Linux): the host's keys, which nothing can read off a
+//! * **Anywhere else**: the host's keys, which nothing can read off a
 //!   thread pointer - see [`addressable`]. Until the guest's thread pointer can be set
 //!   there, a Darwin index would promise a read that does not work.
 
@@ -54,6 +54,11 @@ impl Key {
         imp::create(destructor).map(Key)
     }
 
+    /// Reserve a framework key without taking over a host framework's static slot.
+    pub fn for_framework(index: u32, destructor: Destructor) -> Result<Key, i32> {
+        imp::for_framework(index, destructor).map(Key)
+    }
+
     /// The key a guest names by number.
     pub const fn from_index(index: u32) -> Key {
         Key(index)
@@ -86,9 +91,51 @@ impl Key {
     }
 }
 
-#[cfg(not(installs_tsd_register))]
-mod imp {
+#[cfg(any(not(installs_tsd_register), test))]
+mod host_keys {
+    use std::sync::Mutex;
+
     use super::*;
+
+    #[derive(Clone, Copy)]
+    struct FrameworkKey {
+        host: u32,
+        destructor: Destructor,
+    }
+
+    static FRAMEWORK_KEYS: Mutex<[Option<FrameworkKey>; (FIRST_DYNAMIC - FIRST_STATIC) as usize]> =
+        Mutex::new([None; (FIRST_DYNAMIC - FIRST_STATIC) as usize]);
+
+    pub fn for_framework(index: u32, destructor: Destructor) -> Result<u32, i32> {
+        let mut keys = FRAMEWORK_KEYS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let slot = index
+            .checked_sub(FIRST_STATIC)
+            .and_then(|index| keys.get_mut(index as usize))
+            .ok_or(err::EINVAL)?;
+        if let Some(key) = slot {
+            return if std::ptr::fn_addr_eq(key.destructor, destructor) {
+                Ok(key.host)
+            } else {
+                Err(err::EAGAIN)
+            };
+        }
+        // The native static slot may already belong to a real host framework.
+        // FIXME (ACCURACY): host dynamic-key teardown order differs from synthetic static keys.
+        let host = create(Some(destructor))?;
+        *slot = Some(FrameworkKey { host, destructor });
+        Ok(host)
+    }
+
+    pub fn is_framework_key(host: u32) -> bool {
+        FRAMEWORK_KEYS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .flatten()
+            .any(|key| key.host == host)
+    }
 
     pub fn create(destructor: Option<Destructor>) -> Result<u32, i32> {
         let mut key: libc::pthread_key_t = 0;
@@ -100,6 +147,13 @@ mod imp {
             rc => Err(err::from_host(rc)),
         }
     }
+}
+
+#[cfg(not(installs_tsd_register))]
+mod imp {
+    use super::*;
+
+    pub use super::host_keys::{create, for_framework};
 
     #[cfg(target_os = "macos")]
     pub fn init_static(key: u32, destructor: Option<Destructor>) -> i32 {
@@ -119,6 +173,9 @@ mod imp {
     }
 
     pub fn delete(key: u32) -> i32 {
+        if host_keys::is_framework_key(key) {
+            return err::EINVAL;
+        }
         // SAFETY: a key nobody created is refused by the host, not undefined.
         err::from_host(unsafe { libc::pthread_key_delete(key as libc::pthread_key_t) })
     }
@@ -156,6 +213,16 @@ mod imp {
     static STATIC_KEYS: [AtomicUsize; (FIRST_DYNAMIC - FIRST_STATIC) as usize] =
         [const { AtomicUsize::new(FREE) }; (FIRST_DYNAMIC - FIRST_STATIC) as usize];
 
+    pub fn for_framework(index: u32, destructor: Destructor) -> Result<u32, i32> {
+        let word = static_word(index).ok_or(err::EINVAL)?;
+        let claim = destructor as usize;
+        match word.compare_exchange(FREE, claim, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Ok(index),
+            Err(existing) if existing == claim => Ok(index),
+            Err(_) => Err(err::EAGAIN),
+        }
+    }
+
     fn word(key: u32) -> Option<&'static AtomicUsize> {
         key.checked_sub(FIRST_DYNAMIC)
             .and_then(|i| KEYS.get(i as usize))
@@ -169,7 +236,9 @@ mod imp {
     pub fn init_static(key: u32, destructor: Option<Destructor>) -> i32 {
         match static_word(key) {
             Some(w) => {
-                w.store(destructor.map_or(FREE, |d| d as usize), Ordering::Release);
+                // libpthread preserves the first registration, including a null destructor.
+                let claim = destructor.map_or(HELD, |d| d as usize);
+                let _ = w.compare_exchange(FREE, claim, Ordering::Release, Ordering::Relaxed);
                 0
             }
             None => err::EINVAL,
@@ -412,11 +481,78 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(SEEN.load(Ordering::SeqCst), 5);
-        assert_eq!(key.init_static(None), 0);
         assert_eq!(
             Key::from_index(FIRST_DYNAMIC).init_static(None),
             err::EINVAL
         );
+    }
+
+    #[test]
+    #[cfg(installs_tsd_register)]
+    fn pthread_key_init_np_preserves_the_first_static_registration() {
+        static SEEN: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn record(value: *mut c_void) {
+            SEEN.fetch_add(value as usize, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn other(_: *mut c_void) {
+            SEEN.fetch_add(100, Ordering::SeqCst);
+        }
+        let with_destructor = Key::from_index(101);
+        let without_destructor = Key::from_index(102);
+        let init = |key: Key, destructor| {
+            // SAFETY: any destructor is a live function with the pthread ABI.
+            unsafe { crate::pthread::key_init_np(key.index() as i32, destructor) }
+        };
+        assert_eq!(
+            Key::for_framework(with_destructor.index(), record),
+            Ok(with_destructor)
+        );
+        assert_eq!(init(with_destructor, Some(record)), 0);
+        assert_eq!(init(with_destructor, Some(other)), 0);
+        assert_eq!(init(with_destructor, None), 0);
+        assert_eq!(init(without_destructor, None), 0);
+        assert_eq!(init(without_destructor, Some(other)), 0);
+        assert_eq!(
+            Key::for_framework(without_destructor.index(), other),
+            Err(err::EAGAIN)
+        );
+        std::thread::spawn(move || {
+            assert_eq!(with_destructor.set(5 as *mut c_void), 0);
+            assert_eq!(without_destructor.set(5 as *mut c_void), 0);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(SEEN.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn a_host_framework_key_is_reused_and_keeps_its_destructor() {
+        static SEEN: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn record(value: *mut c_void) {
+            SEEN.fetch_add(value as usize, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn other(_: *mut c_void) {
+            SEEN.fetch_add(100, Ordering::SeqCst);
+        }
+        let slot = FIRST_STATIC + 1;
+        let key = host_keys::for_framework(slot, record).unwrap();
+        assert_eq!(host_keys::for_framework(slot, record), Ok(key));
+        assert_eq!(host_keys::for_framework(slot, other), Err(err::EAGAIN));
+        assert_eq!(
+            host_keys::for_framework(FIRST_DYNAMIC, record),
+            Err(err::EINVAL)
+        );
+        assert!(host_keys::is_framework_key(key));
+        std::thread::spawn(move || {
+            // SAFETY: the still-live host key was created with `record`.
+            assert_eq!(
+                unsafe { libc::pthread_setspecific(key as libc::pthread_key_t, 5 as *mut c_void) },
+                0
+            );
+        })
+        .join()
+        .unwrap();
+        assert_eq!(SEEN.load(Ordering::SeqCst), 5);
     }
 
     #[test]
