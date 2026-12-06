@@ -47,13 +47,13 @@ pub use corefoundation::plist;
 pub mod pool;
 pub mod processinfo;
 pub mod proxy;
+mod runloop;
 pub mod runtime;
 mod signature;
 pub mod string;
 pub mod strings;
 pub mod task;
 pub mod thread;
-mod runloop;
 pub mod timer;
 mod timezone;
 pub mod unarchiver;
@@ -360,35 +360,13 @@ pub fn data_symbols() -> Vec<(String, u64)> {
     out.extend(corefoundation::base::named_string_globals(
         NOTIFICATION_NAMES,
     ));
-    // `NSZeroPoint`, `NSZeroSize` and `NSZeroRect` are **structs** in Foundation's `__DATA`,
-    // not pointers to them: the guest loads the symbol's address and reads two
-    // or four doubles out of it. A one-word cell would leave the rest of the
-    // read off the end of the allocation.
     // `const int64_t`, read as a number.
     out.push((
         "_NSURLSessionTransferSizeUnknown".to_string(),
         corefoundation::base::global_cell("_NSURLSessionTransferSizeUnknown", (-1i64) as u64),
     ));
-    out.push(("_NSZeroPoint".to_string(), zeroed::<geometry::NSPoint>()));
-    out.push(("_NSZeroSize".to_string(), zeroed::<geometry::NSSize>()));
-    out.push(("_NSZeroRect".to_string(), zeroed::<geometry::NSRect>()));
-    // `{top, left, bottom, right}`, four doubles.
-    out.push(("_NSEdgeInsetsZero".to_string(), zeroed::<[f64; 4]>()));
-    // The CoreGraphics spellings of the same three, which are separate symbols
-    // in a separate framework's `__DATA` even though the types are identical.
-    out.push(("_CGPointZero".to_string(), zeroed::<geometry::NSPoint>()));
-    out.push(("_CGSizeZero".to_string(), zeroed::<geometry::NSSize>()));
-    out.push(("_CGRectZero".to_string(), zeroed::<geometry::NSRect>()));
+    out.extend(geometry::data_symbols());
     out
-}
-
-/// The address of a zeroed `T` that lives for the process.
-///
-/// Not interned: each of these names a distinct global, and a guest that writes
-/// through one - which nothing should, but the memory is writable either way -
-/// must not disturb the other.
-fn zeroed<T>() -> u64 {
-    Box::leak(vec![0u8; size_of::<T>()].into_boxed_slice()).as_ptr() as usize as u64
 }
 
 pub const STRING_GLOBALS: &[(&str, &str)] = &[

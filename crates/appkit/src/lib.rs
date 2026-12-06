@@ -415,6 +415,9 @@ pub fn ns_app_cell() -> u64 {
 
 // CoreGraphics exports these structures themselves, rather than pointers to
 // them. A guest loads their addresses from its GOT and copies the fields.
+static CG_POINT_ZERO: [f64; 2] = [0.0; 2];
+static CG_SIZE_ZERO: [f64; 2] = [0.0; 2];
+static CG_RECT_ZERO: [f64; 4] = [0.0; 4];
 static CG_AFFINE_TRANSFORM_IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 /// `{{-CGFLOAT_MAX / 2, -CGFLOAT_MAX / 2}, {CGFLOAT_MAX, CGFLOAT_MAX}}`.
 static CG_RECT_INFINITE: [f64; 4] = [f64::MAX / -2.0, f64::MAX / -2.0, f64::MAX, f64::MAX];
@@ -424,6 +427,11 @@ pub fn data_symbols() -> Vec<(String, u64)> {
     let mut out = classes::class_data();
     out.extend(cgcontext::data_symbols());
     out.push(("_NSApp".to_string(), ns_app_cell()));
+    out.extend([
+        ("_CGPointZero".into(), CG_POINT_ZERO.as_ptr() as u64),
+        ("_CGSizeZero".into(), CG_SIZE_ZERO.as_ptr() as u64),
+        ("_CGRectZero".into(), CG_RECT_ZERO.as_ptr() as u64),
+    ]);
     out.push((
         "_CGAffineTransformIdentity".to_string(),
         CG_AFFINE_TRANSFORM_IDENTITY.as_ptr() as usize as u64,
