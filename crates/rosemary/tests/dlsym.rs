@@ -604,6 +604,20 @@ static const struct mach_header *listed(const char *leaf) {
 }
 
 int main(int argc, char **argv) {
+    if (argc > 3) {
+        // Opening an already local leaf as a dependency of a global root
+        // must leave the leaf hidden, until a direct global query.
+        void *leaf = dlopen(argv[2], RTLD_NOW | RTLD_LOCAL);
+        if (!leaf || dlsym(RTLD_DEFAULT, "lifetime_leaf")) return 20;
+        void *parent = dlopen(argv[1], RTLD_NOW | RTLD_GLOBAL);
+        if (!parent || !dlsym(RTLD_DEFAULT, "lifetime_parent")) return 21;
+        if (dlsym(RTLD_DEFAULT, "lifetime_leaf")) return 22;
+        int (*value)(void) = dlsym(parent, "lifetime_parent");
+        if (!value || value() != 1 || dlclose(parent) || dlclose(leaf)) return 23;
+        puts("existing local dependency remains local");
+        return 0;
+    }
+
     _dyld_register_func_for_remove_image(removed);
     if (dlopen(argv[1], RTLD_NOLOAD | RTLD_NOW)) return 2;
     void *parent = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
@@ -612,6 +626,7 @@ int main(int argc, char **argv) {
     leaf_header = listed("lifetime_leaf_fixture");
     if (!parent_header || !leaf_header || parent_header == leaf_header) return 4;
     if (dlsym(RTLD_DEFAULT, "lifetime_parent")) return 5;
+    if (!dlsym(RTLD_DEFAULT, "lifetime_leaf")) return 17;
     int (*value)(void) = dlsym(parent, "lifetime_parent");
     if (!value || value() != 1) return 6;
 
@@ -659,24 +674,36 @@ fn independently_opened_dependency_outlives_parent_and_reloads() {
     let Some(guest) = common::build_x86_64("lifetime_guest_fixture", LIFETIME_GUEST_C, &[]) else {
         skip!("cannot build x86_64 fixtures")
     };
-    let expected = concat!(
+    let ordinary = concat!(
         "leaf init\nparent init\nparent fini\nleaf fini\n",
         "leaf init\nparent init\nparent fini\nleaf fini\n",
         "independent close and reload\n",
     );
-    let (status, out, err) = common::run_guest_env(
-        &[
-            ("ROSEMARY_STRICT_IMPORTS", "1"),
-            ("ROSEMARY_NO_PASSTHROUGH", "1"),
-        ],
-        &guest,
-        &[&parent, &leaf],
+    let preopened = concat!(
+        "leaf init\nparent init\nparent fini\nleaf fini\n",
+        "existing local dependency remains local\n",
     );
-    assert_eq!(status, Some(0), "stdout: {out} stderr: {err}");
-    assert_eq!(out, expected, "stderr: {err}");
-    if cfg!(target_arch = "x86_64") {
-        let (status, out, err) = common::run_guest_with(&["--native"], &guest, &[&parent, &leaf]);
+    for (arguments, expected) in [
+        (vec![parent.as_str(), leaf.as_str()], ordinary),
+        (
+            vec![parent.as_str(), leaf.as_str(), "preopen-local"],
+            preopened,
+        ),
+    ] {
+        let (status, out, err) = common::run_guest_env(
+            &[
+                ("ROSEMARY_STRICT_IMPORTS", "1"),
+                ("ROSEMARY_NO_PASSTHROUGH", "1"),
+            ],
+            &guest,
+            &arguments,
+        );
         assert_eq!(status, Some(0), "stdout: {out} stderr: {err}");
         assert_eq!(out, expected, "stderr: {err}");
+        if cfg!(target_arch = "x86_64") {
+            let (status, out, err) = common::run_guest_with(&["--native"], &guest, &arguments);
+            assert_eq!(status, Some(0), "stdout: {out} stderr: {err}");
+            assert_eq!(out, expected, "stderr: {err}");
+        }
     }
 }
