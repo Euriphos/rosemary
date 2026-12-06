@@ -32,20 +32,22 @@ static int raw(void) {
     printf("underlying=%u,%u,%u,%u\n",rep.bitmapData[0],rep.bitmapData[1],rep.bitmapData[2],rep.bitmapData[3]);
     return 0;
 }
-static int theme(int dark) {
+static int theme(int dark, int large) {
     [NSAppearance setCurrentAppearance:[NSAppearance appearanceNamed:dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua]];
     NSBitmapImageRep *rep=electron();
     if (!rep || !rep.bitmapData) return 2;
-    memset(rep.bitmapData,0,4);
+    if (large) rep=[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:5 pixelsHigh:5 bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:20 bitsPerPixel:32];
+    memset(rep.bitmapData,0,large ? 100 : 4);
     NSGraphicsContext *ctx=[NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
     CGContextRef port=(CGContextRef)[ctx graphicsPort];
     if (!port) return 3;
-    HIRect rect=CGRectMake(0,0,1,1);
+    HIRect rect=CGRectMake(0,0,large ? 5 : 1,large ? 5 : 1);
     HIThemeMenuDrawInfo info={0};
     info.version=0; info.menuType=1;
     OSStatus rc=HIThemeDrawMenuBackground(&rect,&info,port,1);
     printf("theme status=%d\n",(int)rc);
     samples(rep,@"menu background",0,0);
+    if(large) { samples(rep,@"center",2,2); samples(rep,@"opposite",4,4); }
     return 0;
 }
 static int padded(void) {
@@ -76,6 +78,6 @@ int main(int argc,char **argv) {
         if(!strcmp(argv[1],"raw")) return raw();
         if(!strcmp(argv[1],"padded")) return padded();
         if(!strcmp(argv[1],"outside")) return outside();
-        return theme(!strcmp(argv[1],"theme-dark"));
+        return theme(strstr(argv[1],"dark")!=NULL,strstr(argv[1],"large")!=NULL);
     }
 }

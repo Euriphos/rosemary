@@ -113,7 +113,24 @@ static void runloop(void) {
 static int transaction(const char *mode) {
     if (![CATransaction respondsToSelector:@selector(addCommitHandler:forPhase:)]) { puts("missing addCommitHandler:forPhase:"); return 3; }
     clear();
-    if (!strcmp(mode,"nested")) {
+    if (!strcmp(mode,"pending") || !strcmp(mode,"accepted-past") || !strcmp(mode,"rejected-past")) {
+        if (!strcmp(mode,"pending")) {
+            add('x',1); [CATransaction flush]; runloop();
+        } else {
+            int ph=!strcmp(mode,"accepted-past")?2:1;
+            [CATransaction begin];
+            [CATransaction addCommitHandler:^{ mark('A');add('p',0); } forPhase:ph];
+            [CATransaction commit]; [CATransaction flush]; runloop();
+        }
+        report("before explicit");
+        [CATransaction begin]; add('b',1); [CATransaction commit]; report("explicit");
+        runloop(); report("end");
+    } else if (!strcmp(mode,"nested-completion")) {
+        [CATransaction begin]; [CATransaction setCompletionBlock:^{ mark('O'); }];
+        [CATransaction begin]; [CATransaction setCompletionBlock:^{ mark('I'); }];
+        [CATransaction commit]; report("inner"); [CATransaction commit]; report("outer");
+        runloop(); report("runloop");
+    } else if (!strcmp(mode,"nested")) {
         [CATransaction begin];
         add('a',1);
         [CATransaction begin]; add('b',1); add('c',2); [CATransaction commit];

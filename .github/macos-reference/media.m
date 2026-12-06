@@ -26,6 +26,19 @@ int main(int argc, char **argv) {
             aperture(nil,"no extension");
             aperture(@{@"Width":@600,@"Height":@440,@"HorizontalOffset":@3,@"VerticalOffset":@7},"integer");
             aperture(@{@"Width":@630.5,@"Height":@470,@"HorizontalOffset":@(-1.25),@"VerticalOffset":@2.5},"fractional");
+            aperture(@{@"Width":@600,@"Height":@440},"absent offsets");
+            aperture(@{@"Width":@600,@"Height":@440,@"HorizontalOffset":@1000,@"VerticalOffset":@(-1000)},"outside");
+            aperture(@{@"Width":@"600",@"Height":@440},"string width");
+            aperture(@{@"Width":@YES,@"Height":@440},"boolean width");
+        } else if (!strncmp(argv[1],"encode",6)) {
+            const char *mode=argv[1];
+            int width=strstr(mode,"zero") ? 0 : strstr(mode,"negative") ? -4 : 64;
+            CMVideoCodecType codec=strstr(mode,"unknown") ? 'zzzz' : kCMVideoCodecType_H264;
+            NSDictionary *spec=strstr(mode,"required")?@{(NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@YES}:strstr(mode,"optional")?@{(NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@NO}:nil;
+            VTCompressionSessionRef session=(VTCompressionSessionRef)(uintptr_t)1;
+            OSStatus status=VTCompressionSessionCreate(NULL,width,64,codec,(CFDictionaryRef)spec,NULL,NULL,NULL,NULL,&session);
+            printf("create=%d out=%s\n",(int)status,session == (void *)(uintptr_t)1 ? "unchanged" : session ? "session" : "nil");
+            if (!status && session && session!=(void *)(uintptr_t)1) { VTCompressionSessionInvalidate(session); CFRelease(session); }
         } else {
             void *lib=dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox",RTLD_LAZY);
             const char *key="kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder";

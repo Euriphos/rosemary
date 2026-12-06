@@ -16,9 +16,11 @@ CASES = (
     ("ports", "moved-context"),
     ("ports", "empty-set"), ("events", "all"), ("other", "touch"), ("extra", "all"),
     ("colors", "light"), ("colors", "dark"),
-    *(("appkit", mode) for mode in ("colors-light", "colors-dark", "workspace", "uti", "order", "nested", "reentrant1", "reentrant2", "implicit-flush", "implicit-commit", "implicit-runloop", "setting-flush", "setting-commit", "setting-runloop")),
+    *(("appkit", mode) for mode in ("colors-light", "colors-dark", "workspace", "uti", "order", "nested", "reentrant1", "reentrant2", "implicit-flush", "implicit-commit", "implicit-runloop", "setting-flush", "setting-commit", "setting-runloop","pending","accepted-past","rejected-past","nested-completion")),
+    ("loops","identity"), ("loops","ordered"),
     ("media","aperture"), ("media","key"),
-    *(("bitmap", case) for case in ("raw","theme-light","theme-dark","padded","outside")),
+    *(("media", case) for case in ("encode-unknown","encode-required","encode-optional","encode-default","encode-zero","encode-negative")),
+    *(("bitmap", case) for case in ("raw","theme-light","theme-dark","theme-large-dark","theme-large-light","padded","outside")),
 )
 
 
@@ -88,6 +90,7 @@ def main():
                               ("extra", "extra.m", ["-framework", "Foundation"]), ("other","touch.c",[]),
                               ("colors", "colors.m", ["-framework", "AppKit", "-framework", "Foundation"]),
                               ("appkit","appkit.m",["-framework","AppKit","-framework","Foundation","-framework","QuartzCore","-framework","CoreServices","-framework","CoreFoundation","-fblocks"]),
+                              ("loops","loops.m",["-framework","Foundation","-framework","CoreFoundation"]),
                               ("bitmap","bitmap.m",["-framework","AppKit","-framework","Carbon","-framework","CoreGraphics"]),
                               ("media","media.m",["-framework","Foundation","-framework","CoreMedia","-framework","CoreFoundation","-framework","CoreVideo","-framework","VideoToolbox"])):
         command = ["xcrun", "--sdk", "macosx", "clang", "-arch", "x86_64",
