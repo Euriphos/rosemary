@@ -71,7 +71,10 @@ const BITS_LOCAL_SHIFT: u32 = 8;
 const SEND_MSG: i32 = 0x1;
 const RCV_MSG: i32 = 0x2;
 const RCV_LARGE: i32 = 0x4;
-// This transport only authenticates per-message credentials on Linux.
+// Only Linux authenticates the host sender PID for each USER snapshot.
+// Virtual guest IDs and session are HLE metadata, not host-kernel security
+// credentials. Portable transports do not authenticate their stated PID.
+// Kernel trailers require independently established local notification provenance.
 const RCV_TRAILER_AUDIT: i32 = if cfg!(target_os = "linux") {
     3 << 24
 } else {

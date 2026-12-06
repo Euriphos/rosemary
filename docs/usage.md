@@ -211,6 +211,15 @@ its Mach ports: a guest's `xpc_connection_create_mach_service` reaches a
 listener in any other guest of the same user, and either side's death reaches
 the other as `XPC_ERROR_CONNECTION_INTERRUPTED` or `XPC_ERROR_CONNECTION_INVALID`.
 
+Mach and XPC provide IPC for guests running under the same host user. Linux
+authenticates the sending host PID for each ordinary Mach message. Other hosts
+carry the PID stated by the sender. The credentials, audit session and
+generation in the snapshot describe guest-supplied state. A runtime-generated
+notification carries kernel audit identity when its local receive right can
+verify the origin. Remote notifications still deliver their bodies. A request
+for security or audit identity returns `MACH_RCV_INVALID_TRAILER` if the origin
+cannot be verified.
+
 A new prefix gets its base when it is created, and nothing is downloaded
 without consent: `rosemary run` asks with a dialog or on the terminal, and
 `ROSEMARY_PREFIX_SETUP` answers in advance. The download (about 2 MB) is
