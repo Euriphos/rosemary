@@ -1,14 +1,15 @@
-/// Darwin keeps the public resolver state in a 512-byte, pointer-aligned object.
+/// Darwin keeps the public 64-bit `struct __res_9_state` (`_res`) in a
+/// 552-byte, 16-byte-aligned object (`libsystem_info.dylib`).
 ///
 /// Resolver entry points initialise it before consuming its fields. Keeping the
-/// guest layout here matters even while it is zeroed: callers are allowed to
-/// read and write `_res` directly.
+/// guest layout here matters even while it is zeroed: callers and
+/// `libresolv.9.dylib` read and write `_res` up to offset 552 directly.
 #[cfg(not(target_os = "macos"))]
-#[repr(C, align(8))]
-struct ResolverState([u8; 512]);
+#[repr(C, align(16))]
+struct ResolverState([u8; 552]);
 
 #[cfg(not(target_os = "macos"))]
-static mut RESOLVER_STATE: ResolverState = ResolverState([0; 512]);
+static mut RESOLVER_STATE: ResolverState = ResolverState([0; 552]);
 
 /// `struct os_log_s` is opaque. Its address is the value of `OS_LOG_DEFAULT`,
 /// so it needs stable, distinct storage even though no shim examines it.
@@ -41,10 +42,12 @@ exports::exports! {}
 exports::exports! {
     // Both C identifiers begin with `_`, in addition to Mach-O's leading one.
     data {
-        "__res" => (&raw const RESOLVER_STATE).cast::<u8>() as usize as u64,
         "__os_log_default" => &raw const DEFAULT_LOG as usize as u64,
         "_kOSThermalNotificationPressureLevelName" =>
             &raw const THERMAL_PRESSURE_LEVEL_NAME as usize as u64,
+    }
+    constants in crate::library::SYSTEM_INFO {
+        "_res" => &raw const RESOLVER_STATE as usize as u64,
     }
 }
 
@@ -72,6 +75,9 @@ mod tests {
         let res = resolve(&lib, "__res");
         assert_eq!(res.kind, SymbolKind::Data);
         assert_eq!(res.addr, (&raw const RESOLVER_STATE) as usize as u64);
+        assert_eq!(symbol("_res"), Some(res.addr));
+        assert_eq!(library("_res"), Some(crate::library::SYSTEM_INFO));
+        assert_eq!(res.addr % 16, 0);
 
         let log = resolve(&lib, "__os_log_default");
         assert_eq!(log.kind, SymbolKind::Data);
