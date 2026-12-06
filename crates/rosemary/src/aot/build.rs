@@ -115,7 +115,10 @@ pub fn build(vm: &Vm, layout: &Layout, options: &Options, board: &Board) -> Vec<
             }
         };
         board.set_phase(Phase::Discovering, "");
-        for report in &image.report.images {
+        for image in crate::dyld::linked_images(image) {
+            let Some(report) = image.report.root() else {
+                continue;
+            };
             if !seen.insert(report.path.clone()) {
                 continue;
             }

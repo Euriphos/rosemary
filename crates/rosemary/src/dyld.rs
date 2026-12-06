@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::CString;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
@@ -12,7 +12,8 @@ use machish::image::MachObject;
 use machish::install_name::PathContext;
 use machish::loader::Loader;
 use machish::memory::{MmapSpace, Regions};
-use machish::report::{ImageReport, LinkReport};
+use machish::namespace::{DylibRequest, DylibSource, FetchedDylib};
+use machish::report::{DependencyTarget, ImageReport, LinkReport};
 use machish::resolve::SyntheticDylib;
 use machish::spec::MachSpec;
 use machish::spec::arch::X86_64;
@@ -44,37 +45,44 @@ pub struct Image {
     functions: Vec<Range<u64>>,
     exports: ExportTable,
     slide: u64,
-    /// One per `dlopen` not yet matched by a `dlclose`, and one per loaded image
-    /// bound against this one. Changed only under the [`IMAGES`] lock.
+    /// One per successful direct open. Dependency reachability is separate.
     refs: AtomicUsize,
-    /// Never unloaded: `RTLD_NODELETE`, or content dyld never unloads either. See
-    /// [`never_unloadable`].
     pinned: AtomicBool,
-    /// Set when the last reference goes, so a `dlopen` racing the unload maps a
-    /// fresh copy rather than reviving this one.
     unloading: AtomicBool,
-    /// The loaded images this one bound against, each holding a reference for it.
-    dependencies: Vec<&'static Image>,
-    /// The dylibs mapped with it, which a later `dlopen` shares.
-    linked: Vec<LinkedImage>,
-    /// Install names from its load commands, in ordinal order.
-    dylibs: Vec<String>,
-    /// The `LC_REEXPORT_DYLIB` subset of `dylibs`.
-    reexported_dylibs: Vec<String>,
+    /// Keeps the image present while its load callbacks and constructors run.
+    initializing: AtomicBool,
+    initialized: AtomicU64,
+    /// Add notices have been published to registered image observers.
+    announced: AtomicBool,
+    objc_announced: AtomicBool,
+    /// Retrospective add-image callbacks temporarily own their image.
+    notices: AtomicUsize,
+    global: AtomicBool,
+    /// One slot per reported dependency; the Mach-O ordinals come first.
+    scopes: OnceLock<Vec<Option<Scope>>>,
+    /// Additional actual fixup owners, including flat and re-export binds.
+    bound: OnceLock<Vec<&'static Image>>,
 }
 
 impl Image {
-    /// Match both the opened file and the root's identity: a symlink's target
-    /// may have a different leaf name from the image's install name.
-    fn answers_to(&self, wanted: &str) -> bool {
-        leaf(&self.path) == wanted
-            || self
-                .install_name
-                .as_deref()
-                .is_some_and(|n| leaf(n) == wanted)
+    fn file_matches(&self, path: &str) -> bool {
+        self.path == path
+            || std::fs::canonicalize(&self.path).is_ok_and(|p| p == std::path::Path::new(path))
     }
 
-    /// Every mapped segment of the image and the dependencies linked with it.
+    fn dependencies(&self) -> impl Iterator<Item = &'static Image> + '_ {
+        self.scopes
+            .get()
+            .into_iter()
+            .flatten()
+            .filter_map(|scope| match scope {
+                Some(Scope::Loaded(image)) => Some(*image),
+                _ => None,
+            })
+            .chain(self.bound.get().into_iter().flatten().copied())
+    }
+
+    /// Every mapped segment belonging to this image.
     fn ranges(&self) -> Vec<Range<u64>> {
         self.report
             .images
@@ -96,6 +104,7 @@ unsafe impl Send for SharedSpace {}
 
 /// Every image `dlopen` has produced and `dlclose` has not unloaded, in load order.
 static IMAGES: Mutex<Vec<&'static Image>> = Mutex::new(Vec::new());
+static NEXT_INITIALIZATION: AtomicU64 = AtomicU64::new(1);
 
 /// The published, immutable view of [`IMAGES`]: a leaked slice, swapped whole.
 static VIEW: AtomicPtr<&'static [&'static Image]> = AtomicPtr::new(core::ptr::null_mut());
@@ -310,15 +319,31 @@ impl ProgramImages {
 }
 
 impl machish::resolve::SymbolProvider for ProgramImages {
-    fn provides(&self, install_name: &str) -> bool {
-        Self::matching(Some(leaf(install_name))).next().is_some()
+    fn provides(&self, _install_name: &str) -> bool {
+        // Concrete identities are selected by loaded_image, not a generic
+        // named fallback that could identify another file with the same ID.
+        false
     }
 
-    /// Already mapped, so a plugin's dependency on it is met by this copy and
-    /// not a second one with globals of its own - but only if it can be bound
-    /// to at all.
-    fn stands_for(&self, install_name: &str) -> bool {
-        Self::matching(Some(leaf(install_name))).any(|image| image.exports().is_some())
+    fn loaded_image(&self, request: &DylibRequest<'_>, selected_path: Option<&str>) -> Option<u64> {
+        requested_paths(request, selected_path).find_map(|path| {
+            PROGRAM_IMAGES
+                .get()?
+                .iter()
+                .find(|image| image.is_file(&path))
+                .map(|image| image.header)
+        })
+    }
+
+    fn resolve_in_image(
+        &self,
+        header: u64,
+        sym: &machish::fixups::SymbolRef<'_>,
+    ) -> Option<machish::resolve::Resolved> {
+        let all = PROGRAM_IMAGES.get()?;
+        all.iter()
+            .find(|image| image.header == header)?
+            .resolve(all, sym.name, 0)
     }
 
     fn resolve(&self, sym: &machish::fixups::SymbolRef<'_>) -> Option<machish::resolve::Resolved> {
@@ -406,128 +431,134 @@ impl machish::resolve::SymbolProvider for MainExports {
     }
 }
 
-/// Every image the guest has already loaded, as something a newly loaded one can bind
-/// against.
-///
-/// **Loading it again would be the wrong repair**, and is what a `DylibSource` that
-/// guessed harder would do:
-///
-/// ## Matching
-///
-/// By **leaf name**, in both directions.
-#[derive(Default)]
-struct LoadedImages {
-    /// Every image an answer came from, which the new image then holds a
-    /// reference to: unloading one would leave the other's bindings dangling.
-    bound: Mutex<Vec<&'static Image>>,
-}
+/// Every image the guest has already loaded, as something a newly loaded
+/// one can bind against. Two-level resolution uses the concrete image
+/// selected by machish; flat resolution sees only global images.
+struct LoadedImages;
 
-/// The file name of an install name or path, which is what both sides agree on.
 fn leaf(name: &str) -> &str {
     name.rsplit('/').next().unwrap_or(name)
 }
 
-impl LoadedImages {
-    /// The live image that is, or carried in, a library of leaf name `wanted`.
-    fn holding(wanted: &str) -> Option<&'static Image> {
-        find(|i| {
-            let held = i.answers_to(wanted) || i.linked.iter().any(|l| l.answers_to(wanted));
-            (held && !i.unloading.load(Ordering::Acquire)).then_some(i)
+fn requested_paths<'a>(
+    request: &'a DylibRequest<'_>,
+    selected_path: Option<&'a str>,
+) -> impl Iterator<Item = String> + 'a {
+    let paths = match selected_path {
+        Some(path) => vec![path],
+        None => request.candidates.iter().map(String::as_str).collect(),
+    };
+    paths.into_iter().map(|path| {
+        std::fs::canonicalize(path)
+            .ok()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string())
+    })
+}
+
+impl machish::resolve::SymbolProvider for LoadedImages {
+    fn provides(&self, _install_name: &str) -> bool {
+        false
+    }
+
+    fn loaded_image(&self, request: &DylibRequest<'_>, selected_path: Option<&str>) -> Option<u64> {
+        requested_paths(request, selected_path).find_map(|path| {
+            find(|image| {
+                (!image.unloading.load(Ordering::Acquire) && image.file_matches(&path))
+                    .then_some(image.handle)
+            })
         })
     }
 
-    /// `name` in the loaded image of leaf name `named` (any, when `None`), or
-    /// in what that image re-exports.
-    fn resolve_in(
+    fn resolve_in_image(
         &self,
-        named: Option<&str>,
-        name: &str,
-        depth: usize,
+        header: u64,
+        sym: &machish::fixups::SymbolRef<'_>,
     ) -> Option<machish::resolve::Resolved> {
-        if depth > MAX_REEXPORT_DEPTH {
+        self.resolve_in_image_with_owner(header, sym)
+            .map(|(resolved, _)| resolved)
+    }
+
+    fn resolve_in_image_with_owner(
+        &self,
+        header: u64,
+        sym: &machish::fixups::SymbolRef<'_>,
+    ) -> Option<(machish::resolve::Resolved, Option<u64>)> {
+        find(|image| {
+            (image.handle == header && !image.unloading.load(Ordering::Acquire)).then_some(image)
+        })
+        .and_then(|image| resolve_loaded_with_owner(image, sym.name, 0))
+    }
+
+    fn resolve(&self, sym: &machish::fixups::SymbolRef<'_>) -> Option<machish::resolve::Resolved> {
+        self.resolve_with_owner(sym).map(|(resolved, _)| resolved)
+    }
+
+    fn resolve_with_owner(
+        &self,
+        sym: &machish::fixups::SymbolRef<'_>,
+    ) -> Option<(machish::resolve::Resolved, Option<u64>)> {
+        if sym.library.install_name().is_some() {
             return None;
         }
         find(|image| {
-            if image.unloading.load(Ordering::Acquire) {
+            if image.unloading.load(Ordering::Acquire) || !image.global.load(Ordering::Acquire) {
                 return None;
             }
-            let is_named = named.is_some_and(|n| image.answers_to(n));
-            let own = (named.is_none() || is_named)
-                .then(|| image.exports.get(name))
-                .flatten()
-                // A re-export has no address of its own; see [`MainExports`].
-                .and_then(|export| Some((export.address(image.slide)?, export.kind)))
-                .map(|(addr, kind)| machish::resolve::Resolved {
-                    addr,
-                    kind: match kind {
-                        machish::exports::ExportKind::ThreadLocal => {
-                            machish::resolve::SymbolKind::ThreadLocal
-                        }
-                        _ => machish::resolve::SymbolKind::Function,
-                    },
-                    tag: 0,
-                });
-            // Then what it carried, which unloads with it and so is bound
-            // through it.
-            let found = own
-                .or_else(|| {
-                    image
-                        .linked
-                        .iter()
-                        .filter(|l| named.is_none_or(|n| l.answers_to(n)))
-                        .find_map(|l| l.resolve(&image.linked, name, 0))
-                })
-                // A re-export its own link did not map, because an earlier
-                // `dlopen` already had: dyld binds through it all the same,
-                // whether the re-exporter is this image or one it carried.
-                .or_else(|| {
-                    let named = named?;
-                    let own = is_named.then_some(&image.reexported_dylibs);
-                    let carried = image
-                        .linked
-                        .iter()
-                        .filter(|l| l.answers_to(named))
-                        .filter_map(|l| Some(&l.parsed()?.reexports));
-                    own.into_iter()
-                        .chain(carried)
-                        .flatten()
-                        .find_map(|target| self.resolve_in(Some(leaf(target)), name, depth + 1))
-                })?;
-            let mut bound = self.bound.lock().unwrap_or_else(|e| e.into_inner());
-            if !bound.iter().any(|b| std::ptr::eq(*b, image)) {
-                bound.push(image);
-            }
-            Some(found)
+            resolve_loaded_with_owner(image, sym.name, 0)
         })
     }
 }
 
-impl machish::resolve::SymbolProvider for LoadedImages {
-    fn provides(&self, install_name: &str) -> bool {
-        Self::holding(leaf(install_name)).is_some()
-    }
+fn resolve_loaded(
+    image: &'static Image,
+    name: &str,
+    depth: usize,
+) -> Option<machish::resolve::Resolved> {
+    resolve_loaded_with_owner(image, name, depth).map(|(resolved, _)| resolved)
+}
 
-    /// A library an earlier `dlopen` mapped - itself or as a dependency - is
-    /// shared by the next image that needs it, as dyld shares it: a second copy
-    /// would have globals of its own, and SDL initialised in one would be
-    /// uninitialised in the other.
-    fn stands_for(&self, install_name: &str) -> bool {
-        let wanted = leaf(install_name);
-        Self::holding(wanted).is_some_and(|image| {
-            image.answers_to(wanted)
-                || image
-                    .linked
-                    .iter()
-                    .any(|l| l.answers_to(wanted) && l.exports().is_some())
-        })
+fn resolve_loaded_with_owner(
+    image: &'static Image,
+    name: &str,
+    depth: usize,
+) -> Option<(machish::resolve::Resolved, Option<u64>)> {
+    if depth > MAX_REEXPORT_DEPTH {
+        return None;
     }
-
-    fn resolve(&self, sym: &machish::fixups::SymbolRef<'_>) -> Option<machish::resolve::Resolved> {
-        // A two-level reference is a claim about *which* image defines the
-        // symbol, and honouring it is the whole reason `machish` carries the
-        // library through to here.
-        self.resolve_in(sym.library.install_name().map(leaf), sym.name, 0)
+    if let Some(export) = image.exports.get(name) {
+        if let ExportValue::Reexport {
+            ordinal,
+            imported_name,
+        } = &export.value
+        {
+            let target = image
+                .scopes
+                .get()?
+                .get(usize::from(*ordinal).checked_sub(1)?)?
+                .as_ref()?;
+            return target
+                .resolve_export_with_owner(imported_name.as_deref().unwrap_or(name), depth + 1);
+        }
+        let addr = export.address(image.slide)?;
+        let kind = match export.kind {
+            machish::exports::ExportKind::ThreadLocal => machish::resolve::SymbolKind::ThreadLocal,
+            _ => machish::resolve::SymbolKind::Function,
+        };
+        return Some((
+            machish::resolve::Resolved { addr, kind, tag: 0 },
+            Some(image.handle),
+        ));
     }
+    image
+        .report
+        .root()?
+        .dependencies
+        .iter()
+        .zip(image.scopes.get()?)
+        .filter(|(edge, _)| edge.kind == DependencyKind::Reexport)
+        .filter_map(|(_, scope)| *scope)
+        .find_map(|scope| scope.resolve_export_with_owner(name, depth + 1))
 }
 
 /// The main executable's exports, parsed on first `dlopen` and kept.
@@ -825,13 +856,14 @@ fn image_count() -> u32 {
     count
 }
 
-/// `(header, slide)` of every listed image.
-fn listed_headers() -> Vec<(u64, u64)> {
+/// The process-lifetime headers are never part of a dynamic collection.
+fn launch_headers() -> Vec<(u64, u64)> {
     let mut headers = Vec::new();
-    find_listed(|image| {
-        headers.push((image.header, image.slide));
-        None::<()>
-    });
+    let header = MAIN_HEADER.load(Ordering::Acquire);
+    if header != 0 {
+        headers.push((header, main_slide()));
+    }
+    headers.extend(launch_dependencies().iter().map(|i| (i.header, i.slide)));
     headers
 }
 
@@ -1116,6 +1148,10 @@ fn real_path(path: &str, synthetic: Option<&synthetic::Library>) -> Option<Strin
 
 /// Load `path` as a guest image, or return the handle it already has.
 pub fn open(path: &str) -> std::result::Result<u64, String> {
+    open_with_visibility(path, true)
+}
+
+fn open_with_visibility(path: &str, global: bool) -> std::result::Result<u64, String> {
     let synthetic = synthetic::find(path);
     let Some(resolved) = real_path(path, synthetic) else {
         let library = synthetic.ok_or_else(|| format!("no such file: {path}"))?;
@@ -1123,11 +1159,11 @@ pub fn open(path: &str) -> std::result::Result<u64, String> {
         return Ok(library.handle);
     };
 
-    if let Some(image) =
-        find(|i| (i.path == resolved && !i.unloading.load(Ordering::Acquire)).then_some(i))
-        && retain(image)
     {
-        return Ok(image.handle);
+        let images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(image) = reuse(&images, &resolved, global) {
+            return Ok(image.handle);
+        }
     }
     if let Some(header) = launch_dependency_named(&resolved) {
         return Ok(header);
@@ -1140,14 +1176,30 @@ pub fn open(path: &str) -> std::result::Result<u64, String> {
             bytes,
             crate::exec::native::HOST_SPEC,
             crate::cxxlib::HOST,
+            global,
         ),
         Some(crate::exec::Engine::Emulated) => {
-            let handle = open_with(&resolved, bytes, X86_64, Flavor::Intel)?;
+            let handle = open_with(&resolved, bytes, X86_64, Flavor::Intel, global)?;
             crate::aot::profile::note_dlopen(&resolved);
             Ok(handle)
         }
         None => Err("no execution backend is active".to_string()),
     }
+}
+
+/// Acquire another ordinary reference without mapping or initializing a file.
+fn open_if_loaded(path: &str, global: bool) -> Option<u64> {
+    let synthetic = synthetic::find(path);
+    let Some(resolved) = real_path(path, synthetic) else {
+        return synthetic.map(|library| library.handle);
+    };
+    {
+        let images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(image) = reuse(&images, &resolved, global) {
+            return Some(image.handle);
+        }
+    }
+    launch_dependency_named(&resolved)
 }
 
 /// Load the real images `library` re-exports that nothing has loaded yet, as
@@ -1193,7 +1245,7 @@ pub fn link_without_running(path: &str) -> std::result::Result<&'static Image, S
         return Ok(image);
     }
     let bytes = machish::Bytes::map(&resolved).map_err(|e| format!("{resolved}: {e}"))?;
-    link(&resolved, bytes, X86_64, Flavor::Intel)
+    link(&resolved, bytes, X86_64, Flavor::Intel, true, false).map(|(root, _)| root)
 }
 
 /// Give `darwin::images` this loader's answers, which is how `CFBundle` and the
@@ -1263,43 +1315,50 @@ fn open_with<S: MachSpec + 'static>(
     bytes: machish::Bytes,
     spec: S,
     flavor: Flavor,
+    global: bool,
 ) -> std::result::Result<u64, String> {
-    let leaked = link(resolved, bytes, spec, flavor)?;
-
-    // A loaded image's thread-locals are its own, and nothing else registers
-    // them.
-    let engine = crate::exec::active().map_or(crate::exec::Engine::Emulated, |e| e.engine());
-    crate::tls::register(&leaked.report, engine);
-
-    // Before any of this image's code runs, and after it is findable. Asked of
-    // the *backend* rather than of a `Vm`, because a native guest has no `Vm` and
-    // would otherwise get an image whose selector references were never uniqued.
-    let exec = crate::exec::active();
-    if let Some(exec) = exec {
-        exec.realize_loaded_objc(&leaked.report)
+    let (root, new) = link(resolved, bytes, spec, flavor, global, true)?;
+    if new.is_empty() {
+        return Ok(root.handle);
+    }
+    let report = LinkReport {
+        images: new
+            .iter()
+            .filter_map(|image| image.report.root().cloned())
+            .collect(),
+    };
+    let exec = crate::exec::active().ok_or_else(|| "no execution backend is active".to_string())?;
+    let result = (|| {
+        crate::tls::register(&report, exec.engine());
+        exec.realize_loaded_objc(&report)
             .map_err(|e| format!("{resolved}: objc: {e}"))?;
-    }
-
-    // Every `_dyld_register_func_for_add_image` callback, before this image's
-    // own code runs. See [`announce`].
-    // dyld lists every image the link mapped, not only its root.
-    for image in &leaked.report.images {
-        announce(image.base, image.slide);
-    }
-    // And every `objc_addLoadImageFunc` one, which libobjc calls as it maps an
-    // image - before `+load`.
-    for image in &leaked.report.images {
-        announce_objc(image.base);
-    }
-
-    // Now the image's own code, in dyld's order.
-    if let Some(exec) = exec {
-        exec.run_loaded_load_methods(&leaked.report)
+        for image in &new {
+            announce(image);
+            announce_objc(image);
+        }
+        exec.run_loaded_load_methods(&report)
             .map_err(|e| format!("{resolved}: objc +load: {e}"))?;
-    }
-
-    run_initializers(leaked)?;
-    Ok(leaked.handle)
+        for image in initialization_order(&new) {
+            run_initializers(image)?;
+            image.initialized.store(
+                NEXT_INITIALIZATION.fetch_add(1, Ordering::Relaxed),
+                Ordering::Release,
+            );
+        }
+        Ok(root.handle)
+    })();
+    let reclaim = {
+        let images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+        for image in new {
+            image.initializing.store(false, Ordering::Release);
+        }
+        if result.is_err() {
+            root.refs.fetch_sub(1, Ordering::Relaxed);
+        }
+        mark_unreachable(&images)
+    };
+    unload(reclaim);
+    result
 }
 
 /// Map, bind and publish one image, running none of its code.
@@ -1308,7 +1367,15 @@ fn link<S: MachSpec + 'static>(
     bytes: machish::Bytes,
     spec: S,
     flavor: Flavor,
-) -> std::result::Result<&'static Image, String> {
+    global: bool,
+    initialize: bool,
+) -> std::result::Result<(&'static Image, Vec<&'static Image>), String> {
+    // Linking calls no guest code. The writer lock prevents dependencies from
+    // disappearing between provider resolution and graph publication.
+    let mut images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(image) = reuse(&images, resolved, global) {
+        return Ok((image, Vec::new()));
+    }
     let object = MachObject::parse_any(&bytes, spec)
         .map_err(|e| format!("{resolved}: not a loadable Mach-O for this backend: {e}"))?;
 
@@ -1316,12 +1383,15 @@ fn link<S: MachSpec + 'static>(
     // than runs.
     let mut memory = MmapSpace::new().file_backed(spec.natively_executable());
     // Vendored libc++ ahead of the filesystem; see [`crate::cxxlib`].
-    let mut source = crate::cxxlib::source(flavor);
+    let mut source = RecordingSource {
+        inner: crate::cxxlib::source(flavor),
+        files: BTreeMap::new(),
+    };
     let hosts = HostProviders::new();
     // Everything already loaded, which is what dyld resolves a new image
     // against.
     let main = main_exports();
-    let loaded = LoadedImages::default();
+    let loaded = LoadedImages;
     let program = ProgramImages;
     let mut extra: Vec<&dyn machish::resolve::SymbolProvider> = main
         .map(|m| m as &dyn machish::resolve::SymbolProvider)
@@ -1380,33 +1450,10 @@ fn link<S: MachSpec + 'static>(
     // calling it. The program's own link says it the same way, and this is the
     // same announcement - see [`crate::program::announce_unbound_imports`].
     crate::program::announce_unbound_imports(&report, &format!("dlopen({resolved})"));
-    crate::fault::note_images(&report);
+    if report.images.is_empty() {
+        return Err(format!("{resolved}: linked to no images"));
+    }
 
-    let root = report
-        .root()
-        .ok_or_else(|| format!("{resolved}: linked to no images"))?;
-    let (base, slide) = (root.base, root.slide);
-
-    let functions = match object.section("__TEXT", "__text") {
-        Some(text) => machish::image::function_ranges(&object, text.addr, text.addr + text.size)
-            .map_err(|e| format!("{resolved}: {e}"))?
-            .into_iter()
-            .map(|r| r.start.wrapping_add(slide)..r.end.wrapping_add(slide))
-            .collect(),
-        // No `__text` is not a refusal here the way it is for a program.
-        None => Vec::new(),
-    };
-
-    let exports = ExportTable::parse(&object).map_err(|e| format!("{resolved}: {e}"))?;
-    let dylibs_of = |reexport_only: bool| {
-        object
-            .dependencies()
-            .iter()
-            .filter(|d| !reexport_only || d.kind == DependencyKind::Reexport)
-            .map(|d| d.install_name.to_string())
-            .collect::<Vec<_>>()
-    };
-    let (dylibs, reexported_dylibs) = (dylibs_of(false), dylibs_of(true));
     // Everything mapped: this image, the ones loaded before it, and the program
     // that started it all.
     let vm = crate::thunk::current();
@@ -1415,68 +1462,209 @@ fn link<S: MachSpec + 'static>(
             || contains(va)
             || vm.is_some_and(|vm| vm.program.is_guest_address(va))
     };
-    let (mut imports, imports_by_target) = collect_imports(&report, is_guest);
-
-    // The same substitution the program's own slots get - see
-    // [`crate::trampoline`] - and a `dlopen`ed plugin is where it pays most.
-    let eligible: Vec<(u64, ImportSite)> = imports
+    let mut imports_by_image: Vec<_> = report
+        .images
         .iter()
-        .filter(|(_, site)| !site.is_stub && !is_guest(site.resolved))
-        .map(|(&va, site)| (va, site.clone()))
+        .map(|image| collect_imports(std::slice::from_ref(image), is_guest))
         .collect();
-    crate::trampoline::install(
-        eligible.iter().map(|(va, site)| (*va, site)),
-        &|_| false,
-        &mut memory,
-    );
-    crate::program::seal_import_slots(imports.values_mut(), &memory);
+    let eligible_by_image: Vec<Vec<_>> = imports_by_image
+        .iter()
+        .map(|(imports, _)| {
+            imports
+                .iter()
+                .filter(|(_, site)| !site.is_stub && !is_guest(site.resolved))
+                .map(|(&va, site)| (va, site.clone()))
+                .collect()
+        })
+        .collect();
+    for ((imports, _), eligible) in imports_by_image.iter_mut().zip(eligible_by_image) {
+        crate::trampoline::install(
+            eligible.iter().map(|(va, site)| (*va, site)),
+            &|_| false,
+            &mut memory,
+        );
+        crate::program::seal_import_slots(imports.values_mut(), &memory);
+    }
 
-    let regions = memory
-        .regions()
+    let metadata = report
+        .images
+        .iter()
+        .enumerate()
+        .map(|(index, image)| {
+            if index == 0 {
+                return image_metadata(&object, image.slide);
+            }
+            let bytes = source
+                .files
+                .get(&image.path)
+                .ok_or_else(|| format!("{}: loader did not retain its source bytes", image.path))?;
+            let object = MachObject::parse_any(bytes, spec).map_err(|e| e.to_string())?;
+            image_metadata(&object, image.slide)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let owned = memory
+        .partition(
+            report
+                .images
+                .iter()
+                .map(|image| image.reservations.as_slice()),
+        )
+        .map_err(|e| format!("{resolved}: {e}"))?;
+    crate::fault::note_images(&report);
+
+    // Every mapped image has its own ownership and permanent metadata so a reader
+    // of an old published view never holds a dangling Image record.
+    let new: Vec<&'static Image> = report
+        .images
         .into_iter()
-        .map(|(base, bytes)| (base, bytes.len()))
+        .zip(owned)
+        .zip(metadata)
+        .zip(imports_by_image)
+        .enumerate()
+        .map(
+            |(
+                index,
+                (
+                    ((report, memory), (install_name, exports, functions)),
+                    (imports, imports_by_target),
+                ),
+            )| {
+                let regions = memory
+                    .regions()
+                    .into_iter()
+                    .map(|(base, bytes)| (base, bytes.len()))
+                    .collect();
+                let path = if index == 0 {
+                    resolved.to_string()
+                } else {
+                    report.path.clone()
+                };
+                let report = LinkReport {
+                    images: vec![report],
+                };
+                Box::leak(Box::new(Image {
+                    path,
+                    install_name,
+                    handle: report.images[0].base,
+                    slide: report.images[0].slide,
+                    pinned: AtomicBool::new(never_unloadable(&report)),
+                    report,
+                    memory: Mutex::new(Some(SharedSpace(memory))),
+                    regions,
+                    imports,
+                    imports_by_target,
+                    functions,
+                    exports,
+                    refs: AtomicUsize::new(usize::from(index == 0)),
+                    unloading: AtomicBool::new(false),
+                    initializing: AtomicBool::new(initialize),
+                    initialized: AtomicU64::new(0),
+                    announced: AtomicBool::new(false),
+                    objc_announced: AtomicBool::new(false),
+                    notices: AtomicUsize::new(0),
+                    global: AtomicBool::new(false),
+                    scopes: OnceLock::new(),
+                    bound: OnceLock::new(),
+                })) as &'static Image
+            },
+        )
         .collect();
-    let pinned = never_unloadable(&report);
-    let linked = LinkedImage::of(&report);
-    let dependencies = loaded.bound.into_inner().unwrap_or_else(|e| e.into_inner());
-    // The `Image` itself is leaked even once unloaded: readers search the
-    // published view without a lock, so one may still hold it.
-    let leaked: &'static Image = Box::leak(Box::new(Image {
-        path: resolved.to_string(),
-        install_name: object.install_name().map(str::to_owned),
-        handle: base,
-        report,
-        memory: Mutex::new(Some(SharedSpace(memory))),
-        regions,
-        imports,
-        imports_by_target,
-        functions,
-        exports,
-        slide,
-        refs: AtomicUsize::new(1),
-        pinned: AtomicBool::new(pinned),
-        unloading: AtomicBool::new(false),
-        dependencies,
-        linked,
-        dylibs,
-        reexported_dylibs,
-    }));
 
-    // Published *before* the initializers run: an initializer is guest code in
-    // this image, and lifting it needs the image to be findable.
-    {
-        let mut images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
-        images.push(leaked);
-        for dependency in &leaked.dependencies {
-            dependency.refs.fetch_add(1, Ordering::Relaxed);
+    for image in &new {
+        let report = &image.report.images[0];
+        let scopes = report
+            .dependencies
+            .iter()
+            .map(|edge| match edge.target {
+                DependencyTarget::Mapped(index) => new.get(index).copied().map(Scope::Loaded),
+                DependencyTarget::External(Some(header)) => Scope::of_handle(header),
+                DependencyTarget::External(None) | DependencyTarget::Missing => {
+                    Scope::named(&edge.install_name)
+                        .filter(|scope| matches!(scope, Scope::Synthetic(_) | Scope::Host(..)))
+                }
+            })
+            .collect();
+        let _ = image.scopes.set(scopes);
+        let mut bound: Vec<&'static Image> = Vec::new();
+        for (index, binding) in report.bindings.iter().enumerate() {
+            let target = match report
+                .binding_targets
+                .get(index)
+                .copied()
+                .unwrap_or(DependencyTarget::Missing)
+            {
+                DependencyTarget::Mapped(index) => new.get(index).copied(),
+                DependencyTarget::External(Some(header)) => {
+                    images.iter().copied().find(|other| other.handle == header)
+                }
+                _ => None,
+            }
+            // Runtime binding repairs may have changed the slot after machish
+            // recorded its provider. Retain the final address's owner as well.
+            .into_iter()
+            .chain(new.iter().chain(images.iter()).copied().find(|other| {
+                !other.unloading.load(Ordering::Acquire)
+                    && region_of(other, binding.resolved).is_some()
+            }));
+            for target in target {
+                if !std::ptr::eq(target, *image)
+                    && !bound.iter().any(|other| std::ptr::eq(*other, target))
+                {
+                    bound.push(target);
+                }
+            }
         }
-        for &(base, len) in &leaked.regions {
+        let _ = image.bound.set(bound);
+    }
+    let root = new[0];
+    if global {
+        make_global(root);
+    }
+    for image in &new {
+        for &(base, len) in &image.regions {
             REGION_LO.fetch_min(base, Ordering::Relaxed);
             REGION_HI.fetch_max(base + len as u64, Ordering::Relaxed);
         }
-        publish(&images);
     }
-    Ok(leaked)
+    images.extend(new.iter().copied());
+    publish(&images);
+    Ok((root, new))
+}
+
+/// Retain the precise source bytes for exports and function metadata. A
+/// substitute image may report an install name rather than a readable path.
+struct RecordingSource<S> {
+    inner: S,
+    files: BTreeMap<String, machish::Bytes>,
+}
+
+impl<S: DylibSource> DylibSource for RecordingSource<S> {
+    fn fetch(
+        &mut self,
+        request: &DylibRequest<'_>,
+    ) -> machish::error::Result<Option<FetchedDylib>> {
+        let fetched = self.inner.fetch(request)?;
+        if let Some(file) = &fetched {
+            self.files.insert(file.path.clone(), file.bytes.clone());
+        }
+        Ok(fetched)
+    }
+}
+
+fn image_metadata<S: MachSpec>(
+    object: &MachObject<'_, S>,
+    slide: u64,
+) -> Result<(Option<String>, ExportTable, Vec<Range<u64>>), String> {
+    let functions = match object.section("__TEXT", "__text") {
+        Some(text) => machish::image::function_ranges(object, text.addr, text.addr + text.size)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|r| r.start.wrapping_add(slide)..r.end.wrapping_add(slide))
+            .collect(),
+        None => Vec::new(),
+    };
+    let exports = ExportTable::parse(object).map_err(|e| e.to_string())?;
+    Ok((object.install_name().map(str::to_owned), exports, functions))
 }
 
 /// Publish `images` as the view readers search. Called under the [`IMAGES`] lock.
@@ -1503,40 +1691,66 @@ fn never_unloadable(report: &LinkReport) -> bool {
         .any(|i| i.objc.is_some() || !i.thread_locals.is_empty() || !i.interpositions.is_empty())
 }
 
-/// Take a reference to an already loaded image for another `dlopen`. False when
-/// it is being unloaded, which leaves the caller to map it afresh.
-fn retain(image: &'static Image) -> bool {
-    let _images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
-    if image.unloading.load(Ordering::Acquire) {
-        return false;
-    }
-    image.refs.fetch_add(1, Ordering::Relaxed);
-    true
-}
-
-/// Keep the image at `handle` for the life of the process, as `RTLD_NODELETE`
-/// asks.
+/// Keep the image at `handle` for the life of the process.
 fn pin(handle: u64) {
-    if let Some(image) = find(|i| (i.handle == handle).then_some(i)) {
+    let images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(image) = images
+        .iter()
+        .find(|i| i.handle == handle && !i.unloading.load(Ordering::Acquire))
+    {
         image.pinned.store(true, Ordering::Release);
     }
 }
 
-/// Whether `dlclose` unloads anything under the active backend.
-///
-/// Not under emulation: translations are cached by guest address and nothing
-/// evicts them yet, so code at a reused address would run the unloaded image's.
-fn unloads() -> bool {
-    crate::exec::active().is_some_and(|e| e.engine() == crate::exec::Engine::Native)
+fn reuse(images: &[&'static Image], path: &str, global: bool) -> Option<&'static Image> {
+    let image = images
+        .iter()
+        .copied()
+        .find(|image| !image.unloading.load(Ordering::Acquire) && image.file_matches(path))?;
+    image.refs.fetch_add(1, Ordering::Relaxed);
+    if global {
+        make_global(image);
+    }
+    Some(image)
+}
+
+/// The dynamic images this image needs, including itself, for ahead-of-time builds.
+pub(crate) fn linked_images(root: &'static Image) -> Vec<&'static Image> {
+    let mut pending = VecDeque::from([root]);
+    let mut seen = BTreeSet::new();
+    let mut linked = Vec::new();
+    while let Some(image) = pending.pop_front() {
+        if seen.insert(identity(image)) {
+            linked.push(image);
+            pending.extend(image.dependencies());
+        }
+    }
+    linked
+}
+
+fn make_global(root: &'static Image) {
+    let mut pending = vec![root];
+    while let Some(image) = pending.pop() {
+        if image.global.swap(true, Ordering::Relaxed) {
+            continue;
+        }
+        pending.extend(
+            image
+                .scopes
+                .get()
+                .into_iter()
+                .flatten()
+                .filter_map(|scope| match scope {
+                    Some(Scope::Loaded(image)) => Some(*image),
+                    _ => None,
+                }),
+        );
+    }
 }
 
 /// `dlclose(handle)`.
 fn close(handle: u64) -> std::result::Result<(), String> {
-    if !unloads()
-        || handle == global_handle()
-        || handle == RTLD_MAIN_ONLY
-        || native_handle(handle).is_some()
-    {
+    if handle == global_handle() || handle == RTLD_MAIN_ONLY || native_handle(handle).is_some() {
         return Ok(());
     }
     let handle = handle & !FIRST_ONLY;
@@ -1545,64 +1759,129 @@ fn close(handle: u64) -> std::result::Result<(), String> {
     }
     let image = find(|i| (i.handle == handle).then_some(i))
         .ok_or_else(|| format!("dlclose({handle:#x}): invalid handle"))?;
-    release(image).map_err(|reason| format!("dlclose({}): {reason}", image.path))
+    release(image).map_err(|why| format!("dlclose({}): {why}", image.path))
 }
 
-/// Drop one reference to `image`, unloading it when that was the last.
 fn release(image: &'static Image) -> std::result::Result<(), String> {
-    {
-        let _images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let reclaim = {
+        let images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
         let refs = image.refs.load(Ordering::Relaxed);
         if refs == 0 || image.unloading.load(Ordering::Acquire) {
-            return Err("closed more times than it was opened".to_string());
+            return Err("closed more times than it was opened".into());
         }
         image.refs.store(refs - 1, Ordering::Relaxed);
-        if refs > 1 || image.pinned.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        image.unloading.store(true, Ordering::Release);
-    }
-    unload(image);
+        mark_unreachable(&images)
+    };
+    unload(reclaim);
     Ok(())
 }
 
-/// Unload an image nothing references any more, in dyld's order: its exit
-/// handlers, its static terminators and the remove-image callbacks, all while
-/// its code is still mapped; then unlist and unmap it; then release what it
-/// bound against.
-fn unload(image: &'static Image) {
-    if crate::shims::vmmap::tracing() {
-        eprintln!("rosemary: dlclose: unloading {}", image.path);
-    }
-    let ranges = image.ranges();
-    darwin::exit::finalize_ranges(&ranges);
-    run_terminators(image);
-    let callbacks = REMOVE_IMAGE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    for thunk in callbacks {
-        for mapped in &image.report.images {
-            notify(thunk, mapped.base, mapped.slide);
+fn identity(image: &Image) -> usize {
+    std::ptr::from_ref(image) as usize
+}
+
+/// Mark an entire unreachable component before calling any guest teardown code.
+/// Previously marked images keep their dependencies live across reentrant closes.
+fn mark_unreachable(images: &[&'static Image]) -> Vec<&'static Image> {
+    let mut live = BTreeSet::new();
+    let mut pending: Vec<_> = images
+        .iter()
+        .copied()
+        .filter(|i| {
+            i.refs.load(Ordering::Relaxed) != 0
+                || i.pinned.load(Ordering::Relaxed)
+                || i.initializing.load(Ordering::Relaxed)
+                || i.notices.load(Ordering::Relaxed) != 0
+                || i.unloading.load(Ordering::Relaxed)
+        })
+        .collect();
+    while let Some(image) = pending.pop() {
+        if live.insert(identity(image)) {
+            pending.extend(image.dependencies());
         }
     }
-    {
-        let mut images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
-        images.retain(|i| !std::ptr::eq(*i, image));
-        publish(&images);
+    let mut reclaim: Vec<_> = images
+        .iter()
+        .copied()
+        .filter(|image| !live.contains(&identity(image)))
+        .collect();
+    reclaim.sort_by_key(|image| std::cmp::Reverse(image.initialized.load(Ordering::Relaxed)));
+    for image in &reclaim {
+        image.unloading.store(true, Ordering::Release);
     }
-    crate::fault::forget_images(&ranges);
-    // Dropping the space unmaps it.
-    drop(
-        image
-            .memory
+    reclaim
+}
+
+fn initialization_order(new: &[&'static Image]) -> Vec<&'static Image> {
+    fn visit(
+        image: &'static Image,
+        new: &BTreeSet<usize>,
+        seen: &mut BTreeSet<usize>,
+        order: &mut Vec<&'static Image>,
+    ) {
+        if new.contains(&identity(image)) && seen.insert(identity(image)) {
+            for dependency in image.dependencies() {
+                visit(dependency, new, seen, order);
+            }
+            order.push(image);
+        }
+    }
+    let new_set = new.iter().map(|image| identity(image)).collect();
+    let mut seen = BTreeSet::new();
+    let mut order = Vec::new();
+    for image in new {
+        visit(image, &new_set, &mut seen, &mut order);
+    }
+    order
+}
+
+/// Run teardown while every image in this component can still execute. Unlist
+/// the whole component before releasing mappings or considering another wave.
+fn unload(mut reclaim: Vec<&'static Image>) {
+    while !reclaim.is_empty() {
+        let callbacks = REMOVE_IMAGE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take(),
-    );
-    // After this image's own teardown, which may still call into them.
-    for dependency in &image.dependencies {
-        let _ = release(dependency);
+            .clone();
+        for image in &reclaim {
+            if crate::shims::vmmap::tracing() {
+                eprintln!("rosemary: dlclose: unloading {}", image.path);
+            }
+            if image.initialized.load(Ordering::Acquire) != 0 {
+                darwin::exit::finalize_ranges(&image.ranges());
+                run_terminators(image);
+            }
+            if image.announced.load(Ordering::Acquire) {
+                for &thunk in &callbacks {
+                    notify(thunk, image.handle, image.slide);
+                }
+            }
+        }
+        let dead: BTreeSet<_> = reclaim.iter().map(|image| identity(image)).collect();
+        let next = {
+            let mut images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+            images.retain(|image| !dead.contains(&identity(image)));
+            publish(&images);
+            mark_unreachable(&images)
+        };
+        if let Some(exec) = crate::exec::active() {
+            let reports: Vec<_> = reclaim
+                .iter()
+                .map(|image| image.report.images[0].clone())
+                .collect();
+            exec.retire_dylib_mappings(&reports);
+        }
+        for image in reclaim {
+            crate::fault::forget_images(&image.ranges());
+            drop(
+                image
+                    .memory
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take(),
+            );
+        }
+        reclaim = next;
     }
 }
 
@@ -1626,11 +1905,11 @@ fn run_terminators(image: &'static Image) {
 
 /// Every address a call site in `report` might name, both directions.
 fn collect_imports(
-    report: &LinkReport,
+    images: &[ImageReport],
     is_guest: impl Fn(u64) -> bool,
 ) -> (BTreeMap<u64, ImportSite>, AddrMap<ImportSite>) {
     let mut imports: BTreeMap<u64, ImportSite> = BTreeMap::new();
-    for b in report.bindings() {
+    for b in images.iter().flat_map(|image| &image.bindings) {
         let site = ImportSite {
             symbol: b.symbol.clone(),
             library: b.library.clone(),
@@ -1651,7 +1930,7 @@ fn collect_imports(
             );
         }
     }
-    for image in &report.images {
+    for image in images {
         for m in &image.missing {
             let site = ImportSite {
                 symbol: m.symbol.clone(),
@@ -1933,10 +2212,11 @@ fn native_lookup(handle: u64, name: &str, path: String) -> Option<u64> {
 /// `dlsym(RTLD_DEFAULT, name)`.
 fn global_lookup(name: &str, mangled: &str) -> Option<u64> {
     for image in snapshot() {
-        if let Some(export) = image.exports.get(mangled)
-            && let Some(addr) = export.address(image.slide)
-        {
-            return Some(addr);
+        if !image.global.load(Ordering::Acquire) || image.unloading.load(Ordering::Acquire) {
+            continue;
+        }
+        if let Some(resolved) = resolve_loaded(image, mangled, 0) {
+            return Some(resolved.addr);
         }
     }
     // The **main executable's** own exports, which nothing above covers.
@@ -2010,11 +2290,8 @@ fn search(root: Scope, mangled: &str, with_root: bool) -> Option<u64> {
         return Some(addr);
     }
     let mut seen = vec![root.identity()];
-    let mut queue: std::collections::VecDeque<&'static str> = root.dependencies().into();
-    while let Some(install_name) = queue.pop_front() {
-        let Some(scope) = Scope::named(install_name) else {
-            continue;
-        };
+    let mut queue: VecDeque<Scope> = root.dependencies().into();
+    while let Some(scope) = queue.pop_front() {
         if seen.contains(&scope.identity()) {
             continue;
         }
@@ -2060,16 +2337,9 @@ impl Scope {
             .or_else(|| find(|i| Self::in_link(i, handle)))
     }
 
-    /// A root or companion header belongs to the link that owns its mapping.
     fn in_link(image: &'static Image, header: u64) -> Option<Scope> {
-        if image.unloading.load(Ordering::Acquire) {
-            return None;
-        }
-        if image.handle == header {
-            return Some(Scope::Loaded(image));
-        }
-        let linked = image.linked.iter().find(|l| l.header == header)?;
-        Some(Scope::Linked(linked, &image.linked))
+        (!image.unloading.load(Ordering::Acquire) && image.handle == header)
+            .then_some(Scope::Loaded(image))
     }
 
     /// The guest image `addr` is in.
@@ -2117,17 +2387,28 @@ impl Scope {
         if let Some(library) = synthetic.filter(|library| !library.fallback) {
             return Some(Scope::Synthetic(library));
         }
-        let wanted = leaf(install_name);
-        if let Some(image) = LoadedImages::holding(wanted) {
-            if image.answers_to(wanted) {
-                return Some(Scope::Loaded(image));
-            }
-            let carried = image.linked.iter().find(|l| l.answers_to(wanted))?;
-            return Some(Scope::Linked(carried, &image.linked));
+        let resolved = resolve_path(install_name);
+        if let Some(image) = find(|image| {
+            (!image.unloading.load(Ordering::Acquire)
+                && resolved.as_ref().map_or_else(
+                    || {
+                        image.install_name.as_deref() == Some(install_name)
+                            || image.path == install_name
+                    },
+                    |path| image.file_matches(path),
+                ))
+            .then_some(image)
+        }) {
+            return Some(Scope::Loaded(image));
         }
         let program = PROGRAM_IMAGES.get();
         if let Some(program) = program
-            && let Some(linked) = program.iter().find(|l| l.answers_to(wanted))
+            && let Some(linked) = program.iter().find(|image| {
+                resolved.as_ref().map_or_else(
+                    || image.name == install_name || image.path == install_name,
+                    |path| image.is_file(path),
+                )
+            })
         {
             return Some(Scope::Linked(linked, program));
         }
@@ -2148,17 +2429,28 @@ impl Scope {
         }
     }
 
-    /// The install names this image links against, re-exports first.
-    fn dependencies(self) -> Vec<&'static str> {
+    fn dependencies(self) -> Vec<Scope> {
+        if let Scope::Loaded(image) = self {
+            let Some(scopes) = image.scopes.get() else {
+                return Vec::new();
+            };
+            let edges = &image.report.images[0].dependencies;
+            let of_kind = |reexports| {
+                edges
+                    .iter()
+                    .zip(scopes)
+                    .filter(move |(edge, _)| (edge.kind == DependencyKind::Reexport) == reexports)
+                    .filter_map(|(_, scope)| *scope)
+            };
+            return of_kind(true).chain(of_kind(false)).collect();
+        }
+
         let (reexports, all): (Vec<&'static str>, Vec<&'static str>) = match self {
             Scope::Synthetic(library) => (
                 library.links.reexports.to_vec(),
                 library.links.dependencies.to_vec(),
             ),
-            Scope::Loaded(image) => (
-                image.reexported_dylibs.iter().map(String::as_str).collect(),
-                image.dylibs.iter().map(String::as_str).collect(),
-            ),
+            Scope::Loaded(_) => unreachable!(),
             Scope::Main(main) => (
                 main.linked.reexports.iter().map(String::as_str).collect(),
                 main.linked
@@ -2179,7 +2471,25 @@ impl Scope {
             Scope::Host(..) => return Vec::new(),
         };
         let rest: Vec<&'static str> = all.into_iter().filter(|d| !reexports.contains(d)).collect();
-        reexports.into_iter().chain(rest).collect()
+        reexports
+            .into_iter()
+            .chain(rest)
+            .filter_map(Scope::named)
+            .collect()
+    }
+
+    fn resolve_export_with_owner(
+        self,
+        mangled: &str,
+        depth: usize,
+    ) -> Option<(machish::resolve::Resolved, Option<u64>)> {
+        match self {
+            Scope::Loaded(image) => resolve_loaded_with_owner(image, mangled, depth),
+            Scope::Linked(image, peers) => image.resolve(peers, mangled, depth).map(|r| (r, None)),
+            _ => self
+                .first_only(mangled, depth)
+                .map(|addr| (machish::resolve::Resolved::function(addr), None)),
+        }
     }
 
     /// `mangled` in this image alone, re-exports included: what a handle
@@ -2227,12 +2537,7 @@ impl Scope {
                     .find_map(|scope| scope.first_only(mangled, depth + 1))
                     .or_else(|| backing(false));
             }
-            Scope::Loaded(image) => {
-                if let Some(export) = image.exports.get(mangled) {
-                    return own_export(export, image.slide, &image.dylibs, mangled, depth);
-                }
-                image.reexported_dylibs.iter().map(String::as_str).collect()
-            }
+            Scope::Loaded(image) => return resolve_loaded(image, mangled, depth).map(|r| r.addr),
             Scope::Main(main) => {
                 let linked = &main.linked;
                 if let Some(export) = linked.exports.get(mangled) {
@@ -2460,13 +2765,18 @@ static NATIVE_SYMBOL_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// `RTLD_GLOBAL` and never closed, for the reason the native provider's own fallback
 /// is: closing it would dangle every pointer already written into a guest slot.
 fn open_native(path: &str) -> Option<u64> {
+    open_native_mode(path, false)
+}
+
+fn open_native_mode(path: &str, no_load: bool) -> Option<u64> {
     if !host_may_serve(path) {
         return None;
     }
     let c = CString::new(path).ok()?;
     // SAFETY: a null-terminated path and the host's own loader. The handle is
     // kept for the process; see the note above on why it is never closed.
-    let handle = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_LAZY | libc::RTLD_GLOBAL) };
+    let flags = libc::RTLD_LAZY | libc::RTLD_GLOBAL | if no_load { libc::RTLD_NOLOAD } else { 0 };
+    let handle = unsafe { libc::dlopen(c.as_ptr(), flags) };
     if handle.is_null() {
         return None;
     }
@@ -2617,14 +2927,18 @@ fn notify_objc(thunk: u64, header: u64) {
     f(header);
 }
 
-/// Announce `header` to every load-image callback, if libobjc would.
-fn announce_objc(header: u64) {
-    if header == 0 || !has_objc(header) {
+/// Announce the image to every load-image callback, if libobjc would.
+fn announce_objc(image: &'static Image) {
+    if image.handle == 0 || !has_objc(image.handle) {
         return;
     }
-    let callbacks = LOAD_IMAGE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let callbacks = {
+        let callbacks = LOAD_IMAGE.lock().unwrap_or_else(|e| e.into_inner());
+        image.objc_announced.store(true, Ordering::Release);
+        callbacks.clone()
+    };
     for thunk in callbacks {
-        notify_objc(thunk, header);
+        notify_objc(thunk, image.handle);
     }
 }
 
@@ -2644,12 +2958,69 @@ fn notify(thunk: u64, header: u64, slide: u64) {
     f(header, slide);
 }
 
-/// Announce `image` to every callback registered so far.
-fn announce(header: u64, slide: u64) {
-    let callbacks = ADD_IMAGE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+/// Announce the image to every callback registered so far. Registration and
+/// the announcement choose their audiences under the same lock, so a reentrant
+/// registration does not receive the image both retrospectively and here.
+fn announce(image: &'static Image) {
+    let callbacks = {
+        let callbacks = ADD_IMAGE.lock().unwrap_or_else(|e| e.into_inner());
+        image.announced.store(true, Ordering::Release);
+        callbacks.clone()
+    };
     for thunk in callbacks {
-        notify(thunk, header, slide);
+        notify(thunk, image.handle, image.slide);
     }
+}
+
+fn register_image_callback(f: u64, objc: bool) {
+    if f == 0 {
+        return;
+    }
+    let existing = {
+        let images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let callbacks = if objc { &LOAD_IMAGE } else { &ADD_IMAGE };
+        let mut callbacks = callbacks.lock().unwrap_or_else(|e| e.into_inner());
+        callbacks.push(f);
+        images
+            .iter()
+            .copied()
+            .filter(|image| {
+                let announced = if objc {
+                    &image.objc_announced
+                } else {
+                    &image.announced
+                };
+                !image.unloading.load(Ordering::Acquire) && announced.load(Ordering::Acquire)
+            })
+            .inspect(|image| {
+                image.notices.fetch_add(1, Ordering::Relaxed);
+            })
+            .collect::<Vec<_>>()
+    };
+    let notify_existing = |header, slide| {
+        if objc {
+            if has_objc(header) {
+                notify_objc(f, header);
+            }
+        } else {
+            notify(f, header, slide);
+        }
+    };
+    for (header, slide) in launch_headers() {
+        notify_existing(header, slide);
+    }
+    for image in &existing {
+        notify_existing(image.handle, image.slide);
+    }
+
+    let reclaim = {
+        let images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+        for image in existing {
+            image.notices.fetch_sub(1, Ordering::Relaxed);
+        }
+        mark_unreachable(&images)
+    };
+    unload(reclaim);
 }
 
 fn set_error(message: String) {
@@ -2707,18 +3078,13 @@ fn loaded_handle(path: &str, keep_alive: bool) -> Option<u64> {
             if i.unloading.load(Ordering::Acquire) {
                 return None;
             }
-            let header = if i.path == resolved {
-                i.handle
-            } else {
-                i.linked.iter().find(|l| l.is_file(&resolved))?.header
-            };
+            if !i.file_matches(&resolved) {
+                return None;
+            }
             if keep_alive {
-                // FIXME (ACCURACY): the link owns a single MmapSpace and its
-                // terminators. Retaining a companion also retains its root and
-                // siblings, until images can be unloaded independently.
                 i.pinned.store(true, Ordering::Release);
             }
-            Some(header)
+            Some(i.handle)
         })
     };
     loaded.or_else(|| launch_dependency_named(&resolved))
@@ -2747,17 +3113,28 @@ fn lookup_in_image(header: u64, mangled: &str) -> Option<u64> {
 /// Returns false when `addr` is in no image this runtime mapped, which is the
 /// caller's cue to ask the host.
 fn unwind_sections_of(addr: u64) -> Option<[u8; 40]> {
-    let (header, slide) = guest_image_at(addr)?;
-    let mut words = [0u8; 40];
-    words[0..8].copy_from_slice(&header.to_le_bytes());
-    for (i, section) in ["__eh_frame", "__unwind_info"].into_iter().enumerate() {
-        let (at, len) = section_in(header, section)
-            .map_or((0, 0), |(addr, size)| (addr.wrapping_add(slide), size));
-        let base = 8 + i * 16;
-        words[base..base + 8].copy_from_slice(&at.to_le_bytes());
-        words[base + 8..base + 16].copy_from_slice(&len.to_le_bytes());
+    let sections = |header: u64, slide: u64| {
+        let mut words = [0u8; 40];
+        words[0..8].copy_from_slice(&header.to_le_bytes());
+        for (i, section) in ["__eh_frame", "__unwind_info"].into_iter().enumerate() {
+            let (at, len) = section_in(header, section)
+                .map_or((0, 0), |(addr, size)| (addr.wrapping_add(slide), size));
+            let base = 8 + i * 16;
+            words[base..base + 8].copy_from_slice(&at.to_le_bytes());
+            words[base + 8..base + 16].copy_from_slice(&len.to_le_bytes());
+        }
+        words
+    };
+    if let Some(image) = image_holding(addr) {
+        return image.with_memory(|_| sections(image.handle, image.slide));
     }
-    Some(words)
+    let found = MAPPED.get()?.iter().find(|image| {
+        image
+            .segments
+            .iter()
+            .any(|(lo, hi)| addr >= *lo && addr < *hi)
+    })?;
+    Some(sections(found.header, found.slide))
 }
 
 /// `(mach_header VA, slide)` for the guest image containing `va`.
@@ -3064,30 +3441,6 @@ fn describe(addr: u64) -> Option<Described> {
     }
     if let Some(found) = find(|i| {
         region_of(i, addr).map(|_| {
-            // Companion images share the root's memory owner, not its Mach-O
-            // header or exports. Keep root behavior for addresses outside the
-            // companion segments (including link-owned trampolines).
-            if let Some(report) = i.report.images.iter().skip(1).find(|image| {
-                image
-                    .segments
-                    .iter()
-                    .any(|s| addr >= s.vmaddr && addr < s.vmaddr.wrapping_add(s.vmsize))
-            }) {
-                let exports = i
-                    .linked
-                    .iter()
-                    .find(|l| l.header == report.base)
-                    .and_then(LinkedImage::exports);
-                let (sname, saddr) = exports
-                    .map(|e| nearest_export(e, report.slide, addr))
-                    .unwrap_or((0, 0));
-                return Described {
-                    fname: path_cstr(&report.path),
-                    fbase: report.base,
-                    sname,
-                    saddr,
-                };
-            }
             let (sname, saddr) = nearest_export(&i.exports, i.slide, addr);
             Described {
                 fname: path_cstr(&i.path),
@@ -3206,6 +3559,8 @@ pub(crate) mod entry {
     use super::Ordering;
 
     /// Darwin's value, not the host's.
+    const RTLD_LOCAL: i32 = 0x4;
+    const RTLD_NOLOAD: i32 = 0x10;
     const RTLD_NODELETE: i32 = 0x80;
 
     // A guest pointer is a host pointer under both backends: the emulated
@@ -3343,20 +3698,7 @@ pub(crate) mod entry {
     /// `f` is native code: a thunk under emulation, since the table names it as a
     /// callback.
     pub extern "C" fn dyld_register_func_for_add_image(f: u64) {
-        if f == 0 {
-            return;
-        }
-        // Registered before the retrospective notices, so an image one of them
-        // loads is announced rather than missed.
-        super::ADD_IMAGE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(f);
-
-        let already = super::listed_headers();
-        for (header, slide) in already {
-            super::notify(f, header, slide);
-        }
+        super::register_image_callback(f, false);
     }
 
     /// `void objc_addLoadImageFunc(void (*)(const struct mach_header *))`
@@ -3365,19 +3707,7 @@ pub(crate) mod entry {
     /// every image with Objective-C metadata, those already loaded first.
     /// Swift finds its type and conformance records this way.
     pub extern "C" fn objc_add_load_image_func(f: u64) {
-        if f == 0 {
-            return;
-        }
-        // Registered first, as `dyld_register_func_for_add_image` is.
-        super::LOAD_IMAGE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(f);
-        for (header, _) in super::listed_headers() {
-            if super::has_objc(header) {
-                super::notify_objc(f, header);
-            }
-        }
+        super::register_image_callback(f, true);
     }
 
     /// `void _dyld_register_func_for_remove_image(void (*)(const struct
@@ -3547,8 +3877,7 @@ pub(crate) mod entry {
 
     /// `void *dlopen(const char *path, int mode)`
     ///
-    /// Of the mode, only `RTLD_NODELETE` and `RTLD_FIRST` are honoured: every
-    /// image is global. The values are Darwin's, which differ from glibc's.
+    /// The mode values are Darwin's, which differ from glibc's.
     ///
     /// # Safety
     ///
@@ -3580,7 +3909,26 @@ pub(crate) mod entry {
             };
             return handle as usize as *mut c_void;
         }
-        let handle = match super::open(&path) {
+        let global = mode & RTLD_LOCAL == 0;
+        if mode & RTLD_NOLOAD != 0 {
+            let Some(handle) = super::open_if_loaded(&path, global)
+                .or_else(|| super::open_native_mode(&path, true))
+            else {
+                super::set_error(format!("dlopen({path}): image not loaded"));
+                return std::ptr::null_mut();
+            };
+            if mode & RTLD_NODELETE != 0 {
+                super::pin(handle);
+            }
+            super::clear_error();
+            let handle = if first_only && super::native_handle(handle).is_none() {
+                handle | super::FIRST_ONLY
+            } else {
+                handle
+            };
+            return handle as usize as *mut c_void;
+        }
+        let handle = match super::open_with_visibility(&path, global) {
             Ok(handle) => {
                 if mode & RTLD_NODELETE != 0 {
                     super::pin(handle);
@@ -4560,12 +4908,11 @@ mod tests {
             binding(fresh_consumer, "_dns_configuration_free"),
             shim_free_binding
         );
-        let config_report = fresh_consumer
-            .report
-            .images
-            .iter()
-            .find(|image| image.name == path)
+        let config_image = linked_images(fresh_consumer)
+            .into_iter()
+            .find(|image| image.install_name.as_deref() == Some(path))
             .unwrap();
+        let config_report = &config_image.report.images[0];
         assert!(config_report.segments.iter().any(
             |segment| real_dns >= segment.vmaddr && real_dns < segment.vmaddr + segment.vmsize
         ));
@@ -4575,24 +4922,8 @@ mod tests {
         assert_eq!(loaded_image(real_image.to_str().unwrap()), config_header);
         assert!(matches!(
             Scope::of_handle(config_header),
-            Some(Scope::Linked(..))
+            Some(Scope::Loaded(_))
         ));
-        // This link-only fixture has no active execution backend. Parse the
-        // actual child dylib using the same x86-64 spec that linked it.
-        let carried = fresh_consumer
-            .linked
-            .iter()
-            .find(|l| l.header == config_header)
-            .unwrap();
-        assert!(
-            carried
-                .parsed
-                .set(LinkedExports::parse(
-                    &fs::read(&real_image).unwrap(),
-                    X86_64
-                ))
-                .is_ok()
-        );
         assert_eq!(
             lookup_in_image(config_header, "_dns_configuration_copy"),
             Some(real_dns)
@@ -4656,14 +4987,18 @@ mod tests {
             fixups::{LibraryRef, SymbolRef},
             resolve::SymbolProvider,
         };
-        let loaded = LoadedImages::default();
+        let loaded = LoadedImages;
         let reference = SymbolRef {
             name: "_dns_configuration_copy",
             library: LibraryRef::InstallName(path),
             weak_import: false,
         };
-        assert!(loaded.stands_for(path));
-        assert_eq!(loaded.resolve(&reference).map(|r| r.addr), Some(dns));
+        assert_eq!(
+            loaded
+                .resolve_in_image(explicit, &reference)
+                .map(|r| r.addr),
+            Some(dns)
+        );
         let later_consumer = link_without_running(consumer.to_str().unwrap()).unwrap();
         assert_eq!(binding(later_consumer, "_dns_configuration_copy"), dns);
         assert_eq!(
@@ -4686,7 +5021,6 @@ mod tests {
         assert!(lookup(system, "CFStringCreateWithCString").is_none());
         assert!(lookup(system | FIRST_ONLY, "CFStringCreateWithCString").is_none());
         for _ in 0..3 {
-            // No guest backend is active, so the normal dlclose keeps mappings.
             release(mapped).unwrap();
         }
         assert_eq!(loaded_image(path), 0);
@@ -4701,39 +5035,32 @@ mod tests {
         );
         assert_eq!(lookup(RTLD_DEFAULT, "dns_configuration_copy"), Some(shim));
 
-        // Publish an actual link's dependency report as the launch loader does.
-        // There is no separate dlopen root for this configuration image.
+        // A permanent reference to a dependency keeps that image, not its
+        // parent. The root is free to unload independently.
         std::os::unix::fs::symlink(&real_image, &image).unwrap();
         let launch = link_without_running(consumer.to_str().unwrap()).unwrap();
-        let config = launch
-            .report
-            .images
-            .iter()
-            .find(|i| i.name == path)
+        let config = linked_images(launch)
+            .into_iter()
+            .find(|image| image.install_name.as_deref() == Some(path))
             .unwrap();
-        register_mapped_images(&launch.report);
-        assert_eq!(
-            launch_dependency_named(real_image.to_str().unwrap()),
-            Some(config.base)
-        );
-        assert_eq!(loaded_image(path), config.base);
-        assert_eq!(loaded_image(name), config.base);
+        assert_eq!(loaded_image(path), config.handle);
+        assert_eq!(loaded_image(name), config.handle);
         assert!(!launch.pinned.load(Ordering::Acquire));
+        assert!(!config.pinned.load(Ordering::Acquire));
         let count = super::loaded();
         let configuration_name = CString::new(path).unwrap();
         // SAFETY: name is NUL-terminated; 0x1 is RETURN_ON_ERROR.
         assert_eq!(
             unsafe { entry::ns_add_image(configuration_name.as_ptr(), 0x1) },
-            config.base
+            config.handle
         );
         assert_eq!(super::loaded(), count);
-        assert_eq!(add_loaded_image(path), config.base);
+        assert_eq!(add_loaded_image(path), config.handle);
         release(launch).unwrap();
-        // The actual NSAddImage result retains the mapping even after its
-        // ordinary loader reference is dropped.
-        assert!(launch.pinned.load(Ordering::Acquire));
-        assert!(!launch.unloading.load(Ordering::Acquire));
-        assert_eq!(loaded_image(path), config.base);
+        assert!(launch.with_memory(|_| ()).is_none());
+        assert!(config.pinned.load(Ordering::Acquire));
+        assert!(config.with_memory(|_| ()).is_some());
+        assert_eq!(loaded_image(path), config.handle);
     }
 
     #[test]
