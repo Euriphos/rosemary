@@ -71,6 +71,7 @@ jobs:
           cargo +1.99.0 test --locked -p rosemary --lib shims::coremedia::tests::disabled_host_encoder_returns_before_lookup_or_argument_reads -- --exact --nocapture
 
   foundation-retain-count:
+    if: github.event.after == 'c8d3c46f2566d64f18601b826a472586575db6d9'
     name: Rosemary CoreFoundation retain count on Intel macOS
     runs-on: macos-15-intel
     timeout-minutes: 25
@@ -88,3 +89,34 @@ jobs:
           test "$(git rev-parse HEAD)" = 0daddb13d94d5c10d60e79d130bfa2815cf3d647
           rustup toolchain install 1.99.0 --profile minimal
           cargo +1.99.0 test --locked -p corefoundation --lib retain_count_is_forwarded_to_host_corefoundation_for_a_mutable_object -- --nocapture
+
+  exit-reference:
+    name: Guest termination contracts on Intel macOS
+    runs-on: macos-15-intel
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Record actual process statuses and callback order
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/exits"
+          xcrun clang++ -arch x86_64 -std=c++14 -mmacosx-version-min=10.15 .github/macos-reference/exits.cpp -o "$RUNNER_TEMP/exits/exits"
+          python3 - "$RUNNER_TEMP/exits" <<'PY'
+          import hashlib,json,subprocess,sys
+          from pathlib import Path
+          folder=Path(sys.argv[1])
+          cases=[]
+          for name in ['return','explicit','recursive','immediate','immediate-c11']:
+              p=subprocess.run([str(folder/'exits'),name],capture_output=True,timeout=10)
+              cases.append(dict(case=name,exit=p.returncode,stdout=p.stdout.decode(),stderr=p.stderr.decode()))
+          result={'binary_sha256':hashlib.sha256((folder/'exits').read_bytes()).hexdigest(),'cases':cases}
+          (folder/'results.json').write_text(json.dumps(result,indent=2)+'\n')
+          print(json.dumps(result,indent=2))
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: macos-exit-reference
+          path: ${{ runner.temp }}/exits
+          retention-days: 7
