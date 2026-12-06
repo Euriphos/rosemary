@@ -122,6 +122,15 @@ pub fn untrack(address: Address) -> Option<Taken> {
     })
 }
 
+#[cfg(test)]
+pub(super) fn claim_count(address: Address) -> usize {
+    lock()
+        .entries
+        .iter()
+        .find(|entry| entry.address == address)
+        .map_or(0, |entry| entry.claims.len())
+}
+
 pub fn request(address: Address, notify: Option<Address>, sync: u32) -> bool {
     let mut registry = lock();
     let me = std::process::id();
