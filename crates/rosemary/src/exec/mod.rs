@@ -22,6 +22,8 @@ pub fn publish(exec: &'static dyn Execution) {
         ACTIVE.set(exec).is_ok(),
         "an execution backend is already active"
     );
+    // Both backends can run constructors that reenter the loader after fork.
+    crate::fork::guard();
 }
 
 /// The backend executing this process, if program startup has published it.
