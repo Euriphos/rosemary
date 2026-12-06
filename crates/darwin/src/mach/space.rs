@@ -344,15 +344,17 @@ pub fn receiver(name: Name) -> Option<Arc<Receiver>> {
     }
 }
 
-/// Resolve a destination to its local receive right, if this process still
-/// owns it. Remote rights never carry the local notification registry.
-pub(super) fn receiver_at(address: Address) -> Option<Arc<Receiver>> {
-    let guard = space().read().unwrap_or_else(|e| e.into_inner());
-    guard.names.values().find_map(|right| match right {
-        Right::Receive(port) if port.receiver.address() == address => {
-            Some(Arc::clone(&port.receiver))
-        }
-        _ => None,
+/// Find the receive-side provenance for a destination owned by this process,
+/// including a receive right carried by an outstanding local message.
+pub(super) fn local_destination_provenance(address: Address) -> Option<Arc<wire::LocalProvenance>> {
+    wire::in_transit_provenance(address).or_else(|| {
+        let guard = space().read().unwrap_or_else(|e| e.into_inner());
+        guard.names.values().find_map(|right| match right {
+            Right::Receive(port) if port.receiver.address() == address => {
+                port.receiver.local_provenance()
+            }
+            _ => None,
+        })
     })
 }
 
