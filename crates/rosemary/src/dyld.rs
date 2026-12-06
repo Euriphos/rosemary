@@ -3775,6 +3775,14 @@ pub(crate) mod entry {
         if options & RETURN_ONLY_IF_LOADED != 0 {
             return super::loaded_handle(&path, true).unwrap_or(0);
         }
+        // A companion can already be mapped by another link. Do not map it
+        // again or run its constructors twice. Synthetic libraries still go
+        // through open() so their optional re-exports are loaded as before.
+        if let Some(header) = super::loaded_handle(&path, true)
+            && super::synthetic::by_handle(header).is_none()
+        {
+            return header;
+        }
         match super::open(&path) {
             Ok(handle) => {
                 super::pin(handle);
@@ -4681,6 +4689,14 @@ mod tests {
         assert_eq!(loaded_image(path), config.base);
         assert_eq!(loaded_image(name), config.base);
         assert!(!launch.pinned.load(Ordering::Acquire));
+        let count = loaded();
+        let configuration_name = CString::new(path).unwrap();
+        // SAFETY: name is NUL-terminated; 0x1 is RETURN_ON_ERROR.
+        assert_eq!(
+            unsafe { entry::ns_add_image(configuration_name.as_ptr(), 0x1) },
+            config.base
+        );
+        assert_eq!(loaded(), count);
         assert_eq!(add_loaded_image(path), config.base);
         release(launch).unwrap();
         // The actual NSAddImage result retains the mapping even after its
