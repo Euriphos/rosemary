@@ -87,8 +87,6 @@ pub const KEYS: &[(&str, &str)] = &[
     ("_kCFURLHasHiddenExtensionKey", HAS_HIDDEN_EXTENSION),
     ("_NSURLHasHiddenExtensionKey", HAS_HIDDEN_EXTENSION),
     ("_kCFURLIsApplicationKey", IS_APPLICATION),
-    ("_kCFURLTypeIdentifierKey", TYPE_IDENTIFIER),
-    ("_NSURLTypeIdentifierKey", TYPE_IDENTIFIER),
     ("_NSURLIsApplicationKey", IS_APPLICATION),
     ("_kCFURLParentDirectoryURLKey", PARENT_DIRECTORY_URL),
     ("_NSURLParentDirectoryURLKey", PARENT_DIRECTORY_URL),
@@ -1047,17 +1045,17 @@ exports::exports! {
 /// The data symbols this module publishes, for [`crate::data_symbols`].
 pub fn data_symbols() -> Vec<(String, u64)> {
     crate::bootstrap();
-    KEYS.iter()
-        .map(|(symbol, text)| {
-            (
-                (*symbol).to_string(),
-                crate::base::global_cell(
-                    symbol,
-                    crate::base::interned_name(text) as CFTypeRef as usize as u64,
-                ),
-            )
-        })
-        .collect()
+    let mut keys = crate::base::string_globals(KEYS);
+    // CoreFoundation exports these two labels for one pointer cell.
+    let type_identifier = crate::base::global_cell(
+        "_kCFURLTypeIdentifierKey",
+        crate::base::interned_name(TYPE_IDENTIFIER),
+    );
+    keys.extend([
+        ("_kCFURLTypeIdentifierKey".into(), type_identifier),
+        ("_NSURLTypeIdentifierKey".into(), type_identifier),
+    ]);
+    keys
 }
 
 #[cfg(test)]

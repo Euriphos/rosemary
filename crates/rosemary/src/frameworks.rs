@@ -110,9 +110,8 @@ static FRAMEWORKS: &[Framework] = &[
         data: Some(foundation::data_symbols),
         symbol: Some(foundation::symbol),
         links: Links {
-            reexports: &[SWIFT_FOUNDATION],
+            reexports: &[SWIFT_FOUNDATION, framework!("CoreFoundation")],
             dependencies: &[
-                framework!("CoreFoundation"),
                 LIBOBJC,
                 framework!("Security"),
                 framework!("IOKit"),
@@ -1420,6 +1419,35 @@ mod tests {
             let words = unsafe { std::slice::from_raw_parts(imported as *const u64, doubles) };
             assert!(words.iter().all(|word| *word == 0));
         }
+    }
+
+    #[test]
+    fn core_foundation_url_type_identifier_spellings_share_one_cell() {
+        if !using_builtin() {
+            return;
+        }
+        install();
+        let cf = darwin::images::open(Some("CoreFoundation")).unwrap();
+        let foundation = darwin::images::open(Some("Foundation")).unwrap();
+        let first = darwin::images::symbol(cf, "NSURLTypeIdentifierKey").expect("public key");
+        assert_eq!(
+            darwin::images::symbol(foundation, "NSURLTypeIdentifierKey"),
+            Some(first)
+        );
+        assert_eq!(
+            darwin::images::symbol(foundation, "kCFURLTypeIdentifierKey"),
+            Some(first)
+        );
+        assert_eq!(
+            darwin::images::symbol(cf, "kCFURLTypeIdentifierKey"),
+            Some(first)
+        );
+        assert_eq!(data("NSURLTypeIdentifierKey"), Some(first));
+        assert_eq!(data("kCFURLTypeIdentifierKey"), Some(first));
+        // SAFETY: the CoreFoundation data provider publishes a pointer cell.
+        let key = unsafe { *(first as *const corefoundation::base::CFTypeRef) };
+        let text = unsafe { corefoundation::string::as_string(key) }.expect("a CFString");
+        assert_eq!(text.utf8(), b"NSURLTypeIdentifierKey");
     }
 
     #[test]
