@@ -14,7 +14,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::fixups::{LibraryRef, SymbolRef};
+use crate::namespace::DylibRequest;
 use crate::raw::Word;
+use crate::report::DependencyTarget;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub enum SymbolKind {
@@ -106,6 +108,41 @@ pub trait SymbolProvider {
     /// The address `sym` names, or `None` if this provider does not define it.
     fn resolve(&self, sym: &SymbolRef<'_>) -> Option<Resolved>;
 
+    /// Identify an already-loaded image satisfying the dependency's concrete
+    /// path, when this provider manages independently owned images.
+    fn loaded_image(
+        &self,
+        _request: &DylibRequest<'_>,
+        _selected_path: Option<&str>,
+    ) -> Option<Word> {
+        None
+    }
+
+    /// Resolve in the identified image rather than searching by install name.
+    fn resolve_in_image(&self, _header: Word, _sym: &SymbolRef<'_>) -> Option<Resolved> {
+        None
+    }
+
+    /// Resolve and identify the external image actually defining the symbol.
+    fn resolve_with_owner(&self, sym: &SymbolRef<'_>) -> Option<(Resolved, Option<Word>)> {
+        Some((self.resolve(sym)?, None))
+    }
+
+    /// Resolve through the selected image, following any re-export to its owner.
+    fn resolve_in_image_with_owner(
+        &self,
+        header: Word,
+        sym: &SymbolRef<'_>,
+    ) -> Option<(Resolved, Option<Word>)> {
+        Some((self.resolve_in_image(header, sym)?, Some(header)))
+    }
+
+    /// Resolve with provenance relative to this link's namespace.
+    fn resolve_with_target(&self, sym: &SymbolRef<'_>) -> Option<(Resolved, DependencyTarget)> {
+        self.resolve_with_owner(sym)
+            .map(|(r, owner)| (r, DependencyTarget::External(owner)))
+    }
+
     /// Offer every symbol this provider knows, for diagnostics. Providers
     /// backed by `dlsym` cannot enumerate and correctly do nothing here.
     fn enumerate(&self, _out: &mut dyn FnMut(&str, Resolved)) {}
@@ -122,6 +159,13 @@ pub fn eager_binding_shims() -> SyntheticDylib {
 /// A two-level reference consults only providers that claim its library; a flat
 /// or special reference consults all of them in order, first match winning.
 pub fn resolve_in(providers: &[&dyn SymbolProvider], sym: &SymbolRef<'_>) -> Option<Resolved> {
+    resolve_in_with_target(providers, sym).map(|(resolved, _)| resolved)
+}
+
+pub(crate) fn resolve_in_with_target(
+    providers: &[&dyn SymbolProvider],
+    sym: &SymbolRef<'_>,
+) -> Option<(Resolved, DependencyTarget)> {
     resolve_at_depth(providers, sym, 0)
 }
 
@@ -132,7 +176,7 @@ fn resolve_at_depth(
     providers: &[&dyn SymbolProvider],
     sym: &SymbolRef<'_>,
     depth: usize,
-) -> Option<Resolved> {
+) -> Option<(Resolved, DependencyTarget)> {
     match sym.library {
         LibraryRef::InstallName(name) => {
             providers.iter().filter(|p| p.provides(name)).find_map(|p| {
@@ -157,7 +201,7 @@ fn resolve_at_depth(
                 let preferred = p.preferred_reexport(name, sym.name);
                 preferred
                     .and_then(forward)
-                    .or_else(|| p.resolve(sym))
+                    .or_else(|| p.resolve_with_target(sym))
                     .or_else(|| {
                         // Ordinarily an umbrella's own symbols precede its
                         // re-exports. Only a declared fallback reverses that order.
@@ -173,6 +217,6 @@ fn resolve_at_depth(
         // unknown ordinal that is a deliberate softening: the alternative is
         // failing an import over a malformed number when the name alone is
         // very likely enough to find it.
-        _ => providers.iter().find_map(|p| p.resolve(sym)),
+        _ => providers.iter().find_map(|p| p.resolve_with_target(sym)),
     }
 }

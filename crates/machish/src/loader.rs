@@ -10,7 +10,7 @@ use crate::image::{DependencyKind, MachObject, map_segments_from, protect_segmen
 use crate::install_name::{PathContext, dirname, expand};
 use crate::memory::{AddressSpace, FileBacking, ProtectionPolicy};
 use crate::namespace::{DylibRequest, DylibSource, Namespace, NamespaceImage, NoDylibSource};
-use crate::report::{ImageReport, LinkReport, SegmentReport};
+use crate::report::{DependencyReport, DependencyTarget, ImageReport, LinkReport, SegmentReport};
 use crate::resolve::SymbolProvider;
 use crate::spec::MachSpec;
 
@@ -78,6 +78,7 @@ struct Collected {
     rpaths: Vec<String>,
     /// Dependencies the source added, which are not in the load commands.
     implied: Vec<String>,
+    dependencies: Vec<DependencyReport>,
 }
 
 /// What phase 2 produced for one image.
@@ -222,12 +223,8 @@ impl<S: MachSpec + 'static> Loader<S> {
                 .chain(self.inherited_rpaths.iter().cloned())
                 .collect(),
             implied: self.inserted.clone(),
+            dependencies: Vec::new(),
         }];
-        if !self.policy.load_dependencies {
-            return Ok(images);
-        }
-
-        let mut visited: Vec<String> = alloc::vec![root_path.to_string()];
         let mut next = 0;
 
         while next < images.len() {
@@ -260,8 +257,6 @@ impl<S: MachSpec + 'static> Loader<S> {
                 deps.extend(reexported.into_iter().map(|n| (n, DependencyKind::Weak)));
                 (deps, img.path.clone(), img.rpaths.clone())
             };
-            next += 1;
-
             for (install_name, kind) in deps {
                 let ctx = PathContext {
                     executable: Some(self.executable.as_deref().unwrap_or(root_path)),
@@ -270,42 +265,64 @@ impl<S: MachSpec + 'static> Loader<S> {
                 };
                 let candidates = expand(&install_name, &ctx);
 
-                if visited.iter().any(|v| v == &install_name) {
-                    continue;
-                }
-                // A library a provider stands in for is already loaded, as far
-                // as its dependents can tell; fetching the real one as well
-                // would put two of it in the namespace, and the image's would win.
-                if providers.iter().any(|p| p.stands_for(&install_name)) {
-                    continue;
-                }
                 let request = DylibRequest {
                     install_name: &install_name,
                     candidates: &candidates,
                     kind,
                     loader_path: Some(&loader_path),
                 };
-                let Some(fetched) = source.fetch(&request)? else {
-                    if self.policy.require_all_dependencies && kind != DependencyKind::Weak {
+                let report = |target| DependencyReport {
+                    install_name: install_name.clone(),
+                    kind,
+                    target,
+                };
+                if let Some(provider) = providers.iter().find(|p| p.stands_for(&install_name)) {
+                    let owner = provider.loaded_image(&request, None);
+                    images[next]
+                        .dependencies
+                        .push(report(DependencyTarget::External(owner)));
+                    continue;
+                }
+                let fetched = if self.policy.load_dependencies {
+                    source.fetch(&request)?
+                } else {
+                    None
+                };
+                if let Some(owner) = providers.iter().find_map(|p| {
+                    p.loaded_image(&request, fetched.as_ref().map(|f| f.path.as_str()))
+                }) {
+                    images[next]
+                        .dependencies
+                        .push(report(DependencyTarget::External(Some(owner))));
+                    continue;
+                }
+                let Some(fetched) = fetched else {
+                    if self.policy.load_dependencies
+                        && self.policy.require_all_dependencies
+                        && kind != DependencyKind::Weak
+                    {
                         return Err(Error::Custom("required dependency not found"));
                     }
-                    // Not an error: the import falls through to the providers,
-                    // which for `/usr/lib` is the intended path rather than a
-                    // fallback.
+                    images[next]
+                        .dependencies
+                        .push(report(DependencyTarget::Missing));
                     continue;
                 };
-                if let Some(loaded) = images.iter_mut().find(|i| i.path == fetched.path) {
-                    // Another name for an image already loaded, which binds
-                    // against that name have to find.
-                    loaded.requested_as.push(install_name.clone());
-                    visited.push(install_name);
+                if let Some(index) = images.iter().position(|i| i.path == fetched.path) {
+                    // Multiple aliases can name the same concrete image. Do
+                    // not let a previous unrelated install name choose it.
+                    if !images[index].requested_as.contains(&install_name) {
+                        images[index].requested_as.push(install_name.clone());
+                    }
+                    images[next]
+                        .dependencies
+                        .push(report(DependencyTarget::Mapped(index)));
                     continue;
                 }
-                if visited.iter().any(|v| v == &fetched.path) {
-                    continue;
-                }
-                visited.push(install_name.clone());
-                visited.push(fetched.path.clone());
+                let index = images.len();
+                images[next]
+                    .dependencies
+                    .push(report(DependencyTarget::Mapped(index)));
 
                 let obj = MachObject::parse_any(&fetched.bytes, self.spec)?;
                 obj.check_not_encrypted()?;
@@ -321,8 +338,10 @@ impl<S: MachSpec + 'static> Loader<S> {
                     requested_as: alloc::vec![install_name],
                     rpaths: inherited,
                     implied: fetched.implied,
+                    dependencies: Vec::new(),
                 });
             }
+            next += 1;
         }
         Ok(images)
     }
@@ -395,16 +414,20 @@ impl<S: MachSpec + 'static> Loader<S> {
 
         // Loaded images come first, so a bundled dylib beats the host's copy of
         // the same name.
-        let within = namespace.within(providers);
-        let mut chain: Vec<&dyn SymbolProvider> = alloc::vec![&within];
-        chain.extend_from_slice(providers);
+        let scopes: Vec<&[DependencyReport]> = collected
+            .iter()
+            .map(|c| c.dependencies.as_slice())
+            .collect();
 
         // The main executable is `mapped[0]` by construction, and is what
         // `BIND_SPECIAL_DYLIB_MAIN_EXECUTABLE` refers to.
         let main = mapped.first().map(|m| (&m.exports, m.slide));
 
         let mut report = LinkReport::default();
-        for m in mapped {
+        for (index, m) in mapped.iter().enumerate() {
+            let within = namespace.within_scoped(providers, &scopes, index);
+            let mut chain: Vec<&dyn SymbolProvider> = alloc::vec![&within];
+            chain.extend_from_slice(providers);
             let (encoding, mut fixups) = decode_image(&m.obj)?;
             // Extensions see the decoded stream before anything is resolved,
             // which is the only point at which rewriting an import is still
@@ -418,7 +441,7 @@ impl<S: MachSpec + 'static> Loader<S> {
                 self_exports: Some(&m.exports),
                 main_executable: main,
             }
-            .apply(&fixups, mem, &stubs)?;
+            .apply_in_image(&fixups, mem, &stubs, Some(index))?;
 
             let segments = m
                 .obj
@@ -440,6 +463,8 @@ impl<S: MachSpec + 'static> Loader<S> {
                 slide: m.slide,
                 encoding,
                 bindings: outcome.bindings,
+                binding_targets: outcome.binding_targets,
+                dependencies: collected[index].dependencies.clone(),
                 missing: outcome.missing,
                 rebases: outcome.rebases,
                 initializers: Vec::new(),
