@@ -1,5 +1,39 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MoveCheckpoint {
+    Detached,
+    Enqueued,
+    EnqueueFailed,
+}
+
+type CheckpointHook = (MoveCheckpoint, Box<dyn FnOnce()>);
+
+thread_local! {
+    static MOVE_CHECKPOINT: std::cell::RefCell<Option<CheckpointHook>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+pub(super) fn reach_move_checkpoint(stage: MoveCheckpoint) {
+    MOVE_CHECKPOINT.with(|slot| {
+        let callback = {
+            let mut hook = slot.borrow_mut();
+            if hook
+                .as_ref()
+                .is_some_and(|(checkpoint, _)| *checkpoint == stage)
+            {
+                hook.take().map(|(_, callback)| callback)
+            } else {
+                None
+            }
+        };
+        if let Some(callback) = callback {
+            callback();
+        }
+    });
+}
+
 fn port() -> Name {
     let mut name = 0;
     unsafe {
@@ -504,6 +538,102 @@ fn local_no_senders_notification_survives_move_to_mailbox_in_transit() {
     }
 }
 
+fn notify_at_move_checkpoint(stage: MoveCheckpoint, monitored: Name, notify: Name) {
+    let old = space::receiver(notify).unwrap();
+    let address = old.address();
+    MOVE_CHECKPOINT.with(|slot| {
+        let previous = slot.replace(Some((
+            stage,
+            Box::new(move || {
+                assert!(space::receiver(notify).is_none());
+                assert!(wire::in_transit_provenance(address).is_none());
+                assert_eq!(
+                    space::mach_port_deallocate(space::TASK_SELF, monitored),
+                    KERN_SUCCESS
+                );
+                assert_eq!(wire::poll_any(&[old.fd()], 2000), Some(0));
+            }),
+        )));
+        assert!(previous.is_none());
+    });
+}
+
+#[test]
+fn no_senders_generated_before_outbound_registration_keeps_local_provenance() {
+    let (monitored, notify) = local_no_senders_ports();
+    let mailbox = port();
+    notify_at_move_checkpoint(MoveCheckpoint::Detached, monitored, notify);
+    assert_eq!(move_message(mailbox, &[notify], false), KERN_SUCCESS);
+    let adopted = take_moved_receive(mailbox);
+    assert_local_kernel_notification(adopted);
+    assert_eq!(
+        space::mach_port_deallocate(space::TASK_SELF, notify),
+        KERN_SUCCESS
+    );
+    for name in [monitored, mailbox, adopted] {
+        assert_eq!(
+            space::mach_port_destroy(space::TASK_SELF, name),
+            KERN_SUCCESS
+        );
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn no_senders_generated_after_cancel_and_before_rollback_keeps_local_provenance() {
+    let (monitored, notify) = local_no_senders_ports();
+    let mailbox = port();
+    space::receiver(mailbox)
+        .unwrap()
+        .set_queue_limit(0)
+        .unwrap();
+    notify_at_move_checkpoint(MoveCheckpoint::EnqueueFailed, monitored, notify);
+    assert_eq!(move_message(mailbox, &[notify], true), MACH_SEND_TIMED_OUT);
+    assert_local_kernel_notification(notify);
+    for name in [monitored, mailbox, notify] {
+        assert_eq!(
+            space::mach_port_destroy(space::TASK_SELF, name),
+            KERN_SUCCESS
+        );
+    }
+}
+
+#[test]
+fn an_adopted_name_can_move_again_before_the_first_send_commits() {
+    let (monitored, notify) = queued_local_no_senders();
+    let first_mailbox = port();
+    let second_mailbox = port();
+    let address = space::address_of(notify).unwrap();
+
+    MOVE_CHECKPOINT.with(|slot| {
+        let previous = slot.replace(Some((
+            MoveCheckpoint::Enqueued,
+            Box::new(move || {
+                let adopted = take_moved_receive(first_mailbox);
+                assert_eq!(adopted, notify);
+                assert_eq!(
+                    move_message(second_mailbox, &[adopted], false),
+                    KERN_SUCCESS
+                );
+                assert!(wire::in_transit_provenance(address).is_some());
+            }),
+        )));
+        assert!(previous.is_none());
+    });
+
+    assert_eq!(move_message(first_mailbox, &[notify], false), KERN_SUCCESS);
+    assert!(wire::in_transit_provenance(address).is_some());
+    let adopted = take_moved_receive(second_mailbox);
+    assert_eq!(adopted, notify);
+    assert_local_kernel_notification(adopted);
+    for name in [monitored, first_mailbox, second_mailbox, adopted] {
+        assert_eq!(
+            space::mach_port_destroy(space::TASK_SELF, name),
+            KERN_SUCCESS
+        );
+    }
+}
+
 #[test]
 fn local_no_senders_notification_is_attested_when_generated_during_transit() {
     let (monitored, notify) = local_no_senders_ports();
@@ -605,11 +735,17 @@ fn circular_local_receive_moves_do_not_retain_a_provenance_cycle() {
     let second = port();
     let first_address = space::address_of(first).unwrap();
     let second_address = space::address_of(second).unwrap();
+    let old_receiver = space::receiver(second).unwrap();
+    let stale = old_receiver.local_provenance().unwrap();
     assert_eq!(move_message(second, &[first], false), KERN_SUCCESS);
     assert!(wire::in_transit_provenance(first_address).is_some());
     assert_eq!(move_message(first, &[second], true), KERN_SUCCESS);
     assert!(wire::in_transit_provenance(first_address).is_none());
     assert!(wire::in_transit_provenance(second_address).is_none());
+    assert!(!stale.is_local());
+    assert!(wire::receive_owner_changed(
+        &old_receiver.receive(0).err().unwrap()
+    ));
 }
 
 #[test]
@@ -677,8 +813,14 @@ fn a_mailbox_moved_to_another_process_does_not_export_local_provenance() {
         .parse()
         .unwrap();
     let remote = space::insert_send(destination);
+    let old_receiver = space::receiver(mailbox).unwrap();
+    let stale = old_receiver.local_provenance().unwrap();
     assert_eq!(move_message(remote, &[mailbox], false), KERN_SUCCESS);
     assert!(wire::in_transit_provenance(address).is_none());
+    assert!(!stale.is_local());
+    assert!(wire::receive_owner_changed(
+        &old_receiver.receive(0).err().unwrap()
+    ));
     assert!(child.wait().unwrap().success());
     for name in [remote, mailbox, notify] {
         assert_eq!(
