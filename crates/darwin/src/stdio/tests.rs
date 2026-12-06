@@ -13,6 +13,314 @@ fn contents(path: &CStr) -> Vec<u8> {
     std::fs::read(path.to_str().unwrap()).unwrap()
 }
 
+#[test]
+fn closed_stream_storage_survives_late_unlock_and_is_reset_for_reuse() {
+    let mut first = [0u8; 32];
+    let mut second = [0u8; 32];
+    unsafe {
+        let fp = fmemopen(first.as_mut_ptr().cast(), first.len(), c"w+".as_ptr());
+        assert_eq!(fwide(fp, 1), 1);
+        flockfile(fp);
+        assert_eq!(fclose(fp), 0);
+        funlockfile(fp);
+        let reused = fmemopen(second.as_mut_ptr().cast(), second.len(), c"w+".as_ptr());
+        assert!(!reused.is_null());
+        assert_eq!(fwide(reused, 0), 0);
+        assert_eq!(feof(reused), 0);
+        assert_eq!(ferror(reused), 0);
+        assert_eq!(fputs(c"fresh".as_ptr(), reused), 5);
+        assert_eq!(fclose(reused), 0);
+        assert_eq!(&second[..5], b"fresh");
+        assert_eq!(fclose(std::ptr::null_mut()), EOF);
+        assert_eq!(crate::errno::get(), libc::EFAULT);
+    }
+}
+
+#[test]
+fn a_failed_reopen_returns_the_closed_slot_to_the_pool() {
+    let path = scratch("failed-reopen-slot");
+    let missing = scratch("missing-directory/file");
+    unsafe {
+        let fp = fopen(path.as_ptr(), c"w+".as_ptr());
+        assert!(!fp.is_null());
+        assert!(freopen(missing.as_ptr(), c"r".as_ptr(), fp).is_null());
+        assert_eq!(crate::errno::get(), libc::ENOENT);
+        let next = fopen(path.as_ptr(), c"w+".as_ptr());
+        assert!(!next.is_null());
+        assert_eq!(fclose(next), 0);
+    }
+}
+
+#[test]
+fn stream_reuse_and_global_flush_can_run_concurrently() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let done = stop.clone();
+    let flusher = std::thread::spawn(move || {
+        while !done.load(Ordering::Acquire) {
+            assert_eq!(unsafe { fflush(std::ptr::null_mut()) }, 0);
+            std::thread::yield_now();
+        }
+    });
+    let workers: Vec<_> = (0..8)
+        .map(|_| {
+            std::thread::spawn(|| {
+                for iteration in 0..200 {
+                    let mut storage = [0u8; 32];
+                    unsafe {
+                        let mode = if iteration % 2 == 0 { c"w+" } else { c"a+" };
+                        let fp =
+                            fmemopen(storage.as_mut_ptr().cast(), storage.len(), mode.as_ptr());
+                        assert!(!fp.is_null());
+                        assert_eq!(fputs(c"buffered".as_ptr(), fp), 8);
+                        assert_eq!(fclose(fp), 0);
+
+                        let mut bytes = std::ptr::null_mut();
+                        let mut len = 0;
+                        let fp = open_memstream(&mut bytes, &mut len);
+                        assert!(!fp.is_null());
+                        assert!(fwide(fp, 0) < 0);
+                        assert_eq!(fputs(c"bytes".as_ptr(), fp), 5);
+                        assert_eq!(fclose(fp), 0);
+                        assert_eq!(len, 5);
+                        assert_eq!(CStr::from_ptr(bytes), c"bytes");
+                        crate::heap::free(bytes.cast());
+
+                        let mut wide = std::ptr::null_mut();
+                        let fp = open_wmemstream(&mut wide, &mut len);
+                        assert!(!fp.is_null());
+                        assert!(fwide(fp, 0) > 0);
+                        assert_eq!(fputwc(i32::from(b'w'), fp), i32::from(b'w'));
+                        assert_eq!(fclose(fp), 0);
+                        assert_eq!(len, 1);
+                        assert_eq!(*wide, u32::from(b'w'));
+                        crate::heap::free(wide.cast());
+                    }
+                    assert_eq!(&storage[..8], b"buffered");
+                }
+            })
+        })
+        .collect();
+    let results: Vec<_> = workers.into_iter().map(|worker| worker.join()).collect();
+    stop.store(true, Ordering::Release);
+    flusher.join().unwrap();
+    for result in results {
+        result.unwrap();
+    }
+}
+
+#[test]
+fn freopen_reserves_and_publishes_a_closed_standard_stream() {
+    const CHILD: &str = "ROSEMARY_TEST_FREOPEN_CHILD";
+    let path = scratch("reopen-standard");
+    if std::env::var_os(CHILD).is_some() {
+        unsafe {
+            let standard = STDINP.get();
+            assert_eq!(fclose(standard), 0);
+            assert!(freopen(std::ptr::null(), c"w".as_ptr(), standard).is_null());
+            assert_eq!(crate::errno::get(), libc::EINVAL);
+            assert_eq!(freopen(path.as_ptr(), c"w".as_ptr(), standard), standard);
+            assert_eq!(fputs(c"output".as_ptr(), standard), 6);
+            let other = tmpfile();
+            assert!(!other.is_null());
+            assert_ne!(other, standard);
+            assert_eq!(fflush(std::ptr::null_mut()), 0);
+            assert_eq!(contents(&path), b"output");
+            assert_eq!(fclose(other), 0);
+            let missing = scratch("missing-directory/standard");
+            assert!(freopen(missing.as_ptr(), c"r".as_ptr(), standard).is_null());
+            assert_eq!(crate::errno::get(), libc::ENOENT);
+            assert_eq!((*standard).file, -1);
+            assert!((*standard).close.is_none());
+            assert_eq!(freopen(path.as_ptr(), c"r".as_ptr(), standard), standard);
+            assert_eq!(fclose(standard), 0);
+        }
+        std::fs::remove_file(path.to_str().unwrap()).unwrap();
+        return;
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "stdio::tests::freopen_reserves_and_publishes_a_closed_standard_stream",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "{}
+{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+}
+
+#[test]
+fn flushing_a_read_stream_returns_the_descriptor_to_the_logical_position() {
+    let path = scratch("flush-input");
+    std::fs::write(path.to_str().unwrap(), b"input").unwrap();
+    unsafe {
+        let fp = fopen(path.as_ptr(), c"r".as_ptr());
+        assert!(!fp.is_null());
+        let fd = fileno(fp);
+        flockfile(fp);
+        assert_eq!(fgetc(fp), i32::from(b'i'));
+        assert!(libc::lseek(fd, 0, libc::SEEK_CUR) > 1);
+        assert_eq!(fflush(fp), 0);
+        assert_eq!(libc::lseek(fd, 0, libc::SEEK_CUR), 1);
+        assert_eq!(fgetc(fp), i32::from(b'n'));
+        assert_eq!(fflush(std::ptr::null_mut()), 0);
+        assert_eq!(libc::lseek(fd, 0, libc::SEEK_CUR), 2);
+        assert_eq!(fseek(fp, 0, libc::SEEK_SET), 0);
+        assert_eq!(fgetc(fp), i32::from(b'i'));
+        assert_eq!(ungetc(i32::from(b'Z'), fp), i32::from(b'Z'));
+        // Darwin __sflush rewinds by _r even with a separate ungetc buffer.
+        assert_eq!(fflush(fp), 0);
+        assert_eq!(libc::lseek(fd, 0, libc::SEEK_CUR), 4);
+        assert_eq!(fgetc(fp), i32::from(b't'));
+        funlockfile(fp);
+        assert_eq!(fclose(fp), 0);
+    }
+}
+
+#[test]
+fn a_global_flush_callback_can_close_and_open_other_streams() {
+    use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+
+    struct Callback {
+        other: AtomicPtr<File>,
+        calls: AtomicU32,
+    }
+
+    unsafe extern "C" fn write(cookie: *mut c_void, _: *const c_char, size: c_int) -> c_int {
+        // SAFETY: the test holds the callback record until the writing stream closes.
+        let callback = unsafe { &*cookie.cast::<Callback>() };
+        let other = callback.other.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        if !other.is_null() && unsafe { fclose(other) } != 0 {
+            return -1;
+        }
+        let opened = unsafe { tmpfile() };
+        if opened.is_null() || unsafe { fclose(opened) } != 0 {
+            return -1;
+        }
+        callback.calls.fetch_add(1, Ordering::Release);
+        size
+    }
+
+    let callback = Callback {
+        other: AtomicPtr::new(std::ptr::null_mut()),
+        calls: AtomicU32::new(0),
+    };
+    unsafe {
+        let writer = funopen((&raw const callback).cast(), None, Some(write), None, None);
+        let other = tmpfile();
+        assert!(!writer.is_null() && !other.is_null());
+        callback.other.store(other, Ordering::Release);
+        assert_eq!(fputs(c"buffered".as_ptr(), writer), 8);
+        assert_eq!(fflush(std::ptr::null_mut()), 0);
+        assert_eq!(callback.calls.load(Ordering::Acquire), 1);
+        assert!(callback.other.load(Ordering::Acquire).is_null());
+        assert_eq!(fclose(writer), 0);
+    }
+}
+
+#[test]
+fn a_global_flush_waits_for_an_open_read_stream() {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Duration;
+
+    const CHILD: &str = "ROSEMARY_TEST_FFLUSH_READ_LOCK_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let reader = unsafe { fdopen(fds[0], c"r".as_ptr()) };
+        assert!(!reader.is_null());
+        let reader = reader as usize;
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let hold = std::thread::spawn(move || unsafe {
+            let reader = reader as *mut File;
+            flockfile(reader);
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            funlockfile(reader);
+        });
+        locked_rx.recv().unwrap();
+        let (start_tx, start_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let flush = std::thread::spawn(move || {
+            start_tx.send(()).unwrap();
+            done_tx
+                .send(unsafe { fflush(std::ptr::null_mut()) })
+                .unwrap();
+        });
+        start_rx.recv().unwrap();
+        let before_release = done_rx.recv_timeout(Duration::from_millis(100));
+        release_tx.send(()).unwrap();
+        hold.join().unwrap();
+        let after_release = if before_release.is_err() {
+            done_rx.recv_timeout(Duration::from_secs(2))
+        } else {
+            before_release
+        };
+        flush.join().unwrap();
+        assert_eq!(unsafe { fclose(reader as *mut File) }, 0);
+        unsafe { libc::close(fds[1]) };
+        assert_eq!(before_release, Err(RecvTimeoutError::Timeout));
+        assert_eq!(after_release, Ok(0));
+        return;
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "stdio::tests::a_global_flush_waits_for_an_open_read_stream",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "{}
+{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+}
+
+#[test]
+fn fclose_preserves_the_failure_errno_across_buffer_cleanup() {
+    unsafe extern "C" fn write_failed(_: *mut c_void, _: *const c_char, _: c_int) -> c_int {
+        crate::errno::set(libc::EIO);
+        -1
+    }
+
+    unsafe extern "C" fn close_stream(cookie: *mut c_void) -> c_int {
+        if cookie.is_null() {
+            crate::errno::set(libc::ENOTTY);
+            0
+        } else {
+            crate::errno::set(libc::ENOSPC);
+            -1
+        }
+    }
+
+    for (cookie, expected) in [
+        (std::ptr::null(), libc::EIO),
+        (c"close failure".as_ptr().cast(), libc::ENOSPC),
+    ] {
+        unsafe {
+            let fp = funopen(cookie, None, Some(write_failed), None, Some(close_stream));
+            assert!(!fp.is_null());
+            assert_eq!(fputs(c"buffered".as_ptr(), fp), 8);
+            assert_eq!(fclose(fp), EOF);
+            assert_eq!(crate::errno::get(), expected);
+        }
+    }
+}
+
 /// What a guest's inlined `putc_unlocked` does: Darwin's `__sputc`, verbatim.
 unsafe fn inline_putc(c: c_int, fp: *mut File) -> c_int {
     // SAFETY: the test's open stream.
