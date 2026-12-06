@@ -556,19 +556,17 @@ pub(super) fn flush_all(blocking: bool) -> c_int {
     for fp in super::every_stream() {
         // SAFETY: a registered stream.
         unsafe {
-            if (*fp).flags & flag::WR == 0 {
+            let _guard = if blocking {
+                Locked::new(fp)
+            } else if let Some(guard) = Locked::try_new(fp) {
+                guard
+            } else {
                 continue;
-            }
-            let extra = &*(*fp).extra;
-            match blocking {
-                true => extra.lock.lock(),
-                false if extra.lock.try_lock() => {}
-                false => continue,
-            }
-            if !engine::sflush(fp) {
+            };
+            let flags = (*fp).flags;
+            if flags > 0 && (blocking || flags & flag::WR != 0) && !engine::sflush(fp) {
                 rc = EOF;
             }
-            extra.lock.unlock();
         }
     }
     rc
@@ -586,10 +584,6 @@ pub unsafe extern "C" fn fflush(fp: *mut File) -> c_int {
     // SAFETY: the caller's stream.
     unsafe {
         let _guard = Locked::new(fp);
-        if (*fp).flags & (flag::WR | flag::RW) == 0 {
-            crate::errno::set(libc::EBADF);
-            return EOF;
-        }
         match engine::sflush(fp) {
             true => 0,
             false => EOF,

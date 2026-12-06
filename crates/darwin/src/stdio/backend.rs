@@ -69,6 +69,8 @@ fn open_cookie(
     write: Option<WriteFn>,
     seek: Option<SeekFn>,
     close: Option<CloseFn>,
+    extra_flags: i16,
+    orientation: i8,
 ) -> *mut File {
     let flags = match (read.is_some(), write.is_some()) {
         (true, true) => flag::RW,
@@ -79,17 +81,23 @@ fn open_cookie(
             return std::ptr::null_mut();
         }
     };
-    let fp = super::allocate();
+    let (fp, guard) = super::allocate();
     // SAFETY: a fresh stream nothing else has seen.
     unsafe {
-        (*fp).flags = flags;
+        (*fp).flags = flags | extra_flags;
         (*fp).file = -1;
         (*fp).cookie = cookie;
         (*fp).read = read;
         (*fp).write = write;
         (*fp).seek = seek;
         (*fp).close = close;
+        if extra_flags & flag::NBF != 0 {
+            super::engine::use_nbuf(fp);
+        }
+        super::state(fp).orientation = orientation;
     }
+    super::publish(fp);
+    drop(guard);
     fp
 }
 
@@ -108,7 +116,7 @@ pub unsafe extern "C" fn funopen(
     seek: Option<SeekFn>,
     close: Option<CloseFn>,
 ) -> *mut File {
-    open_cookie(cookie.cast_mut(), read, write, seek, close)
+    open_cookie(cookie.cast_mut(), read, write, seek, close, 0, 0)
 }
 
 /// `fmemopen`'s cookie.
@@ -329,22 +337,16 @@ pub unsafe extern "C" fn fmemopen(buf: *mut c_void, size: usize, mode: *const c_
         len,
         off,
     }));
-    let fp = open_cookie(
+    // Unbuffered, so a write past the end returns a short count at that call.
+    open_cookie(
         cookie.cast(),
         (parsed.access != 1).then_some(memory_read as ReadFn),
         (parsed.access != 0).then_some(memory_write as WriteFn),
         Some(memory_seek),
         Some(memory_close),
-    );
-    // SAFETY: a fresh stream; unbuffered, so a write past the end returns a
-    // short count at the call that made it.
-    unsafe {
-        if parsed.append {
-            (*fp).flags |= flag::APP;
-        }
-        super::setvbuf(fp, std::ptr::null_mut(), super::api::IONBF, 0);
-    }
-    fp
+        flag::NBF | if parsed.append { flag::APP } else { 0 },
+        0,
+    )
 }
 
 /// `open_memstream`'s and `open_wmemstream`'s cookie: the caller's two
@@ -496,16 +498,15 @@ fn memstream(bufp: *mut *mut u8, sizep: *mut usize, unit: usize, orientation: i8
     }));
     // SAFETY: the fresh cookie.
     unsafe { (*ms).update() };
-    let fp = open_cookie(
+    open_cookie(
         ms.cast(),
         None,
         Some(memstream_write),
         Some(memstream_seek),
         Some(memstream_close),
-    );
-    // SAFETY: a fresh stream, not yet shared.
-    unsafe { super::state(fp).orientation = orientation };
-    fp
+        0,
+        orientation,
+    )
 }
 
 /// `FILE *open_memstream(char **bufp, size_t *sizep)`
