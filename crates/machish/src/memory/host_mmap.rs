@@ -1,5 +1,7 @@
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::ffi::c_void;
+use core::ops::Range;
 use core::ptr;
 
 use crate::error::{Error, Result};
@@ -40,8 +42,8 @@ impl Region {
 
 /// `mmap`-backed host memory owning its mappings; all unmapped on drop.
 ///
-/// Holds one region per [`reserve`](AddressSpace::reserve), because a link maps
-/// one region per image and a program with a bundled dylib has more than one.
+/// Holds one region per [`reserve`](AddressSpace::reserve); an image can own
+/// multiple disjoint reservations.
 pub struct MmapSpace {
     regions: Vec<Region>,
     /// Whether the caller asked for host-executable memory.
@@ -125,6 +127,54 @@ impl MmapSpace {
     /// How many regions have been reserved.
     pub fn region_count(&self) -> usize {
         self.regions.len()
+    }
+
+    /// Transfer whole reservations to independent owners, in input order.
+    ///
+    /// The groups must assign every existing reservation exactly once, with
+    /// its original bounds. An invalid partition leaves this space intact.
+    /// Successful partitioning changes ownership only, never the mappings,
+    /// their protections or their file backing.
+    pub fn partition<'a>(
+        &mut self,
+        owners: impl IntoIterator<Item = &'a [Range<Word>]>,
+    ) -> Result<Vec<Self>> {
+        let invalid = || Error::Memory("partition must cover each whole reservation once");
+        let mut assignments = BTreeMap::new();
+        let mut outputs = Vec::new();
+        for group in owners {
+            let index = outputs.len();
+            for run in group {
+                if assignments.insert(run.start, (run.end, index)).is_some() {
+                    return Err(invalid());
+                }
+            }
+            outputs.push(Self {
+                regions: Vec::with_capacity(group.len()),
+                want_exec: self.want_exec,
+                jit: self.jit,
+                file_backed: self.file_backed,
+            });
+        }
+        if assignments.len() != self.regions.len() {
+            return Err(invalid());
+        }
+        let indices: Vec<_> = self
+            .regions
+            .iter()
+            .map(|r| {
+                let base = r.base as Word;
+                let (end, index) = assignments.get(&base).copied().ok_or_else(invalid)?;
+                if base.checked_add(r.len as Word) != Some(end) {
+                    return Err(invalid());
+                }
+                Ok(index)
+            })
+            .collect::<Result<_>>()?;
+        for (region, index) in core::mem::take(&mut self.regions).into_iter().zip(indices) {
+            outputs[index].regions.push(region);
+        }
+        Ok(outputs)
     }
 
     /// Whether `[base, base+len)` overlaps a region already mapped *by us*.
@@ -553,6 +603,107 @@ mod tests {
             }
             Err(e) => assert_eq!(e, Error::Memory("fixed placement unavailable")),
         }
+    }
+
+    #[test]
+    fn rejected_partitions_leave_every_reservation_owned() {
+        let page = host_page_size() as usize;
+        let mut mem = MmapSpace::new();
+        let a = mem.reserve(2 * page, page, Placement::Anywhere).unwrap();
+        let b = mem.reserve(page, page, Placement::Anywhere).unwrap();
+        let run_a = a..a + 2 * page as Word;
+        let run_b = b..b + page as Word;
+
+        assert!(mem.partition([core::slice::from_ref(&run_a)]).is_err());
+        assert!(
+            mem.partition([core::slice::from_ref(&run_a), core::slice::from_ref(&run_a)])
+                .is_err()
+        );
+        assert!(
+            mem.partition([&[a..a + page as Word, run_b.clone()][..]])
+                .is_err()
+        );
+        assert_eq!(mem.region_count(), 2);
+        mem.write(a, &[1]).unwrap();
+        mem.write(b, &[2]).unwrap();
+        let mut owners = mem
+            .partition([core::slice::from_ref(&run_a), core::slice::from_ref(&run_b)])
+            .unwrap();
+        assert!(mem.is_empty());
+        assert_eq!(owners.remove(0).region_count(), 1);
+        assert!(owners[0].host_ptr(b).is_some());
+    }
+
+    #[test]
+    fn partition_preserves_file_backing_and_unmaps_only_the_dropped_owner() {
+        let page = host_page_size() as usize;
+        let (path_a, data_a) = patterned_file("partition-a", 1);
+        let (path_b, data_b) = patterned_file("partition-b", 1);
+        let mut mem = MmapSpace::new().file_backed(true);
+        let a = mem.reserve(page, page, Placement::Anywhere).unwrap();
+        let b = mem.reserve(page, page, Placement::Anywhere).unwrap();
+        let c = mem.reserve(page, page, Placement::Anywhere).unwrap();
+        assert_eq!(
+            mem.map_file(a, path_a.to_str().unwrap(), 0, &data_a[..page])
+                .unwrap(),
+            page
+        );
+        assert_eq!(
+            mem.map_file(b, path_b.to_str().unwrap(), 0, &data_b[..page])
+                .unwrap(),
+            page
+        );
+        mem.write(c, b"disjoint").unwrap();
+        mem.protect(a, page, Prot::RO).unwrap();
+
+        let mut owners = mem
+            .partition([
+                &[a..a + page as Word, c..c + page as Word][..],
+                &[b..b + page as Word][..],
+            ])
+            .unwrap();
+        assert!(mem.is_empty());
+        assert_eq!(owners[0].region_count(), 2);
+        assert!(owners[0].host_ptr(b).is_none());
+        assert!(owners[1].host_ptr(a).is_none());
+        let mut got = [0; 8];
+        owners[0].read(c, &mut got).unwrap();
+        assert_eq!(&got, b"disjoint");
+        owners[0].read(a + 16, &mut got).unwrap();
+        assert_eq!(&got[..], &data_a[16..24]);
+
+        #[cfg(target_os = "linux")]
+        {
+            let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+            let line = maps
+                .lines()
+                .find(|line| line.ends_with(path_a.to_str().unwrap()))
+                .unwrap();
+            assert!(line.split_whitespace().nth(1).unwrap().starts_with("r--"));
+            assert!(
+                maps.lines()
+                    .any(|line| line.ends_with(path_b.to_str().unwrap()))
+            );
+        }
+        drop(owners.remove(0));
+        owners[0].read(b + 16, &mut got).unwrap();
+        assert_eq!(&got[..], &data_b[16..24]);
+
+        #[cfg(target_os = "linux")]
+        {
+            let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+            assert!(
+                !maps
+                    .lines()
+                    .any(|line| line.ends_with(path_a.to_str().unwrap()))
+            );
+            assert!(
+                maps.lines()
+                    .any(|line| line.ends_with(path_b.to_str().unwrap()))
+            );
+        }
+        std::fs::remove_file(&path_a).unwrap();
+        std::fs::remove_file(&path_b).unwrap();
     }
 
     #[test]
