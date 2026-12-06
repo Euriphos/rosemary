@@ -570,10 +570,13 @@ impl CodeWindow {
     /// Drop every slot and row naming an address a write to guest code retired
     /// since this window last looked. One load when nothing was.
     #[inline(always)]
-    pub(crate) fn catch_up(&self) {
+    pub(crate) fn catch_up(&self) -> bool {
         if let Some((retired, cursor)) = crate::smc::retracted_since(self.seen.get()) {
             self.retract(&retired);
             self.seen.set(cursor);
+            true
+        } else {
+            false
         }
     }
 
@@ -592,7 +595,17 @@ impl CodeWindow {
         unsafe { (*self.links.get()).retract_all(retired) };
     }
 
+    fn linkable(pc: u64, translation: &crate::cache::Translation) -> bool {
+        // A dylib's old rows can remain on another thread while it unloads.
+        // With link cells turned off there is no entry guard, so such code
+        // must return to dispatch rather than being reached through a row.
+        translation.is_supersedable() || !crate::dyld::contains(pc)
+    }
+
     pub(crate) fn relink(&self, pc: u64, translation: &std::sync::Arc<crate::cache::Translation>) {
+        if !Self::linkable(pc, translation) {
+            return;
+        }
         // SAFETY: as `put` - the only writer, on the thread that owns this window,
         // in the run loop rather than inside a region.
         unsafe {
@@ -632,6 +645,9 @@ impl CodeWindow {
         // `try_borrow_mut` rather than `borrow_mut`.
         if let Ok(mut slots) = self.slots.try_borrow_mut() {
             slots[slot] = Some((pc, std::sync::Arc::clone(translation)));
+            if !Self::linkable(pc, translation) {
+                return;
+            }
             // The rows go in with the `Arc`, and only with it: a row names code
             // that must stay mapped, and the cache is what keeps it so - see
             // `Published::retained`. The borrow above is also what serialises this
