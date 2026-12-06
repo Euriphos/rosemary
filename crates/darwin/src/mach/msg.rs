@@ -284,7 +284,7 @@ impl Reference {
                             queue_parts,
                             transit
                                 .as_ref()
-                                .map(|right| std::sync::Arc::clone(&right.provenance)),
+                                .map(|right| std::sync::Arc::clone(right.provenance())),
                         )
                     };
                     match adopted {
@@ -363,10 +363,12 @@ impl Pending {
                         moved.complete,
                         address,
                         moved.queue,
-                        Some(moved.local_provenance),
+                        Some(Arc::clone(&transfer.state.provenance)),
                     )
                 } {
                     space::restore_receive(transfer, receiver);
+                } else {
+                    transfer.state.complete(false);
                 }
             }
         }
@@ -415,7 +417,7 @@ impl Pending {
     }
 
     /// The send succeeded: consume what the disposition said it would.
-    fn commit(self) {
+    fn commit(self, queued_locally: bool, keeper: Option<&mut Vec<wire::Moved>>) {
         match self {
             Pending::Copied => {}
             Pending::Moved(right) => right.commit(),
@@ -430,8 +432,16 @@ impl Pending {
                 }
             }
             Pending::OutOfLine { .. } | Pending::PortArray { .. } => {}
-            // The handoff keeper owns these copies on macOS until copyout.
-            Pending::Receive { moved, .. } => moved.close(),
+            Pending::Receive {
+                moved, transfer, ..
+            } => {
+                transfer.state.complete(queued_locally);
+                if let Some(keeper) = keeper {
+                    keeper.push(moved);
+                } else {
+                    moved.close();
+                }
+            }
         }
     }
 }
@@ -965,8 +975,12 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>) -> i32 {
         }
     }
 
+    #[cfg(test)]
+    audit_tests::reach_move_checkpoint(audit_tests::MoveCheckpoint::Detached);
     let needs_token = handoff::NEEDED
-        && pending.iter().any(|held| matches!(held, Pending::Receive { .. }));
+        && pending
+            .iter()
+            .any(|held| matches!(held, Pending::Receive { .. }));
     let snapshot = trailer::Snapshot::sender();
     let wire_len =
         envelope::FIXED + (descriptors.len() + array_rights.len()) * REFERENCE + bytes.len()
@@ -1012,12 +1026,12 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>) -> i32 {
             continue;
         }
         if let Some(state) = pending.iter().find_map(|held| match held {
-            Pending::Receive { moved, address, .. } if *address == reference.address => {
-                Some(std::sync::Arc::clone(&moved.local_provenance))
-            }
+            Pending::Receive {
+                transfer, address, ..
+            } if *address == reference.address => Some(std::sync::Arc::clone(&transfer.state)),
             _ => None,
         }) {
-            local_rights.push((reference.fd_index as usize, reference.address, state));
+            local_rights.push((reference.fd_index as usize, state));
         }
     }
     let local_destination = (!local_rights.is_empty())
@@ -1058,12 +1072,14 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>) -> i32 {
     let sent = wire::send_with_options(destination, &wire_bytes, &fds, timeout, once);
     match sent {
         Ok(()) => {
+            #[cfg(test)]
+            audit_tests::reach_move_checkpoint(audit_tests::MoveCheckpoint::Enqueued);
             let mut moved = Vec::new();
             for held in pending {
-                match (held, &token) {
-                    (Pending::Receive { moved: right, .. }, Some(_)) => moved.push(right),
-                    (held, _) => held.commit(),
-                }
+                held.commit(
+                    local_destination.is_some(),
+                    token.as_ref().map(|_| &mut moved),
+                );
             }
             if let Some(token) = token {
                 handoff::hold(token, moved);
@@ -1077,6 +1093,8 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>) -> i32 {
             if let Some(port) = local_destination {
                 port.cancel(&wire_bytes);
             }
+            #[cfg(test)]
+            audit_tests::reach_move_checkpoint(audit_tests::MoveCheckpoint::EnqueueFailed);
             let mut status = send_failure(error.raw_os_error().unwrap_or(libc::ECONNREFUSED));
             for held in pending {
                 status |= held.return_to_sender(msg, &bytes);

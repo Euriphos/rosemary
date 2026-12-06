@@ -709,7 +709,12 @@ impl Receiver {
             }))
     }
 
-    pub fn peek(&self, notify: c_int, requested: u32) -> io::Result<Option<Datagram>> {
+    pub fn peek(
+        &self,
+        notify: c_int,
+        requested: u32,
+        attest: &impl Fn(&mut Datagram),
+    ) -> io::Result<Option<Datagram>> {
         let mut accepted = self.accepted.lock().unwrap_or_else(|e| e.into_inner());
         let guard = self.state.lock()?;
         self.require_owner()?;
@@ -728,6 +733,7 @@ impl Receiver {
         if let Some(connection) = accepted.get(offset) {
             return Ok(Self::inspect(connection)?.map(|(mut packet, _lease)| {
                 packet.sequence = sequence;
+                attest(&mut packet);
                 packet
             }));
         }
@@ -739,6 +745,7 @@ impl Receiver {
             accepted.push_back(connection);
             if position == offset {
                 packet.sequence = sequence;
+                attest(&mut packet);
                 return Ok(Some(packet));
             }
         }
@@ -752,6 +759,7 @@ impl Receiver {
         cancellation: c_int,
         timeout_ms: i32,
         retain: &impl Fn(&[u8]) -> bool,
+        attest: &impl Fn(&mut Datagram, bool),
     ) -> io::Result<Option<Datagram>> {
         let deadline = Deadline::after(timeout_ms);
         loop {
@@ -772,7 +780,8 @@ impl Receiver {
             if let Some(connection) = accepted.front() {
                 if let Some((mut packet, lease)) = Self::inspect(connection)? {
                     // The queued copy holds the slot until this connection is consumed.
-                    if !retain(&packet.bytes) {
+                    let retained = retain(&packet.bytes);
+                    if !retained {
                         packet.sequence = self
                             .state
                             .header()
@@ -780,14 +789,19 @@ impl Receiver {
                             .fetch_add(1, Ordering::Relaxed);
                         accepted.pop_front();
                         drop(lease);
-                        self.clear_wake(notify, &guard, !accepted.is_empty())?;
-                        self.state.wake();
                     } else {
                         packet.sequence = self
                             .state
                             .header()
                             .received_sequence
                             .load(Ordering::Relaxed);
+                    }
+                    // Copy out queue-owned provenance before releasing the
+                    // same ownership lock used to detach the queue.
+                    attest(&mut packet, retained);
+                    if !retained {
+                        self.clear_wake(notify, &guard, !accepted.is_empty())?;
+                        self.state.wake();
                     }
                     return Ok(Some(packet));
                 }
