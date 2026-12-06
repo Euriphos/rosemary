@@ -23,6 +23,19 @@ int main(int argc, char **argv) {
     printf("%s NSLookupSymbolInImage alias=%p original=%p expected=%p\n", argv[4], alias ? NSAddressOfSymbol(alias) : NULL, whole ? NSAddressOfSymbol(whole) : NULL, expected);
     if (alias) assert(NSAddressOfSymbol(alias) == expected);
     if (whole) assert(NSAddressOfSymbol(whole) == expected);
+    const struct mach_header *leaf_header = NSAddImage(argv[1], NSADDIMAGE_OPTION_RETURN_ONLY_IF_LOADED);
+    assert(leaf_header && leaf_header != header);
+    for (uint32_t mode = 0; mode < 4; mode++) {
+        uint32_t options = mode | NSLOOKUPSYMBOLINIMAGE_OPTION_RETURN_ON_ERROR;
+        NSSymbol alias_result = NSLookupSymbolInImage(header, "_aliased_value", options);
+        NSSymbol whole_result = NSLookupSymbolInImage(header, "_external_value", options);
+        NSSymbol own_result = NSLookupSymbolInImage(leaf_header, "_external_value", options);
+        NSSymbol missing_result = NSLookupSymbolInImage(header, "_root_value", options);
+        printf("%s options=0x%x alias=%p whole=%p own=%p missing=%p\n", argv[4], options,
+               (void*)alias_result, (void*)whole_result, (void*)own_result, (void*)missing_result);
+        assert(alias_result == NULL && whole_result == NULL && missing_result == NULL);
+        assert(own_result && NSAddressOfSymbol(own_result) == expected);
+    }
     uint32_t count = _dyld_image_count();
     void *middle = dlopen(argv[3], RTLD_NOW | RTLD_LOCAL);
     assert(middle);
