@@ -788,6 +788,10 @@ fn launch_dependencies() -> &'static [MappedImage] {
 fn launch_dependency_named(path: &str) -> Option<u64> {
     static CANONICAL: OnceLock<Vec<Option<std::path::PathBuf>>> = OnceLock::new();
     let images = launch_dependencies();
+    // Do not cache an empty list before the launch loader has published it.
+    if images.is_empty() {
+        return None;
+    }
     if let Some(image) = images.iter().find(|i| i.path == path) {
         return Some(image.header);
     }
@@ -1096,10 +1100,9 @@ pub fn loaded() -> usize {
     IMAGE_COUNT.load(Ordering::Acquire)
 }
 
-/// Load `path` as a guest image, or return the handle it already has.
-pub fn open(path: &str) -> std::result::Result<u64, String> {
-    let synthetic = synthetic::find(path);
-    let resolved = match synthetic {
+/// Resolve the real image, if the synthetic library does not replace it.
+fn real_path(path: &str, synthetic: Option<&synthetic::Library>) -> Option<String> {
+    match synthetic {
         Some(library) if library.fallback => resolve_path(path).or_else(|| {
             // A bare name can stand for a sublibrary inside /usr/lib/system.
             (path == leaf(path))
@@ -1108,8 +1111,13 @@ pub fn open(path: &str) -> std::result::Result<u64, String> {
         }),
         Some(_) => None,
         None => resolve_path(path),
-    };
-    let Some(resolved) = resolved else {
+    }
+}
+
+/// Load `path` as a guest image, or return the handle it already has.
+pub fn open(path: &str) -> std::result::Result<u64, String> {
+    let synthetic = synthetic::find(path);
+    let Some(resolved) = real_path(path, synthetic) else {
         let library = synthetic.ok_or_else(|| format!("no such file: {path}"))?;
         open_reexports(library);
         return Ok(library.handle);
@@ -2679,10 +2687,10 @@ fn set_link_edit_error(kind: i32, errno: i32, file: &str, message: String) {
 
 /// The handle an already-loaded image at `path` has, without loading it.
 fn loaded_handle(path: &str) -> Option<u64> {
-    if let Some(library) = synthetic::find(path) {
-        return Some(library.handle);
-    }
-    let resolved = resolve_path(path)?;
+    let synthetic = synthetic::find(path);
+    let Some(resolved) = real_path(path, synthetic) else {
+        return synthetic.map(|library| library.handle);
+    };
     let main = MAIN_HEADER.load(Ordering::Acquire);
     if main != 0
         && let Some((executable, _)) = EXECUTABLE.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -2691,6 +2699,7 @@ fn loaded_handle(path: &str) -> Option<u64> {
         return Some(main);
     }
     find(|i| (i.path == resolved && !i.unloading.load(Ordering::Acquire)).then_some(i.handle))
+        .or_else(|| launch_dependency_named(&resolved))
 }
 
 /// The address the Mach-O symbol `mangled` has in the image at `header`.
@@ -4364,6 +4373,14 @@ mod tests {
         let real_image = system_directory.join("libsystem_configuration.1.dylib");
         let system = open("/usr/lib/libSystem.B.dylib").unwrap();
         let fallback = synthetic::find(path).unwrap().handle;
+        let loaded_image = |path: &str| {
+            let name = CString::new(path).unwrap();
+            const RETURN_ONLY_IF_LOADED: u32 = 0x4;
+            // SAFETY: name is NUL-terminated.
+            unsafe { entry::ns_add_image(name.as_ptr(), RETURN_ONLY_IF_LOADED) }
+        };
+        assert_eq!(loaded_image(path), fallback);
+        assert_eq!(loaded_image(name), fallback);
         assert_eq!(open(path).unwrap(), fallback);
         assert_eq!(open(name).unwrap(), fallback);
         let shim = lookup(fallback | FIRST_ONLY, "dns_configuration_copy").unwrap();
@@ -4467,6 +4484,8 @@ mod tests {
         compile(&source, &real_image, path, Some(&dependency));
         std::os::unix::fs::symlink(&real_image, &image).unwrap();
         assert_eq!(resolve_path(path).as_deref(), real_image.to_str());
+        assert_eq!(loaded_image(path), 0);
+        assert_eq!(loaded_image(name), 0);
         assert_eq!(
             open(path),
             Err("no execution backend is active".to_string())
@@ -4493,6 +4512,8 @@ mod tests {
         release(fresh_consumer).unwrap();
 
         let mapped = link_without_running(path).unwrap();
+        assert_eq!(loaded_image(path), mapped.handle);
+        assert_eq!(loaded_image(name), mapped.handle);
         let explicit = open(path).unwrap();
         assert_eq!(explicit, mapped.handle);
         assert_eq!(open(name).unwrap(), explicit);
@@ -4551,13 +4572,31 @@ mod tests {
             // No guest backend is active, so the normal dlclose keeps mappings.
             release(mapped).unwrap();
         }
+        assert_eq!(loaded_image(path), 0);
+        assert_eq!(loaded_image(name), 0);
         fs::remove_file(&image).unwrap();
+        assert_eq!(loaded_image(path), fallback);
+        assert_eq!(loaded_image(name), fallback);
         assert_eq!(open(path).unwrap(), fallback);
         assert_eq!(
             lookup(system | FIRST_ONLY, "dns_configuration_copy"),
             Some(shim)
         );
         assert_eq!(lookup(RTLD_DEFAULT, "dns_configuration_copy"), Some(shim));
+
+        // Publish an actual link's dependency report as the launch loader does.
+        // There is no separate dlopen root for this configuration image.
+        std::os::unix::fs::symlink(&real_image, &image).unwrap();
+        let launch = link_without_running(consumer.to_str().unwrap()).unwrap();
+        let config = launch
+            .report
+            .images
+            .iter()
+            .find(|i| i.name == path)
+            .unwrap();
+        register_mapped_images(&launch.report);
+        assert_eq!(loaded_image(path), config.base);
+        assert_eq!(loaded_image(name), config.base);
     }
 
     #[test]
