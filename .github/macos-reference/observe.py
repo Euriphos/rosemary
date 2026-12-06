@@ -1,0 +1,98 @@
+"""Measure six public API cases on macOS and save the exact Intel Mach-O probes."""
+import hashlib
+import json
+from pathlib import Path
+import plistlib
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+CASES = (
+    ("bundle", "control"),
+    ("bundle", "guarded"),
+    ("bundle", "direct"),
+    ("ports", "construction"),
+    ("ports", "moved-context"),
+    ("ports", "empty-set"),
+)
+
+
+def make_bundle(path):
+    resources = path / "Contents" / "Resources"
+    resources.mkdir(parents=True)
+    metadata = {
+        "CFBundleIdentifier": "org.example.RosemaryParityProbe",
+        "CFBundleName": "Probe",
+        "CFBundlePackageType": "BNDL",
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleVersion": "1",
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleLocalizations": ["en", "de"],
+    }
+    (path / "Contents" / "Info.plist").write_bytes(plistlib.dumps(metadata))
+    for relative in (
+        "Docs/shared.txt", "Docs/collision.txt", "de.lproj/Docs/collision.txt",
+        "de.lproj/Docs/title.txt", "en.lproj/Docs/title.txt", "en.lproj/Docs/only-en.txt",
+    ):
+        item = resources / relative
+        item.parent.mkdir(parents=True, exist_ok=True)
+        item.write_text(relative + "\n")
+
+
+def sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def command_text(command):
+    return subprocess.check_output(command, text=True).strip()
+
+
+def observe(command, timeout=30):
+    try:
+        proc = subprocess.run(command, capture_output=True, timeout=timeout)
+        return {"exit": proc.returncode, "stdout": proc.stdout.decode(errors="replace"),
+                "stderr": proc.stderr.decode(errors="replace")}
+    except subprocess.TimeoutExpired as exc:
+        return {"exit": "timeout", "stdout": (exc.stdout or b"").decode(errors="replace"),
+                "stderr": (exc.stderr or b"").decode(errors="replace")}
+
+
+def main():
+    out = Path(sys.argv[1]).resolve()
+    out.mkdir()
+    host = {key: command_text(cmd) for key, cmd in (
+        ("os", ["sw_vers", "-productVersion"]), ("build", ["sw_vers", "-buildVersion"]),
+        ("arch", ["uname", "-m"]), ("kernel", ["uname", "-r"]),
+        ("sdk", ["xcrun", "--sdk", "macosx", "--show-sdk-version"]),
+        ("compiler", ["xcrun", "clang", "--version"]),
+    )}
+    print(json.dumps(host, indent=2), flush=True)
+    for name, file, flags in (("bundle", "bundle.m", ["-framework", "Foundation"]),
+                              ("ports", "ports.c", [])):
+        command = ["xcrun", "--sdk", "macosx", "clang", "-arch", "x86_64",
+                   "-mmacosx-version-min=10.15", "-O1", "-Wall", "-Wextra",
+                   str(HERE / file), *flags, "-o", str(out / name)]
+        subprocess.run(command, check=True)
+    rows = []
+    with tempfile.TemporaryDirectory() as working:
+        bundle = Path(working).resolve() / "Probe.bundle"
+        make_bundle(bundle)
+        for name, case in CASES:
+            binary = out / name
+            command = [str(binary), *([str(bundle)] if name == "bundle" else []), case]
+            observation = observe(command)
+            rows.append({"probe": name, "case": case, "binary_sha256": sha256(binary), **observation})
+            print(name, case, "exit", observation["exit"], flush=True)
+            print(observation["stdout"], end="", flush=True)
+            if observation["stderr"]:
+                print(observation["stderr"], file=sys.stderr, end="", flush=True)
+    (out / "observations.json").write_text(json.dumps({"host": host, "cases": rows}, indent=2) + "\n")
+    # Keep every recorded return value. The comparison itself belongs to the caller.
+    if host["arch"] != "x86_64" or any(row["exit"] != 0 for row in rows):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

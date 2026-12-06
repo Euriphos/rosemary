@@ -1,0 +1,31 @@
+name: macOS API reference
+
+on:
+  push:
+    branches:
+      - qa/macos-reference-994bbdf9
+
+permissions:
+  contents: read
+
+jobs:
+  reference:
+    name: Foundation and Mach on Intel macOS
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Record macOS observations
+        run: python3 .github/macos-reference/observe.py "$RUNNER_TEMP/reference"
+      - name: Archive probe binaries and observations
+        if: always()
+        run: tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/reference.tar.gz" reference
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: macos-reference
+          path: ${{ runner.temp }}/reference.tar.gz
+          if-no-files-found: error
+          retention-days: 7
