@@ -556,32 +556,35 @@ fn register_system_libraries() {
     let (sublibraries, umbrella): (Vec<&str>, Vec<&str>) = darwin::LIBRARY_NAMES
         .iter()
         .partition(|name| name.starts_with(SUBLIBRARY_DIRECTORY));
-    crate::dyld::register_synthetic(
+    crate::dyld::register_synthetic_backed(
         &umbrella,
         libsystem_symbol,
         Links {
-            reexports: darwin::reexports(),
+            reexports: darwin::dlopen_reexports(),
             dependencies: &[],
         },
+        darwin::dlopen_backing_reexports(),
     );
     // Each is its own image, so a handle opened with `RTLD_FIRST` finds only
     // what that library really exports.
     // FIXME (ACCURACY): a search without `RTLD_FIRST` follows a sublibrary's
     // links only into those `darwin::LIBRARY_NAMES` stands in for, so names it
-    // records under another (`libsystem_m`, `libsystem_info`) are not found.
+    // records under another (`libsystem_m`, for example) are not found.
     for library in sublibraries {
-        crate::dyld::register_synthetic(
-            &[library],
-            move |name| {
-                (system_library_of(name) == Some(library))
-                    .then(|| libsystem_symbol(name))
-                    .flatten()
-            },
-            Links {
-                reexports: &[],
-                dependencies: darwin::library::links(library),
-            },
-        );
+        let symbol = move |name: &str| {
+            (system_library_of(name) == Some(library))
+                .then(|| libsystem_symbol(name))
+                .flatten()
+        };
+        let links = Links {
+            reexports: &[],
+            dependencies: darwin::library::links(library),
+        };
+        if library == darwin::library::SYSTEM_CONFIGURATION {
+            crate::dyld::register_synthetic_fallback(&[library], symbol, links);
+        } else {
+            crate::dyld::register_synthetic(&[library], symbol, links);
+        }
     }
     crate::dyld::register_synthetic(
         LIBOBJC_NAMES,
