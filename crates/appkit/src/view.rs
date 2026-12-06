@@ -3295,7 +3295,9 @@ pub(crate) fn will_move_to_window(view: Id, old: Id, new: Id) {
 
 /// ...and the did-move ones, once the move is made.
 pub(crate) fn did_move_to_window(view: Id, old: Id, new: Id) {
+    crate::window::note_key_view_loop_changed(old);
     if old != new {
+        crate::window::note_key_view_loop_changed(new);
         crate::layout::note_tree_changed();
         tell_tree_bare(view, "viewDidMoveToWindow");
     }
@@ -3729,6 +3731,7 @@ unsafe extern "C" fn set_hidden(receiver: Id, _sel: Sel, hidden: u8) {
         crate::backing::needs_display_in_tree(receiver, 0);
     }
     if was != (hidden != 0) {
+        crate::window::note_key_view_loop_changed(unsafe { window_of(receiver) });
         notify_metal_scene(receiver);
         // A stack detaches its hidden views, so the others move.
         if crate::controls::is_arranged(receiver) {
