@@ -1969,6 +1969,30 @@ mod tests {
         assert!(held.is_empty());
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn portable_queue_requires_metadata_before_accepting_a_closed_sender() {
+        let (package, sender) = UnixDatagram::pair().unwrap();
+        drop(sender);
+        let fd = package.into_raw_fd();
+        match unpack_portable_queue(&[fd]) {
+            Ok(_) => panic!("a closed sender carried no metadata"),
+            Err(_) => {
+                // SAFETY: unpacking leaves the descriptor with its caller on error.
+                unsafe { libc::close(fd) };
+            }
+        }
+
+        let (package, sender) = UnixDatagram::pair().unwrap();
+        let mut metadata = 42u32.to_le_bytes().to_vec();
+        metadata.extend_from_slice(&84u64.to_le_bytes());
+        send_packet(sender.as_raw_fd(), None, &metadata, &[]).unwrap();
+        drop(sender);
+        let (held, sequence, context) = unpack_portable_queue(&[package.into_raw_fd()]).unwrap();
+        assert!(held.is_empty());
+        assert_eq!((sequence, context), (42, 84));
+    }
+
     #[test]
     fn local_notification_registration_lasts_through_peek_and_ends_on_consume_or_cancel() {
         let local = LocalProvenance::default();
