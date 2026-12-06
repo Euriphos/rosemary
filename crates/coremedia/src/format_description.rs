@@ -131,6 +131,16 @@ pub struct Dimensions {
     pub height: i32,
 }
 
+/// `CGRect`, in the native C ABI on both architectures.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
 struct State {
     media_type: u32,
     subtype: u32,
@@ -558,12 +568,73 @@ pub unsafe extern "C" fn CMVideoFormatDescriptionGetDimensions(
         .map_or(Dimensions::default(), |s| s.dimensions)
 }
 
+/// Missing or nonnumeric fields are zero, as in CoreMedia's conversion.
+unsafe fn aperture_number(dictionary: CFTypeRef, name: &str) -> f64 {
+    use corefoundation::api::{
+        CFDictionaryGetValue, CFGetTypeID, CFNumberGetTypeID, CFNumberGetValue,
+    };
+    // SAFETY: the owner checks the dictionary's type.
+    let value = unsafe { CFDictionaryGetValue(dictionary, key(name)) };
+    let mut result = 0.0;
+    if !value.is_null() && unsafe { CFGetTypeID(value) == CFNumberGetTypeID() } {
+        unsafe { CFNumberGetValue(value, number_type::CGFLOAT, (&raw mut result).cast()) };
+    }
+    result
+}
+
+/// The viewable subrectangle of a video frame, using the frame's centre plus
+/// the supplied offsets. Missing or out-of-frame geometry leaves the full frame.
+///
+/// # Safety
+/// `description` is null or a valid format-description reference.
+pub unsafe extern "C" fn CMVideoFormatDescriptionGetCleanAperture(
+    description: CFTypeRef,
+    origin_is_at_top_left: u8,
+) -> Rect {
+    use corefoundation::api::{CFDictionaryGetTypeID, CFGetTypeID};
+    let dimensions = unsafe { CMVideoFormatDescriptionGetDimensions(description) };
+    let full = Rect {
+        width: f64::from(dimensions.width),
+        height: f64::from(dimensions.height),
+        ..Rect::default()
+    };
+    let dictionary =
+        unsafe { CMFormatDescriptionGetExtension(description, key("CVCleanAperture")) };
+    if dictionary.is_null() || unsafe { CFGetTypeID(dictionary) != CFDictionaryGetTypeID() } {
+        return full;
+    }
+    let width = unsafe { aperture_number(dictionary, "Width") };
+    let height = unsafe { aperture_number(dictionary, "Height") };
+    if !(width > 0.0 && height > 0.0 && width <= full.width && height <= full.height) {
+        return full;
+    }
+    let horizontal = unsafe { aperture_number(dictionary, "HorizontalOffset") };
+    let vertical = unsafe { aperture_number(dictionary, "VerticalOffset") };
+    let x = (full.width - width) * 0.5;
+    let y = (full.height - height) * 0.5;
+    if !(horizontal.abs() <= x && vertical.abs() <= y) {
+        return full;
+    }
+    let vertical = if origin_is_at_top_left != 0 {
+        vertical
+    } else {
+        -vertical
+    };
+    Rect {
+        x: x + horizontal,
+        y: y + vertical,
+        width,
+        height,
+    }
+}
+
 exports::exports! {
     functions {
         "CMVideoFormatDescriptionCreate" => CMVideoFormatDescriptionCreate,
         "CMVideoFormatDescriptionCreateFromH264ParameterSets" => CMVideoFormatDescriptionCreateFromH264ParameterSets,
         "CMVideoFormatDescriptionGetH264ParameterSetAtIndex" => CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
         "CMVideoFormatDescriptionGetDimensions" => CMVideoFormatDescriptionGetDimensions,
+        "CMVideoFormatDescriptionGetCleanAperture" => CMVideoFormatDescriptionGetCleanAperture,
         "CMFormatDescriptionGetTypeID" => CMFormatDescriptionGetTypeID,
         "CMFormatDescriptionGetMediaType" => CMFormatDescriptionGetMediaType,
         "CMFormatDescriptionGetMediaSubType" => CMFormatDescriptionGetMediaSubType,
@@ -577,6 +648,88 @@ exports::exports! {
 mod tests {
     use super::*;
     use crate::h264::tests::{PPS_1080P_HIGH, SPS_720P_FULL_RANGE, SPS_1080P_HIGH};
+
+    #[test]
+    fn clean_aperture_honors_fractional_geometry_and_coordinate_origin() {
+        let aperture = |w: CFTypeRef, horizontal: f64| {
+            let height = collections::new_number(Number::Float(470.0));
+            let h = collections::new_number(Number::Float(horizontal));
+            let v = collections::new_number(Number::Float(2.5));
+            let aperture = collections::new_dictionary(
+                &[
+                    (key("Width"), w),
+                    (key("Height"), height),
+                    (key("HorizontalOffset"), h),
+                    (key("VerticalOffset"), v),
+                ],
+                Policy::from_type_callbacks(),
+                Policy::from_type_callbacks(),
+                false,
+            );
+            let extensions = collections::new_dictionary(
+                &[(key("CVCleanAperture"), aperture)],
+                Policy::from_type_callbacks(),
+                Policy::from_type_callbacks(),
+                false,
+            );
+            // SAFETY: all these objects are owned by this test; the dictionaries retained their values.
+            unsafe {
+                for value in [height, h, v, aperture] {
+                    corefoundation::api::CFRelease(value);
+                }
+            }
+            extensions
+        };
+        let width = collections::new_number(Number::Float(630.5));
+        let full = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 640.0,
+            height: 480.0,
+        };
+        let bottom = Rect {
+            x: 3.5,
+            y: 2.5,
+            width: 630.5,
+            height: 470.0,
+        };
+        let top = Rect { y: 7.5, ..bottom };
+        for (extensions, expected) in [
+            (std::ptr::null(), [full; 2]),
+            (aperture(width, -1.25), [bottom, top]),
+            (aperture(width, -10.0), [full; 2]),
+            (aperture(collections::boolean(true), 0.0), [full; 2]),
+        ] {
+            let mut description = std::ptr::null();
+            // SAFETY: local writable result and either a dictionary owned by the test or null.
+            unsafe {
+                assert_eq!(
+                    CMVideoFormatDescriptionCreate(
+                        std::ptr::null(),
+                        AVC1,
+                        640,
+                        480,
+                        extensions,
+                        &mut description
+                    ),
+                    0
+                );
+                assert_eq!(
+                    CMVideoFormatDescriptionGetCleanAperture(description, 0),
+                    expected[0]
+                );
+                assert_eq!(
+                    CMVideoFormatDescriptionGetCleanAperture(description, 1),
+                    expected[1]
+                );
+                corefoundation::api::CFRelease(description);
+                if !extensions.is_null() {
+                    corefoundation::api::CFRelease(extensions);
+                }
+            }
+        }
+        unsafe { corefoundation::api::CFRelease(width) };
+    }
 
     fn create(sets: &[&[u8]], nal_length: i32) -> Result<CFTypeRef, i32> {
         let pointers: Vec<*const u8> = sets.iter().map(|s| s.as_ptr()).collect();
