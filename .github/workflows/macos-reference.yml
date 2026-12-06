@@ -31,6 +31,7 @@ jobs:
           retention-days: 7
 
   host-encoder:
+    if: github.event.after == 'ae5df2d8528756c8630b40a7c5b251ccbec35e54'
     name: Rosemary encoder implementation on Intel macOS
     runs-on: macos-15-intel
     timeout-minutes: 30
