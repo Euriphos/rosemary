@@ -43,6 +43,16 @@ struct TimerState {
     attachment: Option<Attachment>,
 }
 
+impl TimerState {
+    fn is_valid(&self) -> bool {
+        self.valid
+            && self
+                .attachment
+                .as_ref()
+                .is_none_or(|attachment| attachment.timer.strong_count() != 0)
+    }
+}
+
 struct Attachment {
     owner: Weak<cfrl::RunLoop>,
     timer: Weak<cfrl::Timer>,
@@ -227,51 +237,42 @@ unsafe extern "C" fn fire(_timer: *const c_void, info: *mut c_void) {
 ///
 /// `object` is a live timer of this module's.
 unsafe fn fire_held(object: Id) {
-    let (target, selector, repeats, user_info, passes_timer, block) = {
-        let timer = timer_of(object);
-        (
-            timer.target,
-            timer.selector,
-            timer.repeats,
-            timer.user_info,
-            timer.passes_timer,
-            timer.block,
-        )
-    };
-    if !block.is_null() {
+    let timer = timer_of(object);
+    // A selected CF timer can be invalidated before entering its callback.
+    // Re-check the shared NSTimer state at the actual delivery boundary.
+    // Do not hold the lock over a call: Darwin permits an explicit -fire
+    // from inside a callback and leaves the one-shot valid until it returns.
+    if !timer.state().is_some_and(|state| state.is_valid()) {
+        return;
+    }
+    if !timer.block.is_null() {
         // SAFETY: a copied `void (^)(NSTimer *)`.
-        unsafe { crate::block::call_with(block, object) };
-        if repeats == 0 {
-            // SAFETY: `-invalidate` is `void (id, SEL)`.
-            unsafe { invalidate(object, objc::sel::get("invalidate")) };
+        unsafe { crate::block::call_with(timer.block, object) };
+    } else if !timer.target.is_null() && !timer.selector.is_null() {
+        // SAFETY: the live target receives either the timer or the argument
+        // of a delayed perform. Both are `void (id, SEL, id)`.
+        unsafe {
+            if objc::object::class_of(timer.target)
+                .and_then(|class| class.method(timer.selector))
+                .is_none()
+            {
+                objc::fail!(
+                    "-[NSTimer fire]: the target does not respond to the selector it was scheduled with"
+                );
+            }
+            let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
+            darwin::call_as_darwin!(f(
+                timer.target,
+                timer.selector,
+                if timer.passes_timer != 0 {
+                    object
+                } else {
+                    timer.user_info
+                },
+            ));
         }
-        return;
     }
-    if target.is_null() || selector.is_null() {
-        return;
-    }
-    // SAFETY: a live object this runtime allocated.
-    let method = unsafe { objc::object::class_of(target) }.and_then(|c| c.method(selector));
-    if method.is_none() {
-        // A target that does not answer is the program's error, and Apple
-        // raises. Named rather than silent: a timer that fires into nothing is
-        // a frame loop that does not run, which is what this whole module
-        // exists to stop happening quietly.
-        objc::fail!(
-            "-[NSTimer fire]: the target does not respond to the selector it was scheduled with"
-        );
-    }
-    // SAFETY: a timer action takes the timer, while delayed performing takes
-    // the object supplied by its caller. Both are `void (id, SEL, id)`.
-    unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
-        darwin::call_as_darwin!(f(
-            target,
-            selector,
-            if passes_timer != 0 { object } else { user_info },
-        ));
-    }
-    if repeats == 0 {
+    if timer.repeats == 0 {
         // SAFETY: `-invalidate` is `void (id, SEL)`.
         unsafe { invalidate(object, objc::sel::get("invalidate")) };
     }
@@ -492,7 +493,7 @@ unsafe extern "C" fn cancel_previous_performs_matching(
                     && unsafe {
                         let f: unsafe extern "C" fn(Id, Sel, Id) -> u8 =
                             std::mem::transmute(objc::msg::entry());
-                        f(argument, objc::sel::get("isEqual:"), timer.user_info) != 0
+                        darwin::call_as_darwin!(f(argument, objc::sel::get("isEqual:"), timer.user_info)) != 0
                     }))
     });
 }
@@ -534,23 +535,16 @@ unsafe extern "C" fn timer_dealloc(receiver: Id, _sel: Sel) {
 }
 
 unsafe extern "C" fn is_valid(receiver: Id, _sel: Sel) -> u8 {
-    let Some(state) = timer_of(receiver).state() else {
-        return 0;
-    };
     u8::from(
-        state.valid
-            && state
-                .attachment
-                .as_ref()
-                .is_none_or(|a| a.timer.strong_count() != 0),
+        timer_of(receiver)
+            .state()
+            .is_some_and(|state| state.is_valid()),
     )
 }
 
-unsafe extern "C" fn timer_fire(receiver: Id, sel: Sel) {
-    if unsafe { is_valid(receiver, sel) } != 0 {
-        let held = Retained::new(receiver);
-        unsafe { fire_held(held.get()) };
-    }
+unsafe extern "C" fn timer_fire(receiver: Id, _sel: Sel) {
+    let held = Retained::new(receiver);
+    unsafe { fire_held(held.get()) };
 }
 
 unsafe extern "C" fn user_info(receiver: Id, _sel: Sel) -> Id {
@@ -661,6 +655,9 @@ mod tests {
     static REPEATED: AtomicUsize = AtomicUsize::new(0);
     static ONCE: AtomicUsize = AtomicUsize::new(0);
     static DELIVERED_ON: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
+    static REENTRANT_FIRES: AtomicUsize = AtomicUsize::new(0);
+    static VALID_INSIDE: AtomicUsize = AtomicUsize::new(0);
+    static INVALIDATED_FIRES: AtomicUsize = AtomicUsize::new(0);
 
     unsafe extern "C" fn repeated(_receiver: Id, _sel: Sel, _timer: Id) {
         REPEATED.fetch_add(1, Ordering::SeqCst);
@@ -672,6 +669,97 @@ mod tests {
 
     unsafe extern "C" fn record_thread(_receiver: Id, _sel: Sel, _timer: Id) {
         *DELIVERED_ON.lock().unwrap() = Some(std::thread::current().id());
+    }
+
+    unsafe extern "C" fn reenter_timer(_receiver: Id, _sel: Sel, timer: Id) {
+        let sel = objc::sel::get("fire");
+        VALID_INSIDE.fetch_add(unsafe { is_valid(timer, sel) } as usize, Ordering::SeqCst);
+        if REENTRANT_FIRES.fetch_add(1, Ordering::SeqCst) == 0 {
+            unsafe { timer_fire(timer, sel) };
+        }
+    }
+
+    unsafe extern "C" fn record_unexpected_delivery(_receiver: Id, _sel: Sel, _timer: Id) {
+        INVALIDATED_FIRES.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn a_one_shot_remains_valid_during_a_native_style_reentrant_fire() {
+        let pool = objc::arc::pool_push();
+        let target = target(c"RosemaryTestReentrantTimerTarget", reenter_timer);
+        let tick = objc::sel::get("tick:");
+        for schedule in [false, true] {
+            REENTRANT_FIRES.store(0, Ordering::SeqCst);
+            VALID_INSIDE.store(0, Ordering::SeqCst);
+            let timer = make(
+                0.001,
+                target,
+                tick,
+                std::ptr::null_mut(),
+                false,
+                schedule,
+                true,
+            );
+            if schedule {
+                cfrl::current().run_in_mode(cfrl::DEFAULT_MODE, 0.1, false);
+            } else {
+                unsafe { timer_fire(timer, tick) };
+            }
+            assert_eq!(REENTRANT_FIRES.load(Ordering::SeqCst), 2);
+            assert_eq!(VALID_INSIDE.load(Ordering::SeqCst), 2);
+            assert_eq!(unsafe { is_valid(timer, tick) }, 0);
+        }
+        objc::arc::release(target);
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn invalidation_suppresses_a_pending_cf_timer_callback() {
+        let target = target(
+            c"RosemaryTestInvalidatedSnapshotTimer",
+            record_unexpected_delivery,
+        );
+        let pool = objc::arc::pool_push();
+        let tick = objc::sel::get("tick:");
+        let timer = make(0.001, target, tick, std::ptr::null_mut(), false, true, true);
+        // Hold the same snapshot an already-turning CF loop can hold while a
+        // peer invalidates the timer. The retained context must not fire it.
+        let pending = timer_of(timer)
+            .state()
+            .unwrap()
+            .attachment
+            .as_ref()
+            .unwrap()
+            .timer
+            .upgrade()
+            .unwrap();
+        unsafe {
+            invalidate(timer, tick);
+            fire(Arc::as_ptr(&pending).cast(), pending.info() as *mut c_void);
+        }
+        assert_eq!(INVALIDATED_FIRES.load(Ordering::SeqCst), 0);
+        assert_eq!(unsafe { is_valid(timer, tick) }, 0);
+        drop(pending);
+        objc::arc::release(target);
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn a_one_shot_without_a_callback_still_invalidates() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let timer = make(
+            0.001,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            false,
+            true,
+            true,
+        );
+        cfrl::current().run_in_mode(cfrl::DEFAULT_MODE, 0.1, false);
+        assert_eq!(unsafe { is_valid(timer, std::ptr::null()) }, 0);
+        objc::arc::pool_pop(pool);
     }
 
     #[test]
