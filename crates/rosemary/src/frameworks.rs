@@ -85,6 +85,24 @@ static FRAMEWORKS: &[Framework] = &[
         },
     },
     Framework {
+        leaf: "SystemConfiguration",
+        version: 'A',
+        umbrellas: &[],
+        provide: Some(corefoundation::sysconfig::provide),
+        data: Some(corefoundation::sysconfig::data_symbols),
+        symbol: Some(corefoundation::sysconfig::symbol),
+        links: Links {
+            reexports: &[],
+            dependencies: &[
+                framework!("Network"),
+                framework!("CoreFoundation"),
+                framework!("IOKit"),
+                framework!("Security"),
+                LIBSYSTEM,
+            ],
+        },
+    },
+    Framework {
         leaf: "Foundation",
         version: 'C',
         umbrellas: &[],
@@ -1362,6 +1380,33 @@ mod tests {
                     "{leaf}: the install name"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn system_configuration_handles_resolve_the_same_proxy_api_as_flat_imports() {
+        if !using_builtin() {
+            return;
+        }
+        install();
+        let leaf = darwin::images::open(Some("SystemConfiguration")).unwrap();
+        let system = darwin::images::open(Some("/System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration")).unwrap();
+        let copy = darwin::images::symbol(leaf, "SCDynamicStoreCopyProxies");
+        // Function handles can return a guest trampoline rather than the host
+        // RIP. Both install names must return the same callable entry.
+        assert!(copy.is_some());
+        assert_eq!(
+            copy,
+            darwin::images::symbol(system, "SCDynamicStoreCopyProxies")
+        );
+        let cf = darwin::images::open(Some("CoreFoundation")).unwrap();
+        for name in [
+            "kSCPropNetProxiesProxyAutoDiscoveryEnable",
+            "kSCPropNetProxiesExcludeSimpleHostnames",
+        ] {
+            let flat = data(name).expect("the proxy key has one owner");
+            assert_eq!(darwin::images::symbol(system, name), Some(flat));
+            assert_eq!(darwin::images::symbol(cf, name), None);
         }
     }
 
