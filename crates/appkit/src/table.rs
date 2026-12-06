@@ -1520,11 +1520,11 @@ fn make_rows(receiver: Id) {
                 .iter()
                 .enumerate()
                 .map(|(index, c)| {
-                    // SAFETY: `NSRect (id, SEL, NSInteger, NSInteger)`, sent
-                    // so a subclass's placement is used.
+                    // SAFETY: `NSRect (id, SEL, NSInteger, NSInteger)`.
+                    // Use the struct-return entry and honor a subclass's placement.
                     let frame = unsafe {
                         let f: unsafe extern "C" fn(Id, Sel, isize, isize) -> NSRect =
-                            std::mem::transmute(objc::msg::entry());
+                            std::mem::transmute(objc::msg::entry_stret());
                         f(
                             receiver,
                             objc::sel::get("frameOfCellAtColumn:row:"),
