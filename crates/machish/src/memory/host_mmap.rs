@@ -659,7 +659,7 @@ mod tests {
         let mut owners = mem
             .partition([
                 &[a..a + page as Word, c..c + page as Word][..],
-                &[b..b + page as Word][..],
+                core::slice::from_ref(&(b..b + page as Word)),
             ])
             .unwrap();
         assert!(mem.is_empty());
