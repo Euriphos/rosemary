@@ -2,7 +2,7 @@ use core::ffi::c_void;
 
 use microlift::arch::x86_64::context::RegisterContext;
 
-use crate::abi::{Callbacks, GuestMemory, Result};
+use crate::abi::{AbiError, ArgType, Callbacks, GuestMemory, Result, aggregate::Shape};
 use crate::shims::bind;
 
 /// `CFRunLoopSourceContext`: ten words, with `perform` last.
@@ -126,6 +126,64 @@ pub fn run_loop_timer_create(
     Ok(())
 }
 
+/// CFRunLoopObserverCreate takes a void(CFRunLoopObserverRef,
+/// CFRunLoopActivity, void *) callback and a version-zero context.
+pub fn run_loop_observer_create(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    let context = if ctx.r9 == 0 {
+        None
+    } else {
+        let words = read_words(symbol, ctx.r9, 5, &*mem)?;
+        if words[0] != 0 || words[2..].iter().any(|&word| word != 0) {
+            return Err(AbiError::Refused {
+                symbol: symbol.to_string(),
+                reason: "observer context versions other than zero and custom context callbacks are not modeled",
+            });
+        }
+        Some(corefoundation::api::CFRunLoopObserverContext {
+            version: 0,
+            info: words[1] as *mut c_void,
+            retain: None,
+            release: None,
+            copy_description: None,
+        })
+    };
+    let signature = crate::thunk::ThunkSignature::new(
+        vec![
+            Shape::Scalar(ArgType::Pointer),
+            Shape::Scalar(ArgType::UnsignedDoubleword),
+            Shape::Scalar(ArgType::Pointer),
+        ],
+        None,
+    )
+    .expect("CFRunLoopObserverCallBack");
+    let entry = callbacks.substitute_typed(symbol, ctx.r8, signature)?;
+    let callback = (entry != 0).then(|| unsafe {
+        // SAFETY: the typed thunk has the same callback signature.
+        core::mem::transmute::<u64, corefoundation::runloop::ObserverCallback>(entry)
+    });
+    // SAFETY: the constructor copies the context's info word before return.
+    // The guest callback is never passed to a native foreign framework.
+    let observer = unsafe {
+        corefoundation::api::CFRunLoopObserverCreate(
+            ctx.rdi as *const c_void,
+            ctx.rsi,
+            ctx.rdx as u8,
+            ctx.rcx as isize,
+            callback,
+            context
+                .as_ref()
+                .map_or(core::ptr::null(), core::ptr::from_ref),
+        )
+    };
+    ctx.rax = observer as u64;
+    Ok(())
+}
+
 /// `CFAllocatorRef CFAllocatorCreate(CFAllocatorRef, CFAllocatorContext *)`
 ///
 /// Only `info` and `deallocate` are read by this tree's CoreFoundation, which
@@ -189,6 +247,9 @@ pub fn shim_for(name: &str) -> Option<CallbackShim> {
         "CFRunLoopTimerCreate" => {
             Some(bind!(callback "CFRunLoopTimerCreate" => run_loop_timer_create))
         }
+        "CFRunLoopObserverCreate" => {
+            Some(bind!(callback "CFRunLoopObserverCreate" => run_loop_observer_create))
+        }
         _ => None,
     }
 }
@@ -243,5 +304,102 @@ mod tests {
         assert_ne!(ctx.rax, 0);
         // SAFETY: the allocator this test created.
         unsafe { corefoundation::api::CFRelease(ctx.rax as usize as *const c_void) };
+    }
+
+    #[test]
+    fn observer_create_bridges_the_callback_and_copies_context_info() {
+        use corefoundation::{api, base::CFTypeRef, runloop};
+        use std::{
+            sync::atomic::{AtomicU64, Ordering},
+            time::Duration,
+        };
+
+        unsafe extern "C" fn observe(_observer: CFTypeRef, activity: u64, info: *mut c_void) {
+            unsafe { &*info.cast::<AtomicU64>() }.fetch_or(activity, Ordering::Relaxed);
+        }
+
+        struct ObserverCallbacks;
+        impl Callbacks for ObserverCallbacks {
+            fn substitute(&self, _symbol: &str, _address: u64) -> Result<u64> {
+                panic!("observer needs a typed trampoline");
+            }
+
+            fn substitute_typed(
+                &self,
+                _symbol: &str,
+                address: u64,
+                signature: crate::thunk::ThunkSignature,
+            ) -> Result<u64> {
+                assert_eq!(address, 0x1000);
+                assert!(
+                    signature
+                        == crate::thunk::ThunkSignature::new(
+                            vec![
+                                Shape::Scalar(ArgType::Pointer),
+                                Shape::Scalar(ArgType::UnsignedDoubleword),
+                                Shape::Scalar(ArgType::Pointer)
+                            ],
+                            None,
+                        )
+                        .unwrap()
+                );
+                Ok(observe as *const () as u64)
+            }
+        }
+
+        corefoundation::bootstrap();
+        let seen = AtomicU64::new(0);
+        let mut ctx = RegisterContext::new();
+        ctx.rsi = runloop::activity::ENTRY | runloop::activity::EXIT;
+        ctx.rdx = 1;
+        ctx.rcx = 1 << 40;
+        ctx.r8 = 0x1000;
+        {
+            let context = [0, (&raw const seen) as u64, 0, 0, 0];
+            ctx.r9 = context.as_ptr() as u64;
+            run_loop_observer_create(
+                "_CFRunLoopObserverCreate",
+                &mut ctx,
+                &mut Identity,
+                &ObserverCallbacks,
+            )
+            .unwrap();
+        }
+        let observer = ctx.rax as CFTypeRef;
+        let loop_ = runloop::current();
+        let mode = corefoundation::base::interned_name(runloop::DEFAULT_MODE) as CFTypeRef;
+        let loop_ref = std::sync::Arc::as_ptr(&loop_).cast();
+        unsafe {
+            assert_eq!(api::CFRunLoopObserverGetOrder(observer), 1 << 40);
+            api::CFRunLoopAddObserver(loop_ref, observer, mode);
+        }
+        loop_.add_timer(
+            &runloop::new_timer(Duration::from_secs(60), None, None, 0),
+            runloop::DEFAULT_MODE,
+        );
+        loop_.run_in_mode(runloop::DEFAULT_MODE, 0.0, false);
+        assert_eq!(
+            seen.load(Ordering::Relaxed),
+            runloop::activity::ENTRY | runloop::activity::EXIT
+        );
+        unsafe { api::CFRunLoopObserverInvalidate(observer) };
+    }
+
+    #[test]
+    fn observer_create_refuses_custom_context_callbacks_before_installing_one() {
+        let context = [0u64, 0, 0x1000, 0, 0];
+        let mut ctx = RegisterContext::new();
+        ctx.r9 = context.as_ptr() as u64;
+        let callbacks = Recording(std::cell::RefCell::new(Vec::new()));
+        assert!(matches!(
+            run_loop_observer_create(
+                "_CFRunLoopObserverCreate",
+                &mut ctx,
+                &mut Identity,
+                &callbacks
+            ),
+            Err(AbiError::Refused { .. })
+        ));
+        assert!(callbacks.0.borrow().is_empty());
     }
 }

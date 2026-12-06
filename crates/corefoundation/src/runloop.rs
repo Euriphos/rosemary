@@ -2,7 +2,7 @@ use std::any::TypeId;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::base::CFTypeRef;
@@ -201,17 +201,17 @@ impl Timer {
 }
 
 /// `CFRunLoopObserverCallBack`.
-pub type ObserverCallback = unsafe extern "C" fn(CFTypeRef, u32, *mut c_void);
+pub type ObserverCallback = unsafe extern "C" fn(CFTypeRef, u64, *mut c_void);
 
 /// `CFRunLoopActivity`. Apple's bit values, because a caller passes a mask of them
 /// in and reads one back out in the callback.
 pub mod activity {
-    pub const ENTRY: u32 = 1 << 0;
-    pub const BEFORE_TIMERS: u32 = 1 << 1;
-    pub const BEFORE_SOURCES: u32 = 1 << 2;
-    pub const BEFORE_WAITING: u32 = 1 << 5;
-    pub const AFTER_WAITING: u32 = 1 << 6;
-    pub const EXIT: u32 = 1 << 7;
+    pub const ENTRY: u64 = 1 << 0;
+    pub const BEFORE_TIMERS: u64 = 1 << 1;
+    pub const BEFORE_SOURCES: u64 = 1 << 2;
+    pub const BEFORE_WAITING: u64 = 1 << 5;
+    pub const AFTER_WAITING: u64 = 1 << 6;
+    pub const EXIT: u64 = 1 << 7;
 }
 
 /// An observer: a callback and the points in the loop it wants to hear about.
@@ -221,7 +221,7 @@ pub mod activity {
 /// `BeforeWaiting`, so an observer that is never called is a Qt application whose
 /// events are never delivered.
 pub struct Observer {
-    activities: u32,
+    activities: u64,
     repeats: bool,
     /// Lower runs first among observers of the same activity, which is the whole
     /// of what `order` means.
@@ -255,7 +255,7 @@ impl Observer {
     /// A one-shot observer is invalidated *before* the callback, so that a callback
     /// which re-adds it gets an observer that fires again rather than one already
     /// spent.
-    fn fire(self: &Arc<Observer>, what: u32) {
+    fn fire(self: &Arc<Observer>, what: u64) {
         if !self.is_valid() || self.activities & what == 0 {
             return;
         }
@@ -580,7 +580,7 @@ impl RunLoop {
     ///
     /// Copied out from under the lock for [`RunLoop::contents`]' reason: an
     /// observer's callback is entitled to add and remove observers, and Qt's does.
-    fn observe(&self, mode: &str, what: u32) {
+    fn observe(&self, mode: &str, what: u64) {
         let observers: Vec<Arc<Observer>> = {
             let modes = self.modes.lock().unwrap_or_else(|e| e.into_inner());
             let mut all: Vec<Arc<Observer>> = self
@@ -845,6 +845,14 @@ pub(crate) unsafe fn cf_release(pointer: CFTypeRef) {
         return;
     };
     let loop_ = unsafe { &*pointer };
+    if consume_guest_retain(loop_) {
+        loop_.retains.fetch_sub(1, Ordering::Relaxed);
+        // SAFETY: this consumes one C reference counted by CFRetain.
+        unsafe { Arc::decrement_strong_count(pointer) };
+    }
+}
+
+fn consume_guest_retain(loop_: &RunLoop) -> bool {
     let mut count = loop_.guest_retains.load(Ordering::Acquire);
     while count > 0 {
         match loop_.guest_retains.compare_exchange_weak(
@@ -853,15 +861,32 @@ pub(crate) unsafe fn cf_release(pointer: CFTypeRef) {
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
-            Ok(_) => {
-                loop_.retains.fetch_sub(1, Ordering::Relaxed);
-                // SAFETY: this consumes one C reference counted by CFRetain.
-                unsafe { Arc::decrement_strong_count(pointer) };
-                break;
-            }
+            Ok(_) => return true,
             Err(now) => count = now,
         }
     }
+    false
+}
+
+/// # Safety
+///
+/// The caller owns a CFRetain reference to the live run loop, or is passing
+/// another opaque handle that was not made here.
+pub(crate) unsafe fn cf_autorelease(object: CFTypeRef) {
+    let Some(pointer) = run_loop_handle(object) else {
+        return;
+    };
+    if !consume_guest_retain(unsafe { &*pointer }) {
+        return;
+    }
+    // Transfer the existing logical retain to an Objective-C pool carrier.
+    // Only the pool now owns its Arc; another CFRelease cannot consume it.
+    let held = RetainedRunLoop(unsafe { Arc::from_raw(pointer) });
+    static CARRIER: OnceLock<&'static objc::class::Class> = OnceLock::new();
+    let carrier = *CARRIER.get_or_init(|| {
+        crate::boxed::register::<RetainedRunLoop>(c"RosemaryCFRunLoopAutorelease", None, false)
+    });
+    objc::arc::autorelease(crate::boxed::make(carrier, held).cast_mut());
 }
 
 /// # Safety
@@ -876,9 +901,9 @@ pub(crate) unsafe fn cf_retain_count(pointer: CFTypeRef) -> Option<isize> {
 
 /// Build an observer.
 pub fn new_observer(
-    activities: u32,
+    activities: u64,
     repeats: bool,
-    order: i32,
+    order: isize,
     callback: Option<ObserverCallback>,
     info: usize,
 ) -> Arc<Observer> {
@@ -887,28 +912,20 @@ pub fn new_observer(
 
 /// [`new_observer`], keeping `handler` alive for as long as the observer is.
 pub fn new_observer_owning(
-    activities: u32,
+    activities: u64,
     repeats: bool,
-    order: i32,
+    order: isize,
     callback: Option<ObserverCallback>,
     info: usize,
     handler: OwnedBlock,
 ) -> Arc<Observer> {
-    build_observer(
-        activities,
-        repeats,
-        order as isize,
-        callback,
-        info,
-        handler,
-        None,
-    )
+    build_observer(activities, repeats, order, callback, info, handler, None)
 }
 
 /// Keep a framework-owned callback context alive through the observer's last
 /// delivery, including a delivery whose loop already took a snapshot.
 pub fn new_ordered_observer<T: Send + Sync + 'static>(
-    activities: u32,
+    activities: u64,
     order: isize,
     callback: ObserverCallback,
     context: Arc<T>,
@@ -925,7 +942,7 @@ pub fn new_ordered_observer<T: Send + Sync + 'static>(
 }
 
 fn build_observer(
-    activities: u32,
+    activities: u64,
     repeats: bool,
     order: isize,
     callback: Option<ObserverCallback>,
@@ -1202,6 +1219,29 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
+    fn autoreleasing_a_retained_run_loop_drops_only_the_pools_reference() {
+        use crate::api::{
+            CFAutorelease, CFGetRetainCount, CFRelease, CFRetain, CFRunLoopGetCurrent,
+        };
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        // SAFETY: this test owns each CFRetain until it is handed to the pool
+        // or released below. The worker's original borrowed reference lives.
+        unsafe {
+            let handle = CFRunLoopGetCurrent();
+            let base = CFGetRetainCount(handle);
+            CFRetain(handle);
+            assert_eq!(CFAutorelease(handle), handle);
+            CFRetain(handle);
+            assert_eq!(CFGetRetainCount(handle), base + 2);
+            CFRelease(handle);
+            assert_eq!(CFGetRetainCount(handle), base + 1);
+            objc::arc::pool_pop(pool);
+            assert_eq!(CFGetRetainCount(handle), base);
+        }
+    }
+
+    #[test]
     fn cf_and_framework_retains_are_counted_but_temporary_arc_snapshots_are_not() {
         use crate::api::{CFGetRetainCount, CFRelease, CFRetain, CFRunLoopGetCurrent};
         let (handle, registration) = std::thread::spawn(|| unsafe {
@@ -1380,8 +1420,8 @@ mod tests {
     /// A counter that also records which activities it was told about.
     macro_rules! observer_counter {
         () => {{
-            static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-            unsafe extern "C" fn observe(_observer: CFTypeRef, what: u32, _info: *mut c_void) {
+            static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+            unsafe extern "C" fn observe(_observer: CFTypeRef, what: u64, _info: *mut c_void) {
                 SEEN.lock().unwrap_or_else(|e| e.into_inner()).push(what);
             }
             (
@@ -1423,7 +1463,7 @@ mod tests {
             "entry first: {seen:?}"
         );
         assert_eq!(seen.last(), Some(&activity::EXIT), "exit last: {seen:?}");
-        let first_turn: Vec<u32> = seen
+        let first_turn: Vec<u64> = seen
             .iter()
             .copied()
             .skip(1)
@@ -1466,10 +1506,10 @@ mod tests {
     #[test]
     fn observers_run_in_order() {
         static ORDER: Mutex<Vec<i32>> = Mutex::new(Vec::new());
-        unsafe extern "C" fn first(_o: CFTypeRef, _w: u32, _i: *mut c_void) {
+        unsafe extern "C" fn first(_o: CFTypeRef, _w: u64, _i: *mut c_void) {
             ORDER.lock().unwrap_or_else(|e| e.into_inner()).push(1);
         }
-        unsafe extern "C" fn second(_o: CFTypeRef, _w: u32, _i: *mut c_void) {
+        unsafe extern "C" fn second(_o: CFTypeRef, _w: u64, _i: *mut c_void) {
             ORDER.lock().unwrap_or_else(|e| e.into_inner()).push(2);
         }
         let loop_ = Arc::new(RunLoop::new());
@@ -1670,7 +1710,7 @@ mod tests {
         thread_local! {
             static SEEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         }
-        unsafe extern "C" fn observer(_: CFTypeRef, what: u32, _: *mut c_void) {
+        unsafe extern "C" fn observer(_: CFTypeRef, what: u64, _: *mut c_void) {
             if what == activity::BEFORE_WAITING {
                 SEEN.with(|s| s.set(s.get() + 1));
             }
