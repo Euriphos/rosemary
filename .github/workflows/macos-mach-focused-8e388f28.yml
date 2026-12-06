@@ -1,0 +1,96 @@
+name: Rosemary focused Mach checks on Intel macOS
+
+on:
+  push:
+    branches:
+      - qa/macos-reference-994bbdf9
+    paths:
+      - .github/workflows/macos-mach-focused-8e388f28.yml
+
+permissions:
+  contents: read
+
+jobs:
+  product:
+    runs-on: macos-15-intel
+    timeout-minutes: 65
+    env:
+      PRODUCT_SHA: 8e388f2811a721da6c3b4f5539c39b784c924caf
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.PRODUCT_SHA }}
+          persist-credentials: false
+      - name: Confirm the product revision and install the pinned toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/product-checks"
+          {
+            git rev-parse HEAD
+            uname -m
+            sw_vers
+          } | tee "$RUNNER_TEMP/product-checks/host.txt"
+          test "$(git rev-parse HEAD)" = "$PRODUCT_SHA"
+          test "$(uname -m)" = x86_64
+          rustup toolchain install 1.99.0 --profile minimal
+          rustc +1.99.0 --version | tee -a "$RUNNER_TEMP/product-checks/host.txt"
+      - name: Run and count the exact product tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset ROSEMARY_NO_FOREIGN
+
+          results="$RUNNER_TEMP/product-checks"
+          printf 'label\ttest\tresult\n' > "$results/results.tsv"
+          run_test() {
+            local label="$1" test_name="$2"
+            shift 2
+            local log="$results/$label.log"
+            echo "::group::$test_name"
+            if cargo +1.99.0 test --locked "$@" "$test_name" -- --exact --nocapture 2>&1 | tee "$log" &&
+               grep -qx 'running 1 test' "$log" &&
+               grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log" &&
+               ! grep -Eqi '(^|[[:space:]])skipping(: native| [[:alnum:]_:]+:)' "$log"; then
+              printf '%s\t%s\t1 passed\n' "$label" "$test_name" >> "$results/results.tsv"
+              echo '::endgroup::'
+              return 0
+            fi
+            printf '%s\t%s\tfailed or did not run\n' "$label" "$test_name" >> "$results/results.tsv"
+            echo '::endgroup::'
+            return 1
+          }
+
+          status=0
+          run_test mach-notification mach::wire::tests::local_notification_registration_lasts_through_peek_and_ends_on_consume_or_cancel -p darwin --lib || status=1
+          run_test mach-audit-canonical mach::msg::audit_tests::local_no_senders_notification_has_canonical_kernel_audit -p darwin --lib || status=1
+          run_test mach-audit-move-failed mach::msg::audit_tests::local_no_senders_notification_survives_failed_mach_message_move -p darwin --lib || status=1
+          run_test mach-audit-move-success mach::msg::audit_tests::local_no_senders_notification_survives_mach_message_move -p darwin --lib || status=1
+          run_test mach-audit-in-transit mach::msg::audit_tests::local_no_senders_notification_survives_move_to_mailbox_in_transit -p darwin --lib || status=1
+          run_test mach-audit-generated-transit mach::msg::audit_tests::local_no_senders_notification_is_attested_when_generated_during_transit -p darwin --lib || status=1
+          run_test mach-audit-before-registration mach::msg::audit_tests::no_senders_generated_before_outbound_registration_keeps_local_provenance -p darwin --lib || status=1
+          run_test mach-audit-move-again mach::msg::audit_tests::an_adopted_name_can_move_again_before_the_first_send_commits -p darwin --lib || status=1
+          run_test mach-portable-queue-tail mach::wire::tests::portable_queue_preserves_records_after_sender_closes -p darwin --lib || status=1
+          run_test mach-portable-queue-metadata mach::wire::tests::portable_queue_requires_metadata_before_accepting_a_closed_sender -p darwin --lib || status=1
+          run_test mach-carried-claim-budget mach::msg::tests::carried_sender_claims_leave_room_for_later_descriptors_and_handoff -p darwin --lib || status=1
+          run_test mach-ool-carried-fileport mach::msg::tests::a_peeked_receive_right_in_an_ool_array_leaves_room_for_the_inline_fileport -p darwin --lib || status=1
+          run_test mach-fileport-same-capability mach::fileport::tests::copyout_coalesces_only_the_same_fileport_capability -p darwin --lib || status=1
+          run_test mach-fileport-cloexec mach::fileport::tests::fileport_keeps_one_description_alive_and_makes_cloexec_fds -p darwin --lib || status=1
+          run_test mach-fileport-invalid mach::fileport::tests::invalid_and_non_file_descriptors_are_refused_by_name -p darwin --lib || status=1
+          run_test mach-fileport-shm mach::fileport::tests::posix_shared_memory_can_round_trip_through_a_fileport -p darwin --lib || status=1
+          run_test mach-fileport-kqueue mach::fileport::tests::kqueue_cannot_be_wrapped_in_a_fileport -p darwin --lib || status=1
+          run_test mach-fileport-copyout-order mach::fileport::tests::fileport_validates_the_descriptor_before_copyout -p darwin --lib || status=1
+          run_test mach-fileport-distinct-shm mach::fileport::tests::distinct_unnamed_shared_memory_objects_do_not_compare_equal -p darwin --lib || status=1
+          cat "$results/results.tsv"
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: macos-mach-focused-8e388f28
+          path: ${{ runner.temp }}/product-checks
+          if-no-files-found: error
+          retention-days: 7
