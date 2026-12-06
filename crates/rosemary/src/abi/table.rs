@@ -219,6 +219,8 @@ const BOOL: T = U8;
 /// Known signatures, in no particular order - [`index`] builds the lookup. Names must
 /// be unique; `signatures_are_unique` says so.
 pub static SIGNATURES: &[FunctionAbi] = &[
+    cbsig!([3], "mergesort", I32, P, U64, U64, P),
+    cbsig!([3], "mergesort_b", I32, P, U64, U64, P),
     // The Steam bridge's one entry point, which the generated
     // `steamclient.dylib` calls for every Steamworks call the guest makes. See
     // [`crate::steam`].
