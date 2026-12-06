@@ -37,4 +37,11 @@ with tempfile.TemporaryDirectory(prefix='rosemary-seatbelt-observe-') as tmp:
         (out/(name+'.log')).write_bytes(p.stdout)
         (out/(name+'.rc')).write_text(str(p.returncode)+'\n')
         print(name,p.returncode,p.stdout.decode(),flush=True)
+shm=out/'native-shm-names'
+subprocess.run(['xcrun','clang','-arch','x86_64','-std=c17','-Wall','-Wextra','-Werror',Path(__file__).with_name('native-shm-names.c'),'-o',shm],check=True)
+p=subprocess.run([shm],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=12)
+(out/'native-shm-names.log').write_bytes(p.stdout)
+(out/'native-shm-names.rc').write_text(str(p.returncode)+chr(10))
+print(p.stdout.decode(),flush=True)
+if p.returncode:sys.exit(1)
 if any(int((out/(name+'.rc')).read_text()) for name in profiles):sys.exit(1)
