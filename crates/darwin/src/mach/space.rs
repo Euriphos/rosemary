@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use super::kern::*;
 use super::wire::{self, Address, Receiver};
@@ -85,6 +85,91 @@ impl ReceiveRight {
     }
 }
 
+/// The member list and the notification shared by its current waiters. The
+/// notification is replaced after changes so every waiter on the old list
+/// wakes, without leaving future waits permanently readable.
+#[derive(Default)]
+pub struct PortSet {
+    state: Mutex<PortSetState>,
+}
+
+#[derive(Default)]
+struct PortSetState {
+    members: Vec<Name>,
+    changed: Option<Arc<wire::Cancellation>>,
+    retired: bool,
+}
+
+impl PortSetState {
+    fn notify(&mut self) {
+        if let Some(changed) = self.changed.take() {
+            changed.signal();
+        }
+    }
+}
+
+impl PortSet {
+    pub(crate) fn watch(&self) -> std::io::Result<Option<Arc<wire::Cancellation>>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.retired {
+            return Ok(None);
+        }
+        if state.changed.is_none() {
+            state.changed = Some(Arc::new(wire::Cancellation::new()?));
+        }
+        Ok(state.changed.clone())
+    }
+
+    pub(crate) fn retired(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).retired
+    }
+
+    fn insert(&self, name: Name) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.retired && !state.members.contains(&name) {
+            state.members.push(name);
+            state.notify();
+        }
+    }
+
+    fn remove(&self, name: Name) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let len = state.members.len();
+        state.members.retain(|member| *member != name);
+        if state.members.len() == len {
+            return false;
+        }
+        state.notify();
+        true
+    }
+
+    fn retire(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.retired = true;
+        state.members.clear();
+        state.notify();
+    }
+
+    fn members(&self) -> Vec<Name> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .members
+            .clone()
+    }
+
+    pub(crate) fn receivers(&self) -> Vec<(Name, Arc<Receiver>)> {
+        let space = space().read().unwrap_or_else(|e| e.into_inner());
+        self.members()
+            .into_iter()
+            .filter_map(|name| match space.names.get(&name) {
+                Some(Right::Receive(right)) => Some((name, Arc::clone(&right.receiver))),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 /// What a name refers to.
 pub enum Right {
     /// The receiving end. Held by `Arc` because a port set names its members and
@@ -105,7 +190,7 @@ pub enum Right {
     /// A send-once right, which is destroyed by the message that uses it.
     SendOnce { address: Address },
     /// A port set, which has no queue of its own - only members.
-    Set(Vec<Name>),
+    Set(Arc<PortSet>),
     /// A right whose port has been destroyed.
     Dead { refs: u32 },
     /// A Mach semaphore, which is named out of the same space and is not a port.
@@ -337,7 +422,15 @@ pub(crate) fn reserve_move(name: Name, once: bool) -> Result<MoveReservation, i3
 pub fn members(name: Name) -> Option<Vec<Name>> {
     let guard = space().read().unwrap_or_else(|e| e.into_inner());
     match guard.names.get(&name) {
-        Some(Right::Set(members)) => Some(members.clone()),
+        Some(Right::Set(set)) => Some(set.members()),
+        _ => None,
+    }
+}
+
+pub(crate) fn port_set(name: Name) -> Option<Arc<PortSet>> {
+    let guard = space().read().unwrap_or_else(|e| e.into_inner());
+    match guard.names.get(&name) {
+        Some(Right::Set(set)) => Some(Arc::clone(set)),
         _ => None,
     }
 }
@@ -366,7 +459,7 @@ pub fn move_receive(name: Name) -> Result<Receiver, i32> {
 pub(crate) struct ReceiveTransfer {
     name: Name,
     guard: Option<ReceiveGuard>,
-    memberships: Vec<Name>,
+    memberships: Vec<Arc<PortSet>>,
 }
 
 impl Drop for ReceiveTransfer {
@@ -446,12 +539,11 @@ fn transfer_receive<T>(
                     );
                 }
                 let mut memberships = Vec::new();
-                for (set, right) in &mut space.names {
-                    if let Right::Set(members) = right
-                        && members.contains(&name)
+                for right in space.names.values() {
+                    if let Right::Set(set) = right
+                        && set.remove(name)
                     {
-                        members.retain(|member| *member != name);
-                        memberships.push(*set);
+                        memberships.push(Arc::clone(set));
                     }
                 }
                 space.transferring.entry(name).or_insert((address, 0)).1 += 1;
@@ -800,9 +892,7 @@ pub(crate) fn restore_receive(transfer: ReceiveTransfer, port: Receiver) {
         }
         space.names.insert(name, Right::Receive(receive));
         for set in &transfer.memberships {
-            if let Some(Right::Set(members)) = space.names.get_mut(set) {
-                members.push(name);
-            }
+            set.insert(name);
         }
     });
 }
@@ -871,6 +961,10 @@ fn destroy_right(name: Name, check_guard: bool) -> i32 {
                 remove_from_sets(space, name);
                 Ok(Some(port.receiver))
             }
+            Some(Right::Set(set)) => {
+                set.retire();
+                Ok(None)
+            }
             Some(_) => Ok(None),
             None => Err(KERN_INVALID_NAME),
         }
@@ -925,7 +1019,7 @@ pub unsafe extern "C" fn mach_port_allocate(task: Name, right: u32, out: *mut Na
             Ok(port) => insert_receive(port),
             Err(_) => return KERN_RESOURCE_SHORTAGE,
         },
-        RIGHT_PORT_SET => insert(Right::Set(Vec::new())),
+        RIGHT_PORT_SET => insert(Right::Set(Arc::new(PortSet::default()))),
         // A dead name with no port behind it; Mach allows this and nothing this
         // runtime has met asks for it, but the alternative is answering an
         // unknown right with a receive right, which is a live port a caller
@@ -1033,7 +1127,9 @@ pub extern "C" fn mach_port_mod_refs(task: Name, name: Name, right: u32, delta: 
             _ => match delta {
                 0 => KERN_SUCCESS,
                 -1 => {
-                    space.names.remove(&name);
+                    if let Some(Right::Set(set)) = space.names.remove(&name) {
+                        set.retire();
+                    }
                     KERN_SUCCESS
                 }
                 _ => KERN_INVALID_VALUE,
@@ -1078,9 +1174,9 @@ fn remove_receive(space: &mut Space, name: Name) -> Option<Arc<Receiver>> {
 }
 
 fn remove_from_sets(space: &mut Space, name: Name) {
-    for right in space.names.values_mut() {
-        if let Right::Set(members) = right {
-            members.retain(|member| *member != name);
+    for right in space.names.values() {
+        if let Right::Set(set) = right {
+            set.remove(name);
         }
     }
 }
@@ -1329,18 +1425,18 @@ pub extern "C" fn mach_port_insert_member(task: Name, name: Name, pset: Name) ->
     if task != TASK_SELF {
         return KERN_INVALID_TASK;
     }
-    if receiver(name).is_none() {
-        return KERN_INVALID_RIGHT;
-    }
-    with(|space| match space.names.get_mut(&pset) {
-        Some(Right::Set(members)) => {
-            if !members.contains(&name) {
-                members.push(name);
-            }
-            KERN_SUCCESS
+    with(|space| {
+        if !matches!(space.names.get(&name), Some(Right::Receive(_))) {
+            return KERN_INVALID_RIGHT;
         }
-        Some(_) => KERN_INVALID_RIGHT,
-        None => KERN_INVALID_NAME,
+        match space.names.get(&pset) {
+            Some(Right::Set(set)) => {
+                set.insert(name);
+                KERN_SUCCESS
+            }
+            Some(_) => KERN_INVALID_RIGHT,
+            None => KERN_INVALID_NAME,
+        }
     })
 }
 
@@ -1354,21 +1450,17 @@ pub extern "C" fn mach_port_move_member(task: Name, name: Name, after: Name) -> 
     if task != TASK_SELF {
         return KERN_INVALID_TASK;
     }
-    if receiver(name).is_none() {
-        return KERN_INVALID_RIGHT;
-    }
     with(|space| {
-        for right in space.names.values_mut() {
-            if let Right::Set(members) = right {
-                members.retain(|member| *member != name);
-            }
+        if !matches!(space.names.get(&name), Some(Right::Receive(_))) {
+            return KERN_INVALID_RIGHT;
         }
+        remove_from_sets(space, name);
         if after == MACH_PORT_NULL {
             return KERN_SUCCESS;
         }
         match space.names.get_mut(&after) {
-            Some(Right::Set(members)) => {
-                members.push(name);
+            Some(Right::Set(set)) => {
+                set.insert(name);
                 KERN_SUCCESS
             }
             Some(_) => KERN_INVALID_RIGHT,
