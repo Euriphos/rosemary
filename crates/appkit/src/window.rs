@@ -642,10 +642,16 @@ fn rehome_popup_descendants(old: sdl3::Window, replacement: sdl3::Window) {
 }
 
 /// Destroy an SDL window, telling everything keyed on it first.
-fn destroy_sdl_window(sdl: sdl3::Window) {
+fn destroy_sdl_window(sdl: sdl3::Window, shutting_down: bool) {
     // SDL_DestroyWindow recursively frees popups. Reconcile every descendant
     // NSWindow and retire every Metal/CPU owner *before* native destruction.
     let family = sdl3::video::begin_window_family_destroy(sdl);
+    if family.is_empty() {
+        return;
+    }
+    if shutting_down {
+        crate::opengl::protect_family_for_teardown(sdl);
+    }
     let hooks = DESTROY_HOOKS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -667,7 +673,7 @@ fn destroy_sdl_window(sdl: sdl3::Window) {
         if sdl3::video::live_window_id(member).is_none() {
             continue;
         }
-        if member != sdl {
+        if member != sdl || shutting_down {
             let owned = {
                 let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
                 windows
@@ -679,7 +685,7 @@ fn destroy_sdl_window(sdl: sdl3::Window) {
                 let child = window_of(object);
                 child.sdl = std::ptr::null_mut();
                 child.shown = 0;
-                if crate::event::forget(&KEY, object) {
+                if crate::event::forget(&KEY, object) && !shutting_down {
                     crate::event::announce_resign(object);
                     hand_key_on(&leaving);
                 }
@@ -701,6 +707,27 @@ fn destroy_sdl_window(sdl: sdl3::Window) {
         crate::decor::destroyed(member);
     }
     sdl3::video::destroy_window_after_hooks(sdl);
+}
+
+/// Retire the guest's windows and their presentation resources before SDL
+/// disconnects the Wayland display on the video owner thread.
+#[cfg(target_os = "linux")]
+pub fn shutdown_wayland_video() -> bool {
+    if !sdl3::video::host_is_wayland() {
+        return true;
+    }
+    if !sdl3::video::is_video_thread() {
+        // An exiting worker may be the thread the video owner is waiting for.
+        // Entering host finalizers would race SDL's live Wayland reader.
+        return false;
+    }
+    crate::opengl::unbind_for_video_shutdown();
+    for (window, id) in sdl3::video::live_windows() {
+        if sdl3::video::live_window_id(window) == Some(id) {
+            destroy_sdl_window(window, true);
+        }
+    }
+    sdl3::video::quit_after_window_teardown()
 }
 
 /// Every live window, so an SDL event's window id can find the object it belongs
@@ -1999,9 +2026,9 @@ fn remake(receiver: Id, api: Api, want: Presentation) -> bool {
     // Native GL contexts on render threads may remain current across raw GL
     // calls. Retain the old parent and its popup family until those threads
     // unbind or bind their replacement drawables.
-    crate::opengl::protect_remade_family(old);
+    crate::opengl::protect_family_for_teardown(old);
     rehome_popup_descendants(old, new);
-    destroy_sdl_window(old);
+    destroy_sdl_window(old, false);
     update_text_input(receiver);
     trace!("{receiver:p} remade as {want:?} ({api:?}), flags {flags:#x}");
     if shown {

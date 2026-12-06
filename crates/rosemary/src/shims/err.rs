@@ -74,11 +74,9 @@ fn message_list(
     format_from_list(symbol, ctx, mem, fmt, list).map(Some)
 }
 
-/// Leave the process as the guest's own `exit` would: through the host's,
-/// which runs the handlers the guest registered with `atexit`.
+/// Leave the process as the guest's own `exit` would.
 fn exit(status: u64) -> ! {
-    // SAFETY: ends the process.
-    unsafe { libc::exit(status as i32) }
+    crate::tls::darwin_exit(status as i32)
 }
 
 fn shim(name: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
