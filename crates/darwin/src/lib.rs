@@ -85,6 +85,8 @@ pub mod malloc;
 pub mod math;
 pub mod modes;
 pub mod net;
+#[cfg(not(target_os = "macos"))]
+pub mod notify;
 pub mod oslog;
 pub mod pam;
 pub mod passthrough;
@@ -445,6 +447,7 @@ static NONPORTABLE_MODULES: &[exports::Module] = &[
     syslog::MODULE,
     #[cfg(not(target_os = "macos"))]
     asl::MODULE,
+    notify::MODULE,
     #[cfg(target_arch = "x86_64")]
     fenv::MODULE,
     acl::MODULE,
@@ -538,6 +541,7 @@ pub mod library {
     pub const SYSTEM_BLOCKS: &str = "/usr/lib/system/libsystem_blocks.dylib";
     pub const SYSTEM_C: &str = "/usr/lib/system/libsystem_c.dylib";
     pub const SYSTEM_COLLECTIONS: &str = "/usr/lib/system/libsystem_collections.dylib";
+    pub const SYSTEM_CONFIGURATION: &str = "/usr/lib/system/libsystem_configuration.dylib";
     pub const SYSTEM_CORESERVICES: &str = "/usr/lib/system/libsystem_coreservices.dylib";
     pub const SYSTEM_DARWIN: &str = "/usr/lib/system/libsystem_darwin.dylib";
     pub const SYSTEM_FEATUREFLAGS: &str = "/usr/lib/system/libsystem_featureflags.dylib";
@@ -621,6 +625,38 @@ pub mod library {
                 SYSTEM_C,
                 SYSTEM_BLOCKS,
             ],
+            SYSTEM_CONFIGURATION => &[
+                COMPILER_RT,
+                DISPATCH,
+                DYLD,
+                SYSTEM_ASL,
+                SYSTEM_BLOCKS,
+                SYSTEM_C,
+                SYSTEM_KERNEL,
+                SYSTEM_MALLOC,
+                SYSTEM_NOTIFY,
+                SYSTEM_PLATFORM,
+                SYSTEM_PTHREAD,
+                SYSTEM_TRACE,
+                XPC,
+            ],
+            SYSTEM_INFO => &[
+                COMPILER_RT,
+                DYLD,
+                SYSTEM_KERNEL,
+                SYSTEM_MALLOC,
+                SYSTEM_PLATFORM,
+                SYSTEM_PTHREAD,
+                SYSTEM_C,
+                DISPATCH,
+                SYSTEM_ASL,
+                SYSTEM_BLOCKS,
+                SYSTEM_NOTIFY,
+                XPC,
+                SYSTEM_TRACE,
+                SYSTEM_DARWIN,
+                SYSTEM_FEATUREFLAGS,
+            ],
             SYSTEM_KERNEL => &[],
             SYSTEM_MALLOC => &[
                 COMPILER_RT,
@@ -632,6 +668,18 @@ pub mod library {
                 SYSTEM_C,
                 SYSTEM_BLOCKS,
                 CORECRYPTO,
+            ],
+            SYSTEM_NOTIFY => &[
+                DYLD,
+                COMPILER_RT,
+                SYSTEM_KERNEL,
+                SYSTEM_PLATFORM,
+                SYSTEM_PTHREAD,
+                SYSTEM_MALLOC,
+                SYSTEM_C,
+                SYSTEM_BLOCKS,
+                DISPATCH,
+                XPC,
             ],
             SYSTEM_PLATFORM => &[DYLD, SYSTEM_KERNEL],
             SYSTEM_PTHREAD => &[SYSTEM_KERNEL, SYSTEM_PLATFORM, DYLD, MACHO],
@@ -686,8 +734,13 @@ pub const LIBRARY_NAMES: &[&str] = &[
     "/usr/lib/system/libsystem_blocks.dylib",
     "/usr/lib/system/libsystem_c.dylib",
     "/usr/lib/system/libsystem_collections.dylib",
+    #[cfg(not(target_os = "macos"))]
+    library::SYSTEM_CONFIGURATION,
+    library::SYSTEM_INFO,
     "/usr/lib/system/libsystem_kernel.dylib",
     "/usr/lib/system/libsystem_malloc.dylib",
+    #[cfg(not(target_os = "macos"))]
+    library::SYSTEM_NOTIFY,
     "/usr/lib/system/libsystem_platform.dylib",
     "/usr/lib/system/libsystem_pthread.dylib",
     "/usr/lib/system/libxpc.dylib",
@@ -699,15 +752,35 @@ pub const LIBRARY_NAMES: &[&str] = &[
 
 /// Where a MiniDarwin base keeps `libcopyfile`.
 const COPYFILE: &str = "/usr/lib/libcopyfile.dylib";
-/// configd's client library, which libresolv asks for the DNS configuration.
-const SYSTEM_CONFIGURATION: &str = "/usr/lib/system/libsystem_configuration.dylib";
 
 /// The real images [`LIBRARY_NAMES`] re-exports: Apple's own, from the base,
 /// built against this crate. A native libc has its own.
 pub fn reexports() -> &'static [&'static str] {
     match libc_backend::using_builtin() {
-        true => &[COPYFILE, SYSTEM_CONFIGURATION],
+        true => &[COPYFILE, library::SYSTEM_CONFIGURATION],
         false => &[],
+    }
+}
+
+/// Backing images searched from a `dlopen` handle for synthetic libSystem.
+pub fn dlopen_reexports() -> &'static [&'static str] {
+    if cfg!(target_os = "macos") {
+        return reexports();
+    }
+    // The configuration shim's own exports already come from libSystem's
+    // provider. Its separate handle has its own dependency search.
+    match libc_backend::using_builtin() {
+        true => &[COPYFILE],
+        false => &[],
+    }
+}
+
+/// Optional real backing libraries whose own exports the umbrella publishes.
+pub fn dlopen_backing_reexports() -> &'static [&'static str] {
+    if cfg!(not(target_os = "macos")) && libc_backend::using_builtin() {
+        &[library::SYSTEM_CONFIGURATION]
+    } else {
+        &[]
     }
 }
 
@@ -719,11 +792,35 @@ pub fn provider() -> machish::resolve::SyntheticDylib {
     malloc::init();
     let mut lib = machish::resolve::SyntheticDylib::new("<darwin>");
     lib.flat(true);
-    for name in LIBRARY_NAMES {
-        lib.alias(name);
+    for &name in LIBRARY_NAMES {
+        // If a base supplies the full configuration image, still load its
+        // remaining exports. The flat provider supplies the DNS client calls.
+        if name != library::SYSTEM_CONFIGURATION {
+            lib.alias(name);
+        }
     }
     for image in reexports() {
         lib.reexport(image);
+    }
+    #[cfg(not(target_os = "macos"))]
+    if libc_backend::using_builtin() {
+        // These DNS implementations stand in for the configuration image only
+        // when its real exports are absent. Match libSystem's dlsym scope even
+        // for ordinary two-level imports into the umbrella.
+        for umbrella in [
+            "/usr/lib/libSystem.B.dylib",
+            "/usr/lib/libSystem.dylib",
+            "/System/Library/Frameworks/System.framework/Versions/B/System",
+            "/System/Library/Frameworks/System.framework/System",
+        ] {
+            for symbol in [
+                "_dns_configuration_copy",
+                "_dns_configuration_free",
+                "_dns_configuration_notify_key",
+            ] {
+                lib.prefer_reexport(umbrella, symbol, library::SYSTEM_CONFIGURATION);
+            }
+        }
     }
     let out = &mut exports::NonNull(&mut lib);
     for module in modules() {
@@ -778,7 +875,7 @@ mod tests {
         // of this crate's.
         let reexported = lib.reexports("/usr/lib/libSystem.B.dylib");
         assert_eq!(
-            reexported == [COPYFILE, SYSTEM_CONFIGURATION],
+            reexported == [COPYFILE, library::SYSTEM_CONFIGURATION],
             builtin,
             "{reexported:?}"
         );
@@ -786,6 +883,7 @@ mod tests {
         for name in [
             "_clock_gettime",
             "_glob",
+            "_gethostbyname",
             "_strerror",
             "_pthread_mutex_lock",
             "_pthread_attr_init",
