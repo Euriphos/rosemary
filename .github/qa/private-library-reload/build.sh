@@ -5,7 +5,7 @@ out="${1:-build}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 cc=(clang -target x86_64-apple-macos11 -O1 -fno-builtin -Wl,-fixup_chains)
-system=()
+system=(-lSystem)
 if [[ "$(uname -s)" != Darwin ]]; then
     cc+=(-fuse-ld=lld -nostdlib)
     "${cc[@]}" -dynamiclib -Wl,-install_name,/usr/lib/libSystem.B.dylib system-stub.c -o "$out/link-only-libSystem.dylib"

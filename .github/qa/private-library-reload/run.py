@@ -105,7 +105,7 @@ def main():
                 guest.stdin.flush()
             if guest.wait(timeout=15):
                 failures.append(f"guest exit={guest.returncode}")
-            print("reused_addresses=" + ",".join(
+            print("equal_open_addresses=" + ",".join(
                 key for key in ("code", "data", "header")
                 if addresses_by_epoch["open1"][key] and
                 addresses_by_epoch["open1"][key] == addresses_by_epoch["open2"][key]))

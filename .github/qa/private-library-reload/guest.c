@@ -9,14 +9,13 @@ typedef void (*image_callback)(const void *, long);
 extern void _dyld_register_func_for_add_image(image_callback);
 extern void _dyld_register_func_for_remove_image(image_callback);
 extern int printf(const char *, ...);
-extern long write(int, const void *, unsigned long);
 extern long read(int, void *, unsigned long);
 extern int getpid(void);
 extern int fflush(void *);
 extern void exit(int);
 
 static int constructors[3], destructors[3], adds, removes, seen_count;
-static const void *seen[16];
+static const void *seen[64];
 
 void reload_event(int version, int opening) {
     if (version < 1 || version > 2) exit(9);
@@ -41,7 +40,7 @@ static int enumerated(void) {
 
 static void added(const void *header, long slide) {
     (void)slide;
-    if (seen_count == 16) exit(8);
+    if (seen_count == 64) exit(8);
     seen[seen_count++] = header;
     adds++;
 }
