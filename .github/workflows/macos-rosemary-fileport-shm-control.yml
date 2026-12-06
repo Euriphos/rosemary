@@ -1,0 +1,55 @@
+name: Rosemary prefixed fileport POSIX shm control
+on:
+  push:
+    branches:
+      - qa/macos-reference-994bbdf9
+    paths:
+      - .github/workflows/macos-rosemary-fileport-shm-control.yml
+      - .github/qa/rosemary-fileport-shm-control/**
+permissions:
+  contents: read
+jobs:
+  product-control:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    env:
+      PRODUCT_SHA: b3d1bf623f0c3cb55a934b6b558f8454ec747548
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.PRODUCT_SHA }}
+          path: product
+          persist-credentials: false
+      - name: Run diagnostic against untouched product implementation
+        shell: bash
+        run: |
+          set -euo pipefail
+          results="$RUNNER_TEMP/rosemary-fileport-shm-control"
+          mkdir -p "$results"
+          {
+            git rev-parse HEAD
+            git -C product rev-parse HEAD
+            uname -m
+            sw_vers
+          } | tee "$results/host.txt"
+          test "$(git -C product rev-parse HEAD)" = "$PRODUCT_SHA"
+          test "$(uname -m)" = x86_64
+          rustup toolchain install 1.99.0 --profile minimal
+          rustc +1.99.0 --version | tee -a "$results/host.txt"
+          cp .github/qa/rosemary-fileport-shm-control/qa_fileport_shm.rs product/crates/darwin/tests/qa_fileport_shm.rs
+          cd product
+          cargo +1.99.0 test --locked -p darwin --test qa_fileport_shm product_fileport_posix_shm_prefixed_control -- --exact --nocapture 2>&1 | tee "$results/product.log"
+          grep -qx 'running 1 test' "$results/product.log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$results/product.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: macos-rosemary-fileport-shm-control
+          path: ${{ runner.temp }}/rosemary-fileport-shm-control
+          if-no-files-found: error
+          retention-days: 7
