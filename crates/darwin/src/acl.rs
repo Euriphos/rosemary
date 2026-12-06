@@ -169,13 +169,25 @@ pub extern "C" fn mbr_identifier_translate(
     libc::ENOENT
 }
 
-/// `int mbr_uid_to_uuid(uid_t, uuid_t)`, which is [`mbr_identifier_translate`]
-/// from a uid, and so has no record either.
-pub extern "C" fn mbr_uid_to_uuid(_uid: u32, _uuid: *mut u8) -> c_int {
-    libc::ENOENT
+/// `int mbr_uid_to_uuid(uid_t, uuid_t)`: Libinfo's compatibility UUID when
+/// directory service is unavailable. The final word is the UID in network order.
+/// # Safety
+/// `uuid` points to sixteen writable bytes.
+pub unsafe extern "C" fn mbr_uid_to_uuid(uid: u32, uuid: *mut u8) -> c_int {
+    const USER_PREFIX: [u8; 12] = [
+        0xff, 0xff, 0xee, 0xee, 0xdd, 0xdd, 0xcc, 0xcc, 0xbb, 0xbb, 0xaa, 0xaa,
+    ];
+    // SAFETY: the two writes together fill the caller's UUID.
+    unsafe {
+        std::ptr::copy_nonoverlapping(USER_PREFIX.as_ptr(), uuid, USER_PREFIX.len());
+        uuid.add(USER_PREFIX.len())
+            .cast::<[u8; 4]>()
+            .write(uid.to_be_bytes());
+    }
+    0
 }
 
-/// `int mbr_gid_to_uuid(gid_t, uuid_t)`, as [`mbr_uid_to_uuid`].
+/// `int mbr_gid_to_uuid(gid_t, uuid_t)`, for group records in directory service.
 pub extern "C" fn mbr_gid_to_uuid(_gid: u32, _uuid: *mut u8) -> c_int {
     libc::ENOENT
 }
