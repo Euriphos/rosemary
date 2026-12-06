@@ -24,6 +24,7 @@ use crate::program::{AddrMap, HostProviders, ImportSite};
 pub struct Image {
     /// The path actually opened, after `@`-prefix expansion.
     pub path: String,
+    identity: FileIdentity,
     /// The root image's LC_ID_DYLIB name, independent of its canonical filename.
     install_name: Option<String>,
     /// What `dlopen` returned. The image's base address, which is unique in this
@@ -66,8 +67,7 @@ pub struct Image {
 
 impl Image {
     fn file_matches(&self, path: &str) -> bool {
-        self.path == path
-            || std::fs::canonicalize(&self.path).is_ok_and(|p| p == std::path::Path::new(path))
+        self.path == path || self.identity.matches(path)
     }
 
     fn dependencies(&self) -> impl Iterator<Item = &'static Image> + '_ {
@@ -91,6 +91,42 @@ impl Image {
             .filter(|s| s.vmsize != 0)
             .map(|s| s.vmaddr..s.vmaddr.wrapping_add(s.vmsize))
             .collect()
+    }
+}
+
+/// Capture identity while the file is being loaded. Re-resolving an old
+/// symlink after it has been retargeted would identify the wrong library.
+struct FileIdentity {
+    canonical: Option<std::path::PathBuf>,
+    file_id: Option<(u64, u64)>,
+}
+
+impl FileIdentity {
+    fn file_id(path: &str) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::metadata(path).ok()?;
+        Some((metadata.dev(), metadata.ino()))
+    }
+
+    fn capture(path: &str, mapped_id: Option<(u64, u64)>) -> Self {
+        let current_id = Self::file_id(path);
+        Self {
+            // A substitute file or a racing rename may no longer be the
+            // object whose bytes the loader obtained.
+            canonical: (mapped_id.is_none() || mapped_id == current_id)
+                .then(|| std::fs::canonicalize(path).ok())
+                .flatten(),
+            file_id: mapped_id.or(current_id),
+        }
+    }
+
+    fn matches(&self, path: &str) -> bool {
+        self.canonical
+            .as_deref()
+            .is_some_and(|canonical| canonical == std::path::Path::new(path))
+            || self
+                .file_id
+                .is_some_and(|id| Self::file_id(path) == Some(id))
     }
 }
 
@@ -142,6 +178,7 @@ struct LinkedImage {
     /// The file it was read from, which is what is re-read: an install name
     /// can be a path on the machine that built it.
     path: String,
+    identity: FileIdentity,
     /// Slid address of the actual mapped Mach-O header.
     header: u64,
     slide: u64,
@@ -202,6 +239,7 @@ impl LinkedImage {
             .map(|i| LinkedImage {
                 name: i.name.clone(),
                 path: i.path.clone(),
+                identity: FileIdentity::capture(&i.path, None),
                 header: i.base,
                 slide: i.slide,
                 parsed: OnceLock::new(),
@@ -218,8 +256,7 @@ impl LinkedImage {
 
     /// `path` was resolved by the filesystem, not guessed from an install name.
     fn is_file(&self, path: &str) -> bool {
-        self.path == path
-            || std::fs::canonicalize(&self.path).is_ok_and(|p| p == std::path::Path::new(path))
+        self.path == path || self.identity.matches(path)
     }
 
     fn parsed(&self) -> Option<&LinkedExports> {
@@ -858,24 +895,11 @@ fn launch_dependencies() -> &'static [MappedImage] {
 /// spelling. It is that image's `dlopen` handle: dyld never maps a file twice,
 /// and a second copy would have statics of its own.
 fn launch_dependency_named(path: &str) -> Option<u64> {
-    static CANONICAL: OnceLock<Vec<Option<std::path::PathBuf>>> = OnceLock::new();
-    let images = launch_dependencies();
-    // Do not cache an empty list before the launch loader has published it.
-    if images.is_empty() {
-        return None;
-    }
-    if let Some(image) = images.iter().find(|i| i.path == path) {
-        return Some(image.header);
-    }
-    let wanted = std::fs::canonicalize(path).ok()?;
-    let canonical = CANONICAL.get_or_init(|| {
-        images
-            .iter()
-            .map(|i| std::fs::canonicalize(&i.path).ok())
-            .collect()
-    });
-    let index = canonical.iter().position(|c| c.as_ref() == Some(&wanted))?;
-    images.get(index).map(|i| i.header)
+    PROGRAM_IMAGES
+        .get()?
+        .iter()
+        .find(|image| image.is_file(path))
+        .map(|image| image.header)
 }
 
 /// Whether `handle` is a launch-time dependency's, which is never unloaded.
@@ -1527,15 +1551,16 @@ fn link<S: MachSpec + 'static>(
         .iter()
         .enumerate()
         .map(|(index, image)| {
-            if index == 0 {
-                return image_metadata(&object, image.slide);
-            }
-            let bytes = source
-                .files
-                .get(&image.path)
-                .ok_or_else(|| format!("{}: loader did not retain its source bytes", image.path))?;
-            let object = MachObject::parse_any(bytes, spec).map_err(|e| e.to_string())?;
-            image_metadata(&object, image.slide)
+            let (metadata, file_id) = if index == 0 {
+                (image_metadata(&object, image.slide)?, bytes.file_identity())
+            } else {
+                let bytes = source.files.get(&image.path).ok_or_else(|| {
+                    format!("{}: loader did not retain its source bytes", image.path)
+                })?;
+                let object = MachObject::parse_any(bytes, spec).map_err(|e| e.to_string())?;
+                (image_metadata(&object, image.slide)?, bytes.file_identity())
+            };
+            Ok::<_, String>((metadata, FileIdentity::capture(&image.path, file_id)))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let owned = memory
@@ -1561,7 +1586,7 @@ fn link<S: MachSpec + 'static>(
             |(
                 index,
                 (
-                    ((report, memory), (install_name, exports, functions)),
+                    ((report, memory), ((install_name, exports, functions), identity)),
                     (imports, imports_by_target),
                 ),
             )| {
@@ -1580,6 +1605,7 @@ fn link<S: MachSpec + 'static>(
                 };
                 Box::leak(Box::new(Image {
                     path,
+                    identity,
                     install_name,
                     handle: report.images[0].base,
                     slide: report.images[0].slide,
@@ -5176,6 +5202,8 @@ mod tests {
         let right = compile("right", "int right_probe = 24;", Some(&leaf));
         let alias = dir.join("alias.dylib");
         std::os::unix::fs::symlink(&leaf, &alias).unwrap();
+        let hardlink = dir.join("hardlink.dylib");
+        fs::hard_link(&leaf, &hardlink).unwrap();
 
         let first = link_without_running(left.to_str().unwrap()).unwrap();
         let second = link_without_running(right.to_str().unwrap()).unwrap();
@@ -5191,6 +5219,11 @@ mod tests {
         assert!(first.report.root().unwrap().bindings.is_empty());
         assert_eq!(
             open_if_loaded(alias.to_str().unwrap(), false),
+            Some(shared.handle)
+        );
+
+        assert_eq!(
+            open_if_loaded(hardlink.to_str().unwrap(), false),
             Some(shared.handle)
         );
 
@@ -5228,6 +5261,7 @@ mod tests {
         assert_eq!(FINALIZED.load(Ordering::Acquire), 1);
         assert!(!mapped(first) && mapped(second) && mapped(shared));
         assert!(Scope::of_handle(first.handle).is_none());
+        release(shared).unwrap();
         release(shared).unwrap();
         assert!(mapped(shared));
         release(second).unwrap();
@@ -5464,6 +5498,7 @@ mod tests {
             name: name.to_string(),
             // Unreadable on purpose: the exports below are the whole image.
             path: format!("/nonexistent{name}"),
+            identity: FileIdentity::capture("/nonexistent", None),
             header: slide,
             slide,
             parsed: OnceLock::from(Some(LinkedExports {
