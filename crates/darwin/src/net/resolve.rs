@@ -407,18 +407,18 @@ unsafe extern "C" {
 /// `answer` is a `hostent` a resolver returned, or null.
 unsafe fn in_darwins_shape(answer: *mut libc::hostent) -> *mut c_void {
     if answer.is_null() {
-        // FIXME (ACCURACY): the host's own reason is per-thread and spelled
-        // differently on each host, so every failure reads as not found.
-        H_ERRNO.store(HOST_NOT_FOUND, core::sync::atomic::Ordering::Relaxed);
+        set_h_errno(host_lookup_error());
         return core::ptr::null_mut();
     }
     let mut copy = unsafe { answer.read() };
     let Some(family) = addr::family_from_host(copy.h_addrtype) else {
         // A family the guest cannot name is no answer at all: it would read the
         // address length out of a field it has no case for.
+        set_h_errno(NO_RECOVERY);
         return core::ptr::null_mut();
     };
     copy.h_addrtype = family;
+    set_h_errno(0);
 
     thread_local! {
         static HELD: core::cell::UnsafeCell<libc::hostent> =
@@ -437,10 +437,30 @@ unsafe fn in_darwins_shape(answer: *mut libc::hostent) -> *mut c_void {
 
 /// `<netdb.h>`'s `HOST_NOT_FOUND`, the same number on every platform.
 const HOST_NOT_FOUND: i32 = 1;
+const NO_RECOVERY: i32 = 3;
+
+fn host_lookup_error() -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        unsafe extern "C" {
+            fn __h_errno_location() -> *const i32;
+        }
+        // SAFETY: libc returns the address of this thread's resolver error slot.
+        let error = unsafe { *__h_errno_location() };
+        if (1..=4).contains(&error) {
+            return error;
+        }
+    }
+    HOST_NOT_FOUND
+}
 
 /// `int h_errno`, which Darwin's libSystem exports as a plain variable rather
 /// than a per-thread accessor, so a guest reads it by address.
 static H_ERRNO: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+
+pub(crate) fn set_h_errno(error: i32) {
+    H_ERRNO.store(error, core::sync::atomic::Ordering::Relaxed);
+}
 
 /// `struct hostent *gethostbyname(const char *)`
 ///
@@ -459,6 +479,7 @@ unsafe extern "C" fn gethostbyname(name: *const c_char) -> *mut c_void {
 /// As [`gethostbyname`].
 unsafe extern "C" fn gethostbyname2(name: *const c_char, af: i32) -> *mut c_void {
     let Some(af) = addr::family_to_host(af) else {
+        set_h_errno(NO_RECOVERY);
         crate::errno::set(libc::EAFNOSUPPORT);
         return core::ptr::null_mut();
     };
@@ -474,6 +495,7 @@ unsafe extern "C" fn gethostbyname2(name: *const c_char, af: i32) -> *mut c_void
 /// is the same bytes on both platforms.
 unsafe extern "C" fn gethostbyaddr(addr: *const c_void, len: u32, af: i32) -> *mut c_void {
     let Some(af) = addr::family_to_host(af) else {
+        set_h_errno(NO_RECOVERY);
         crate::errno::set(libc::EAFNOSUPPORT);
         return core::ptr::null_mut();
     };

@@ -97,6 +97,12 @@ pub trait SymbolProvider {
         Vec::new()
     }
 
+    /// An optional real backing image that takes precedence over this
+    /// provider's fallback definition of a specific two-level import.
+    fn preferred_reexport(&self, _install_name: &str, _symbol: &str) -> Option<&str> {
+        None
+    }
+
     /// The address `sym` names, or `None` if this provider does not define it.
     fn resolve(&self, sym: &SymbolRef<'_>) -> Option<Resolved>;
 
@@ -130,28 +136,36 @@ fn resolve_at_depth(
     match sym.library {
         LibraryRef::InstallName(name) => {
             providers.iter().filter(|p| p.provides(name)).find_map(|p| {
-                p.resolve(sym).or_else(|| {
-                    // Where the stand-in sits in the chain, as dyld searches an
-                    // umbrella's re-exports right after the umbrella itself.
+                let forward = |target: &str| {
                     if depth >= MAX_REEXPORT_DEPTH {
                         return None;
                     }
-                    p.reexports(name).iter().find_map(|target| {
-                        let forwarded = SymbolRef {
-                            library: LibraryRef::InstallName(target),
-                            ..*sym
-                        };
-                        // Only the image itself: a flat provider answers any
-                        // name, and would find the symbol in a library the
-                        // stand-in does not re-export.
-                        let images: Vec<&dyn SymbolProvider> = providers
+                    let forwarded = SymbolRef {
+                        library: LibraryRef::InstallName(target),
+                        ..*sym
+                    };
+                    // Only the image itself: a flat provider answers any
+                    // name, and would find the symbol in a library the
+                    // stand-in does not re-export.
+                    let images: Vec<&dyn SymbolProvider> = providers
+                        .iter()
+                        .copied()
+                        .filter(|q| q.stands_for(target))
+                        .collect();
+                    resolve_at_depth(&images, &forwarded, depth + 1)
+                };
+                let preferred = p.preferred_reexport(name, sym.name);
+                preferred
+                    .and_then(forward)
+                    .or_else(|| p.resolve(sym))
+                    .or_else(|| {
+                        // Ordinarily an umbrella's own symbols precede its
+                        // re-exports. Only a declared fallback reverses that order.
+                        p.reexports(name)
                             .iter()
-                            .copied()
-                            .filter(|q| q.stands_for(target))
-                            .collect();
-                        resolve_at_depth(&images, &forwarded, depth + 1)
+                            .filter(|target| Some(target.as_str()) != preferred)
+                            .find_map(|target| forward(target))
                     })
-                })
             })
         }
         // Everything else - flat lookup, weak lookup, an ordinal we could not
