@@ -5,7 +5,7 @@ on:
     branches:
       - qa/macos-reference-994bbdf9
     paths:
-      - .github/workflows/macos-product-8f7a37a9.yml
+      - .github/workflows/macos-product-b1029787.yml
 
 permissions:
   contents: read
@@ -15,7 +15,8 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 65
     env:
-      PRODUCT_SHA: 8f7a37a9a627ef27399a22cfec20c19e20a9e99f
+      PRODUCT_SHA: b1029787709ade656059498359348baf5a3e91fa
+      CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
       HOMEBREW_NO_AUTO_UPDATE: '1'
@@ -46,7 +47,7 @@ jobs:
           unset ROSEMARY_NO_FOREIGN
 
           results="$RUNNER_TEMP/product-checks"
-          printf 'test\tresult\n' > "$results/results.tsv"
+          printf 'label\ttest\tresult\n' > "$results/results.tsv"
           run_test() {
             local label="$1" test_name="$2"
             shift 2
@@ -56,11 +57,11 @@ jobs:
                grep -qx 'running 1 test' "$log" &&
                grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log" &&
                ! grep -Eqi '(^|[[:space:]])skipping(: native| [[:alnum:]_:]+:)' "$log"; then
-              printf '%s\t1 passed\n' "$test_name" >> "$results/results.tsv"
+              printf '%s\t%s\t1 passed\n' "$label" "$test_name" >> "$results/results.tsv"
               echo '::endgroup::'
               return 0
             fi
-            printf '%s\tfailed or did not run\n' "$test_name" >> "$results/results.tsv"
+            printf '%s\t%s\tfailed or did not run\n' "$label" "$test_name" >> "$results/results.tsv"
             echo '::endgroup::'
             return 1
           }
@@ -70,13 +71,26 @@ jobs:
           run_test encoder-disabled compression::host::tests::no_foreign_mode_never_uses_an_apple_encoder --release -p videotoolbox --lib || status=1
           run_test encoder-abi shims::coremedia::tests::disabled_host_encoder_returns_before_lookup_or_argument_reads -p rosemary --lib || status=1
           run_test cfdata-retain foreign::tests::retain_count_is_forwarded_to_host_corefoundation_for_a_mutable_object -p corefoundation --lib || status=1
-          run_test guest-tlv-exit thread_local_terminators_run_in_darwin_s_order -p rosemary --test tlv || status=1
+          run_test exit-owner exit::tests::process_exit_serializes_competitors_and_allows_owner_reentry -p darwin --lib || status=1
+          run_test exit-fork exit::tests::process_exit_replaces_the_inherited_owner_in_a_fork_child -p darwin --lib || status=1
+
+          echo '::group::Link the Intel macOS command-line driver'
+          if cargo +1.99.0 build --locked -p rosemary --bin rosemary 2>&1 | tee "$results/cli-link.log" &&
+             test -x target/debug/rosemary &&
+             file target/debug/rosemary | tee "$results/cli-format.txt" | grep -Eq 'Mach-O 64-bit executable x86_64'; then
+            echo '::endgroup::'
+            run_test guest-tlv-exit thread_local_terminators_run_in_darwin_s_order -p rosemary --test tlv || status=1
+          else
+            printf 'guest-tlv-exit\tthread_local_terminators_run_in_darwin_s_order\tCLI did not link\n' >> "$results/results.tsv"
+            echo '::endgroup::'
+            status=1
+          fi
           cat "$results/results.tsv"
           exit "$status"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: macos-product-8f7a37a9
+          name: macos-product-b1029787
           path: ${{ runner.temp }}/product-checks
           if-no-files-found: error
           retention-days: 7

@@ -1,0 +1,52 @@
+name: Upstream CLI link control on Intel macOS
+
+on:
+  push:
+    branches:
+      - qa/macos-reference-994bbdf9
+    paths:
+      - .github/workflows/macos-cli-baseline-653b2a77.yml
+
+permissions:
+  contents: read
+
+jobs:
+  baseline:
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    env:
+      BASELINE_SHA: 653b2a777eb4aea2a0a844e95de9463b1d850e33
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.BASELINE_SHA }}
+          persist-credentials: false
+      - name: Record the baseline CLI link result
+        shell: bash
+        run: |
+          set -euo pipefail
+          results="$RUNNER_TEMP/cli-baseline"
+          mkdir -p "$results"
+          {
+            git rev-parse HEAD
+            uname -m
+            sw_vers
+          } | tee "$results/host.txt"
+          test "$(git rev-parse HEAD)" = "$BASELINE_SHA"
+          test "$(uname -m)" = x86_64
+          brew install sdl3 pkgconf
+          rustup toolchain install 1.99.0 --profile minimal
+          rustc +1.99.0 --version | tee -a "$results/host.txt"
+          status=0
+          cargo +1.99.0 test --locked -p rosemary --test tlv thread_local_terminators_run_in_darwin_s_order -- --exact --nocapture 2>&1 | tee "$results/guest-tlv-exit.log" || status=$?
+          printf 'exit_status\t%s\n' "$status" | tee "$results/result.tsv"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: macos-cli-baseline-653b2a77
+          path: ${{ runner.temp }}/cli-baseline
+          if-no-files-found: error
+          retention-days: 7
