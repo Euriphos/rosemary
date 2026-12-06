@@ -430,6 +430,11 @@ pub unsafe extern "C" fn CMVideoFormatDescriptionCreate(
     if out.is_null() {
         return INVALID_PARAMETER;
     }
+    // SAFETY: the caller supplies the result slot. Failures publish no description.
+    unsafe { out.write(std::ptr::null()) };
+    if codec == 0 {
+        return INVALID_PARAMETER;
+    }
     let copy = match extensions.is_null() {
         true => std::ptr::null(),
         // SAFETY: the caller's obligation.
@@ -895,6 +900,45 @@ mod tests {
             assert_eq!(value(copy), value(extensions));
             corefoundation::api::CFRelease(extensions);
             corefoundation::api::CFRelease(d);
+        }
+    }
+
+    #[test]
+    fn generic_video_create_clears_the_result_on_failure_but_accepts_signed_dimensions() {
+        let unrelated = create_described(VP09, std::ptr::null()).unwrap();
+        let invalid_extensions = dictionary(vec![(key("Description"), unrelated)]);
+        for (codec, extensions) in [(0, std::ptr::null()), (VP09, invalid_extensions)] {
+            let mut out = std::ptr::dangling();
+            // SAFETY: local result slot and an owned extension dictionary or null.
+            let status = unsafe {
+                CMVideoFormatDescriptionCreate(std::ptr::null(), codec, 1, 1, extensions, &mut out)
+            };
+            assert_eq!(status, INVALID_PARAMETER);
+            assert!(out.is_null());
+        }
+        let mut out = std::ptr::null();
+        // Unlike a compression session, a format description stores metadata without validating dimensions.
+        unsafe {
+            assert_eq!(
+                CMVideoFormatDescriptionCreate(
+                    std::ptr::null(),
+                    VP09,
+                    0,
+                    -1,
+                    std::ptr::null(),
+                    &mut out
+                ),
+                SUCCESS
+            );
+            assert_eq!(
+                CMVideoFormatDescriptionGetDimensions(out),
+                Dimensions {
+                    width: 0,
+                    height: -1
+                }
+            );
+            corefoundation::api::CFRelease(out);
+            corefoundation::api::CFRelease(invalid_extensions);
         }
     }
 
