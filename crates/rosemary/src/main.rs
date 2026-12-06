@@ -97,17 +97,14 @@ fn run(
     desktop_cli::configure();
 
     match startup::run(exec) {
-        // `exit` rather than returning the status. Returning goes back through
-        // Rust's start-up shim, which tears this thread's TLS down *before*
-        // calling `exit` - and the guest's `atexit` handlers run from inside
-        // `exit` and re-enter the JIT. Compiling a region needs live
-        // thread-locals (Cranelift's among them), so a handler whose code had
-        // not yet been translated would panic instead of running.
-        Ok(status) => std::process::exit(status),
+        // Guest exit handlers can re-enter the JIT. Run them, and retire host
+        // video, before returning through Rust or entering libc would destroy
+        // this thread's host TLS. Startup already finalized the guest's TLS.
+        Ok(status) => darwin::exit::exit_process(status),
         // A stop is a diagnostic, not a crash.
         Err(e) => {
             eprintln!("rosemary: {path}: {e}");
-            ExitCode::FAILURE
+            rosemary::tls::darwin_exit(1)
         }
     }
 }

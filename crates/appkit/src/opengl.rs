@@ -946,9 +946,8 @@ struct RetiredDrawable {
 static RETIRED_DRAWABLES: std::sync::Mutex<Vec<RetiredDrawable>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Called before remapping a parent or child SDL window. Hold the old native
-/// family until GL render threads acknowledge the drawable transition.
-pub(crate) fn protect_remade_family(root: sdl3::Window) {
+/// Hold a native window family until GL render threads relinquish the drawables.
+pub(crate) fn protect_family_for_teardown(root: sdl3::Window) {
     let family = sdl3::video::window_family(root);
     let keys: std::collections::HashSet<usize> = family.iter().map(|w| *w as usize).collect();
     #[cfg(test)]
@@ -962,7 +961,7 @@ pub(crate) fn protect_remade_family(root: sdl3::Window) {
             continue;
         }
         let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        if sdl3::video::vulkan::hold_window_until(root, done.clone()) {
+        if sdl3::video::vulkan::hold_window_for_teardown(root, done.clone()) {
             retired.push(RetiredDrawable {
                 thread,
                 window,
@@ -1161,6 +1160,13 @@ fn unbind_here() {
     if sdl3::video::gl_make_current(std::ptr::null_mut(), std::ptr::null_mut()) {
         bound.retain(|(thread, _, _)| *thread != me);
         release_retired_drawables(me, None);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn unbind_for_video_shutdown() {
+    if !sdl3::video::gl_current_context().is_null() {
+        unbind_here();
     }
 }
 
