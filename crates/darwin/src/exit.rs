@@ -9,7 +9,6 @@
 
 use std::ffi::{c_int, c_void};
 use std::ops::Range;
-#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, Once, OnceLock};
 
@@ -30,7 +29,6 @@ struct Entry {
 /// Last registered last; run from the end.
 static ENTRIES: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 static GUEST_THREAD_CLEANUP: OnceLock<fn()> = OnceLock::new();
-#[cfg(target_os = "linux")]
 static EXIT_OWNER: AtomicU64 = AtomicU64::new(0);
 
 enum HostCleanup {
@@ -126,11 +124,12 @@ fn cleanup_host() -> bool {
     false
 }
 
-#[cfg(target_os = "linux")]
 fn claim_process_exit() {
-    // SAFETY: both calls identify this process and thread without arguments.
+    // SAFETY: getpid identifies this host process.
     let process = unsafe { libc::getpid() } as u64;
-    let caller = (process << 32) | unsafe { libc::gettid() } as u32 as u64;
+    // The host thread key is already 32 bits. Include the PID because a
+    // forked child can inherit the same thread key in a different process.
+    let caller = (process << 32) | u64::from(crate::pthread::id());
     loop {
         let owner = EXIT_OWNER.load(Ordering::Acquire);
         if owner == caller {
@@ -138,6 +137,8 @@ fn claim_process_exit() {
         }
         if owner >> 32 == process {
             // A competing caller cannot finalize libraries the owner uses.
+            #[cfg(test)]
+            tests::COMPETITOR_PARKING.store(true, Ordering::Release);
             std::thread::park();
         } else if EXIT_OWNER
             .compare_exchange(owner, caller, Ordering::AcqRel, Ordering::Acquire)
@@ -150,7 +151,6 @@ fn claim_process_exit() {
 
 /// Complete a normal guest exit.
 pub fn exit_process(status: c_int) -> ! {
-    #[cfg(target_os = "linux")]
     claim_process_exit();
     if let Some(cleanup) = GUEST_THREAD_CLEANUP.get() {
         cleanup();
@@ -210,7 +210,9 @@ fn host_finalize_ranges(ranges: &[Range<u64>]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::process::{Command, Output, Stdio};
+    use std::sync::atomic::{AtomicBool, AtomicU32};
+    use std::time::{Duration, Instant};
 
     static RAN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
@@ -262,5 +264,147 @@ mod tests {
         finalize(image.start);
         assert_eq!(ran(&image), [image.start]);
         finalize(image.start + 3);
+    }
+
+    const EXIT_TEST_CHILD: &str = "ROSEMARY_PROCESS_EXIT_TEST_CHILD";
+    static TEST_OWNER: AtomicU32 = AtomicU32::new(0);
+    static OWNER_TLS_RAN: AtomicBool = AtomicBool::new(false);
+    static START_COMPETITOR: AtomicBool = AtomicBool::new(false);
+    pub(super) static COMPETITOR_PARKING: AtomicBool = AtomicBool::new(false);
+
+    fn run_exit_test(test: &str) -> Output {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("exit::tests::{test}"), "--nocapture"])
+            .env(EXIT_TEST_CHILD, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let output = child.wait_with_output().unwrap();
+                panic!(
+                    "{test} did not exit: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child.wait_with_output().unwrap()
+    }
+
+    fn exit_test_line(line: &[u8]) {
+        // SAFETY: the test process inherits stderr, and line remains readable.
+        unsafe { libc::write(libc::STDERR_FILENO, line.as_ptr().cast(), line.len()) };
+    }
+
+    fn test_guest_thread_cleanup() {
+        if crate::pthread::id() != TEST_OWNER.load(Ordering::Acquire) {
+            // SAFETY: report if the competitor ever reaches guest TLS.
+            unsafe { libc::_exit(81) }
+        }
+        if !OWNER_TLS_RAN.swap(true, Ordering::AcqRel) {
+            exit_test_line(b"owner TLS\n");
+        }
+    }
+
+    unsafe extern "C" fn recursive_exit_handler(_arg: *mut c_void) {
+        exit_test_line(b"owner handler\n");
+        START_COMPETITOR.store(true, Ordering::Release);
+        let end = Instant::now() + Duration::from_secs(2);
+        while !COMPETITOR_PARKING.load(Ordering::Acquire) {
+            if Instant::now() >= end {
+                // SAFETY: this test process failed to reach the exit gate.
+                unsafe { libc::_exit(82) }
+            }
+            std::thread::yield_now();
+        }
+        exit_process(23);
+    }
+
+    unsafe extern "C" fn older_exit_handler(_arg: *mut c_void) {
+        exit_test_line(b"older handler\n");
+    }
+
+    #[test]
+    fn process_exit_serializes_competitors_and_allows_owner_reentry() {
+        if std::env::var_os(EXIT_TEST_CHILD).is_some() {
+            TEST_OWNER.store(crate::pthread::id(), Ordering::Release);
+            set_guest_thread_cleanup(test_guest_thread_cleanup);
+            register(older_exit_handler, std::ptr::null_mut(), 0, 0);
+            register(recursive_exit_handler, std::ptr::null_mut(), 0, 0);
+            std::thread::spawn(|| {
+                while !START_COMPETITOR.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                exit_process(22);
+            });
+            exit_process(21);
+        }
+        let output = run_exit_test("process_exit_serializes_competitors_and_allows_owner_reentry");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(23), "{stderr}");
+        assert_eq!(stderr, "owner TLS\nowner handler\nolder handler\n");
+    }
+
+    #[test]
+    fn process_exit_replaces_the_inherited_owner_in_a_fork_child() {
+        if std::env::var_os(EXIT_TEST_CHILD).is_some() {
+            claim_process_exit();
+            let inherited = EXIT_OWNER.load(Ordering::Acquire);
+            // The child tests only the lock-free claim and exits directly.
+            // SAFETY: neither child path runs guest or host finalizers.
+            let child = unsafe { libc::fork() };
+            if child == 0 {
+                claim_process_exit();
+                let child_owner = EXIT_OWNER.load(Ordering::Acquire);
+                // SAFETY: getpid identifies this child.
+                let child_process = unsafe { libc::getpid() } as u64;
+                let claimed = child_owner != inherited && child_owner >> 32 == child_process;
+                // SAFETY: ends the fork child without any finalizers.
+                unsafe { libc::_exit(if claimed { 24 } else { 83 }) }
+            }
+            assert!(child > 0, "fork: {}", std::io::Error::last_os_error());
+            let mut status = 0;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                // SAFETY: child is ours and status is writable.
+                let waited = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
+                if waited == child {
+                    break;
+                }
+                if waited < 0 {
+                    let err = std::io::Error::last_os_error();
+                    assert_eq!(
+                        err.kind(),
+                        std::io::ErrorKind::Interrupted,
+                        "waitpid: {err}"
+                    );
+                }
+                if Instant::now() >= deadline {
+                    // SAFETY: this test owns the child that has yet to exit.
+                    unsafe {
+                        libc::kill(child, libc::SIGKILL);
+                        libc::waitpid(child, &mut status, 0);
+                    }
+                    panic!("fork child could not claim process exit");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(libc::WIFEXITED(status));
+            assert_eq!(libc::WEXITSTATUS(status), 24);
+            assert_eq!(EXIT_OWNER.load(Ordering::Acquire), inherited);
+            // SAFETY: ends the subprocess running the fork control.
+            unsafe { libc::_exit(24) }
+        }
+        let output = run_exit_test("process_exit_replaces_the_inherited_owner_in_a_fork_child");
+        assert_eq!(
+            output.status.code(),
+            Some(24),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
