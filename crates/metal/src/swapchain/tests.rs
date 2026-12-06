@@ -1,5 +1,20 @@
 use super::*;
 
+#[cfg(not(target_os = "macos"))]
+fn test_opaque_metal_placement(id: usize, frame: DirectFrame) -> ScenePlacement {
+    ScenePlacement {
+        opacity_groups: Vec::new(),
+        id,
+        frame,
+        opacity: 1.0,
+        opaque: true,
+        clip: None,
+        rounded: Vec::new(),
+        occluded: Some(Vec::new()),
+        native: None,
+    }
+}
+
 #[test]
 #[cfg(not(target_os = "macos"))]
 fn many_sibling_nested_opacity_groups_plan_with_indexed_membership() {
