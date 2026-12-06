@@ -230,7 +230,9 @@ pub struct Observer {
     info: usize,
     valid: AtomicBool,
     _handler: OwnedBlock,
-    _context: Option<Arc<dyn Send + Sync>>,
+    // An NSRunLoop ordered perform can observe an active mode, but does not
+    // keep the mode runnable by itself.
+    ordered_context: Option<Arc<dyn Send + Sync>>,
 }
 
 // SAFETY: as [`Source`].
@@ -453,12 +455,17 @@ impl RunLoop {
 
     pub fn add_timer(&self, timer: &Arc<Timer>, mode: &str) {
         self.note_common(mode, |common| {
-            if !common.timers.iter().any(|t| Arc::ptr_eq(t, timer)) {
+            if timer.is_valid() && !common.timers.iter().any(|t| Arc::ptr_eq(t, timer)) {
                 common.timers.push(Arc::clone(timer));
             }
         });
         for name in self.names(mode) {
             let mut modes = self.modes.lock().unwrap_or_else(|e| e.into_inner());
+            // A common-mode promotion can hold an old snapshot while a
+            // cancellation invalidates and removes this timer.
+            if !timer.is_valid() {
+                break;
+            }
             let entry = modes.entry(name).or_default();
             if !entry.timers.iter().any(|t| Arc::ptr_eq(t, timer)) {
                 entry.timers.push(Arc::clone(timer));
@@ -481,12 +488,15 @@ impl RunLoop {
 
     pub fn add_observer(&self, observer: &Arc<Observer>, mode: &str) {
         self.note_common(mode, |common| {
-            if !common.observers.iter().any(|o| Arc::ptr_eq(o, observer)) {
+            if observer.is_valid() && !common.observers.iter().any(|o| Arc::ptr_eq(o, observer)) {
                 common.observers.push(Arc::clone(observer));
             }
         });
         for name in self.names(mode) {
             let mut modes = self.modes.lock().unwrap_or_else(|e| e.into_inner());
+            if !observer.is_valid() {
+                break;
+            }
             let entry = modes.entry(name).or_default();
             if !entry.observers.iter().any(|o| Arc::ptr_eq(o, observer)) {
                 entry.observers.push(Arc::clone(observer));
@@ -605,6 +615,20 @@ impl RunLoop {
         })
     }
 
+    /// NSRunLoop's preflight: timers, sources, eligible blocks, and the main
+    /// dispatch queue can keep a mode running. Observers alone cannot.
+    pub fn can_run_foundation_mode(&self, mode: &str) -> bool {
+        !self.is_empty(mode) || self.services_main_queue(mode) || self.has_queued_blocks(mode)
+    }
+
+    fn has_queued_blocks(&self, mode: &str) -> bool {
+        self.blocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(modes, _)| modes.iter().any(|name| name == mode))
+    }
+
     /// Whether `mode` holds an observer that is still valid.
     ///
     /// Asked by [`RunLoop::is_empty`]: a mode with nothing but an observer in it is
@@ -614,9 +638,11 @@ impl RunLoop {
     fn has_observer(&self, mode: &str) -> bool {
         let modes = self.modes.lock().unwrap_or_else(|e| e.into_inner());
         self.names(mode).iter().any(|name| {
-            modes
-                .get(name)
-                .is_some_and(|m| m.observers.iter().any(|o| o.is_valid()))
+            modes.get(name).is_some_and(|m| {
+                m.observers
+                    .iter()
+                    .any(|o| o.is_valid() && o.ordered_context.is_none())
+            })
         })
     }
 
@@ -671,7 +697,11 @@ impl RunLoop {
                 self.observe(mode, activity::EXIT);
                 return result::STOPPED;
             }
-            if !services_main_queue && self.is_empty(mode) && !self.has_observer(mode) {
+            if !services_main_queue
+                && self.is_empty(mode)
+                && !self.has_queued_blocks(mode)
+                && !self.has_observer(mode)
+            {
                 self.observe(mode, activity::EXIT);
                 return result::FINISHED;
             }
@@ -721,6 +751,17 @@ impl RunLoop {
             // observer that signals a source from here is why the sleep may end up
             // being no sleep at all.
             self.observe(mode, activity::BEFORE_WAITING);
+            // A one-shot timer or observer may have removed the last item in
+            // this mode. Do not sleep until the (possibly distant) deadline
+            // when the mode has nothing left to wait for.
+            if !services_main_queue
+                && self.is_empty(mode)
+                && !self.has_queued_blocks(mode)
+                && !self.has_observer(mode)
+            {
+                self.observe(mode, activity::EXIT);
+                return result::FINISHED;
+            }
             self.waiting.store(true, Ordering::Release);
             self.wait_until(wait_until);
             self.waiting.store(false, Ordering::Release);
@@ -797,7 +838,7 @@ pub fn new_observer_owning(
 
 /// Keep a framework-owned callback context alive through the observer's last
 /// delivery, including a delivery whose loop already took a snapshot.
-pub fn new_observer_with_context<T: Send + Sync + 'static>(
+pub fn new_ordered_observer<T: Send + Sync + 'static>(
     activities: u32,
     order: isize,
     callback: ObserverCallback,
@@ -831,7 +872,7 @@ fn build_observer(
         info,
         valid: AtomicBool::new(true),
         _handler: handler,
-        _context: context,
+        ordered_context: context,
     });
     note(Arc::as_ptr(&observer));
     observer
@@ -917,6 +958,12 @@ fn forget<T>(reference: &T) {
 }
 
 impl Drop for Observer {
+    fn drop(&mut self) {
+        forget(self);
+    }
+}
+
+impl Drop for Source {
     fn drop(&mut self) {
         forget(self);
     }
@@ -1068,6 +1115,48 @@ fn fresh() -> Arc<RunLoop> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn a_mode_returns_finished_after_its_last_timer_fires_without_a_pending_wakeup() {
+        let loop_ = RunLoop::new();
+        let timer = new_timer(Duration::ZERO, None, None, 0);
+        loop_.add_timer(&timer, "TimerOnly");
+        // Model another turn having already consumed the registration wake.
+        *loop_.waker.0.lock().unwrap() = false;
+        assert_eq!(
+            loop_.run_in_mode("TimerOnly", 0.05, false),
+            result::FINISHED,
+        );
+    }
+
+    #[test]
+    fn a_stale_common_mode_snapshot_cannot_reattach_invalidated_items() {
+        let loop_ = RunLoop::new();
+        let timer = new_timer(Duration::ZERO, None, None, 0);
+        let observer = new_observer(activity::BEFORE_TIMERS, false, 0, None, 0);
+        loop_.add_timer(&timer, COMMON_MODES);
+        loop_.add_observer(&observer, COMMON_MODES);
+        let (old_timer, old_observer) = {
+            let mut common = loop_.common.lock().unwrap();
+            // Same order as add_common_mode: publish the name and retain a
+            // snapshot before leaving the common-mode lock.
+            common.names.push("Tracking".into());
+            (
+                Arc::clone(&common.items.timers[0]),
+                Arc::clone(&common.items.observers[0]),
+            )
+        };
+        timer.invalidate();
+        observer.invalidate();
+        loop_.remove_timer(&timer, COMMON_MODES);
+        loop_.remove_observer(&observer, COMMON_MODES);
+        loop_.add_timer(&old_timer, "Tracking");
+        loop_.add_observer(&old_observer, "Tracking");
+        drop(old_timer);
+        drop(old_observer);
+        assert_eq!(Arc::strong_count(&timer), 1);
+        assert_eq!(Arc::strong_count(&observer), 1);
+    }
 
     /// A counter and a pair of callbacks, per test.
     ///
