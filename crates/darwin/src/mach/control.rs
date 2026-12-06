@@ -246,15 +246,20 @@ fn perform(op: Op) -> Done {
         Op::SetAttributes {
             name,
             flavor,
-            mut info,
+            info,
             count,
-        } => result(space::mach_port_set_attributes(
-            space::TASK_SELF,
-            name,
-            flavor,
-            info.as_mut_ptr().cast(),
-            count,
-        )),
+        } => {
+            // SAFETY: the decoded attribute words are in this request.
+            result(unsafe {
+                space::mach_port_set_attributes(
+                    space::TASK_SELF,
+                    name,
+                    flavor,
+                    info.as_ptr().cast(),
+                    count,
+                )
+            })
+        }
         Op::Extract { name, disposition } => {
             let known = matches!(
                 disposition,

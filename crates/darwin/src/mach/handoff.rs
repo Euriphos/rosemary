@@ -229,11 +229,15 @@ mod tests {
     #[test]
     fn keeps_a_moved_port_until_its_message_is_received() {
         let destination = Receiver::bind().expect("bind");
-        let port = Receiver::bind().expect("bind");
+        let mut port = Receiver::bind().expect("bind");
         let address = port.address();
-        let moved = port.into_parts();
+        let moved = port.take_parts().expect("package the receive right");
         let token = Token::new().expect("token");
-        send(destination.address(), b"right", &[moved.fd, token.far()]).expect("send");
+        let fds: Vec<_> = std::iter::once(moved.fd)
+            .chain(moved.queue.iter().copied())
+            .chain(std::iter::once(token.far()))
+            .collect();
+        send(destination.address(), b"right", &fds).expect("send");
         hold(token, vec![moved]);
 
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -253,11 +257,15 @@ mod tests {
     #[test]
     fn releases_a_moved_port_whose_message_is_discarded() {
         let destination = Receiver::bind().expect("bind");
-        let port = Receiver::bind().expect("bind");
+        let mut port = Receiver::bind().expect("bind");
         let address = port.address();
-        let moved = port.into_parts();
+        let moved = port.take_parts().expect("package the receive right");
         let token = Token::new().expect("token");
-        send(destination.address(), b"right", &[moved.fd, token.far()]).expect("send");
+        let fds: Vec<_> = std::iter::once(moved.fd)
+            .chain(moved.queue.iter().copied())
+            .chain(std::iter::once(token.far()))
+            .collect();
+        send(destination.address(), b"right", &fds).expect("send");
         hold(token, vec![moved]);
 
         drop(destination);
@@ -281,11 +289,16 @@ mod tests {
     #[test]
     fn a_moved_port_still_receives_after_the_host_collects() {
         let destination = Receiver::bind().expect("bind");
-        let port = Receiver::bind().expect("bind");
+        let mut port = Receiver::bind().expect("bind");
         let address = port.address();
-        let moved = port.into_parts();
+        let moved = port.take_parts().expect("package the receive right");
         let token = Token::new().expect("token");
-        send(destination.address(), b"right", &[moved.fd, token.far()]).expect("send");
+        let fds: Vec<_> = std::iter::once(moved.fd)
+            .chain(moved.queue.iter().copied())
+            .chain(std::iter::once(token.far()))
+            .collect();
+        send(destination.address(), b"right", &fds).expect("send");
+        let queue_count = moved.queue.len();
         match NEEDED {
             true => hold(token, vec![moved]),
             false => moved.close(),
@@ -297,9 +310,13 @@ mod tests {
             .expect("receive")
             .expect("a message");
         let fd = message.take_fd(0).expect("the moved port");
+        let queue = (0..queue_count)
+            .map(|index| message.take_fd(index + 1).expect("receive queue descriptor"))
+            .collect();
+        // SAFETY: the descriptors just taken, for the socket bound to `address`.
+        let adopted = unsafe { Receiver::adopt(fd, -1, Vec::new(), true, address, queue) }
+            .expect("adopt receive right");
         drop(message);
-        // SAFETY: the descriptor just taken, for the socket bound to `address`.
-        let adopted = unsafe { Receiver::adopt(fd, -1, Vec::new(), true, address) };
         send(address, b"after", &[]).expect("send");
         let arrived = adopted.receive(1000).expect("receive").expect("a message");
         assert_eq!(arrived.bytes, b"after");
