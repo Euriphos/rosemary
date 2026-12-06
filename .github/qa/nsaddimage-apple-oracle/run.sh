@@ -18,3 +18,8 @@ clang -dynamiclib "$src/companion.c" -install_name "$middle" -Wl,-reexport_libra
 clang -dynamiclib "$src/consumer.c" -install_name "$root" "$middle" -o "$root"
 clang -Wno-deprecated-declarations "$src/nested.c" -o "$dir/nested"
 "$dir/nested" "$root" "$middle" "$lib" "$alias"
+
+clang -Wno-deprecated-declarations "$src/lifetime.c" -o "$dir/lifetime"
+for mode in none root middle leaf; do
+    "$dir/lifetime" "$mode" "$root" "$middle" "$lib"
+done
