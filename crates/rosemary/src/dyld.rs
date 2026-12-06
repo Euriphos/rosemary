@@ -5292,7 +5292,7 @@ mod tests {
         static CLEANUP_ORDER: AtomicUsize = AtomicUsize::new(0);
         unsafe extern "C" fn record_cleanup(arg: *mut libc::c_void) {
             CLEANUP_ORDER
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prior| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |prior| {
                     Some(10 * prior + arg as usize)
                 })
                 .unwrap();
@@ -5301,13 +5301,13 @@ mod tests {
         // simply the process-global reverse registration order.
         darwin::exit::register(
             record_cleanup,
-            1_usize as *mut _,
+            std::ptr::without_provenance_mut(1),
             failed.handle,
             failed.handle,
         );
         darwin::exit::register(
             record_cleanup,
-            2_usize as *mut _,
+            std::ptr::without_provenance_mut(2),
             dependency.handle,
             dependency.handle,
         );
