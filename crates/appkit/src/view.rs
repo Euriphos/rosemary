@@ -3148,6 +3148,70 @@ unsafe extern "C" fn subviews(receiver: Id, _sel: Sel) -> Id {
     view.subviews
 }
 
+type SubviewComparator = unsafe extern "C" fn(Id, Id, *mut c_void) -> isize;
+
+unsafe extern "C" fn sort_subviews(
+    receiver: Id,
+    _sel: Sel,
+    compare: Option<SubviewComparator>,
+    context: *mut c_void,
+) {
+    let Some(compare) = compare else {
+        return;
+    };
+    let list = view_of(receiver).subviews;
+    // SAFETY: the stored list, if present, is this view's mutable array.
+    let Some(list_contents) = (unsafe { corefoundation::collections::array(list.cast()) }) else {
+        return;
+    };
+    if list_contents.values.len() < 2 {
+        return;
+    }
+    let before = list_contents.values.clone();
+    let scratch = corefoundation::collections::new_array(
+        &before,
+        corefoundation::callbacks::Policy::from_type_callbacks(),
+        true,
+    );
+    // The scratch array retains its members across calls into the application;
+    // comparators can read the original subviews without seeing an intermediate
+    // order. The original list is retained in case the hierarchy changes.
+    objc::arc::retain(receiver);
+    objc::arc::retain(list);
+    unsafe {
+        let sort: unsafe extern "C" fn(Id, Sel, SubviewComparator, *mut c_void) =
+            std::mem::transmute(objc::msg::entry());
+        darwin::call_as_darwin!(sort(
+            scratch.cast_mut(),
+            objc::sel::get("sortUsingFunction:context:"),
+            compare,
+            context,
+        ));
+    }
+    let changed = unsafe {
+        let sorted = corefoundation::collections::array(scratch).expect("scratch array");
+        let list_contents = corefoundation::collections::array(list.cast()).expect("subview array");
+        if view_of(receiver).subviews == list
+            && list_contents.values == before
+            && sorted.values != before
+        {
+            // Same retained members, different order. Do not send reparenting
+            // hooks, and do not overwrite a hierarchy a callback has changed.
+            list_contents.values.clone_from(&sorted.values);
+            true
+        } else {
+            false
+        }
+    };
+    if changed {
+        crate::backing::needs_display_in_tree(receiver, 0);
+        notify_metal_scene(receiver);
+    }
+    unsafe { corefoundation::api::CFRelease(scratch) };
+    objc::arc::release(list);
+    objc::arc::release(receiver);
+}
+
 /// Send `selector`, taking one object, to `view` and every view under it.
 fn tell_tree(view: Id, selector: &str, argument: Id) {
     if !is_view(view) {
@@ -3805,6 +3869,7 @@ pub(crate) fn install() {
         "nextResponder" => next_responder, c"@16@0:8";
         "setNextResponder:" => set_next_responder, c"v24@0:8@16";
         "setSubviews:" => set_subviews, c"v24@0:8@16";
+        "sortSubviewsUsingFunction:context:" => sort_subviews, c"v32@0:8^?16^v24";
         "subviews" => subviews, c"@16@0:8";
         "hitTest:" => hit_test_method, c"@32@0:8{CGPoint=dd}16";
         "addSubview:" => add_subview, c"v24@0:8@16";
@@ -3912,6 +3977,72 @@ pub(crate) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subview_sort_is_stable_and_uses_a_signed_full_width_callback() {
+        struct Context {
+            cookie: u64,
+            parent: Id,
+            original: [Id; 4],
+            calls: usize,
+        }
+
+        unsafe extern "C" fn compare(left: Id, right: Id, raw: *mut c_void) -> isize {
+            let context = unsafe { &mut *raw.cast::<Context>() };
+            assert_eq!(context.cookie, 0x1234_5678_9abc_def0);
+            assert_eq!(subviews_of(context.parent), context.original);
+            context.calls += 1;
+            let key = |object| {
+                context
+                    .original
+                    .iter()
+                    .position(|&id| id == object)
+                    .unwrap()
+                    & 1
+            };
+            match key(right).cmp(&key(left)) {
+                std::cmp::Ordering::Less => -(1isize << 40),
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1isize << 40,
+            }
+        }
+
+        crate::bootstrap();
+        let parent = view(NSRect::default());
+        let original = std::array::from_fn(|_| view(NSRect::default()));
+        for object in original {
+            unsafe { add_subview(parent, objc::sel::get("addSubview:"), object) };
+        }
+        let mut context = Context {
+            cookie: 0x1234_5678_9abc_def0,
+            parent,
+            original,
+            calls: 0,
+        };
+        let sort: unsafe extern "C" fn(Id, Sel, SubviewComparator, *mut c_void) =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        unsafe {
+            darwin::call_as_darwin!(sort(
+                parent,
+                objc::sel::get("sortSubviewsUsingFunction:context:"),
+                compare,
+                (&raw mut context).cast(),
+            ));
+        }
+        assert!(context.calls > 0);
+        assert_eq!(
+            subviews_of(parent),
+            [original[1], original[3], original[0], original[2]]
+        );
+        for object in original {
+            assert_eq!(
+                unsafe { superview(object, objc::sel::get("superview")) },
+                parent
+            );
+            objc::arc::release(object);
+        }
+        objc::arc::release(parent);
+    }
 
     /// AppKit unit fixtures have no Vulkan worker. Model a completed GPU
     /// commit explicitly; publication alone must not grant admission.

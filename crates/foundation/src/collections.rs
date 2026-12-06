@@ -541,20 +541,20 @@ unsafe extern "C" fn remove_last_object(receiver: Id, sel: Sel) {
     }
 }
 
-/// An `NSComparisonResult (*)(id, id, void *)`, called directly: a native
-/// image's function is this process's code, as `qsort`'s comparator is.
+/// An `NSComparisonResult (*)(id, id, void *)`. The bridge installs a typed
+/// thunk for an emulated caller before passing it to this implementation.
 type Comparator = unsafe extern "C" fn(Id, Id, *mut std::ffi::c_void) -> isize;
 
 /// `values` ordered by `compare`, stably, as Apple's merge sort is.
 fn sort_by_function(values: &mut [CFTypeRef], compare: Comparator, context: *mut std::ffi::c_void) {
     // SAFETY: the guest's comparator, given two of the array's objects.
-    values.sort_by(
-        |a, b| match unsafe { compare(*a as Id, *b as Id, context) } {
+    values.sort_by(|a, b| {
+        match unsafe { darwin::call_as_darwin!(compare(*a as Id, *b as Id, context)) } {
             ..0 => std::cmp::Ordering::Less,
             0 => std::cmp::Ordering::Equal,
             _ => std::cmp::Ordering::Greater,
-        },
-    );
+        }
+    });
 }
 
 unsafe extern "C" fn sorted_array_using_function(

@@ -1007,6 +1007,7 @@ fn call_runtime(
         classes: entry.classes,
         class_return: entry.class_return,
         callbacks: entry.callbacks,
+        comparison_function: false,
         blocks: entry.blocks,
         objects: &[],
         object_return: false,
@@ -1061,6 +1062,32 @@ fn packed(members: &[T]) -> Aggregate {
     }
 }
 
+/// Only these selectors give a function-pointer argument the specific
+/// NSComparisonResult(id, id, void *) ABI; `^?` alone cannot describe it.
+fn takes_comparison_function(sel: u64, signature: &encoding::Signature) -> bool {
+    static SELECTORS: std::sync::OnceLock<[u64; 3]> = std::sync::OnceLock::new();
+    signature.arity() == 4
+        && signature.shapes[3..]
+            .iter()
+            .all(|shape| shape.scalar() == Some(T::Pointer))
+        && !signature.blocks.contains(&2)
+        && !signature.objects.contains(&2)
+        && !signature.classes.contains(&2)
+        && SELECTORS
+            .get_or_init(|| {
+                [
+                    c"sortSubviewsUsingFunction:context:",
+                    c"sortUsingFunction:context:",
+                    c"sortedArrayUsingFunction:context:",
+                ]
+                .map(|name| {
+                    // SAFETY: static, NUL-terminated selector names.
+                    unsafe { host::sel_registerName(name.as_ptr()) as u64 }
+                })
+            })
+            .contains(&sel)
+}
+
 /// Class pointers, translated by parameter index.
 struct Classes<'a> {
     vm: &'a Vm,
@@ -1069,6 +1096,7 @@ struct Classes<'a> {
     /// See [`Runtime::callbacks`]. Empty for a message send, where the `IMP` on
     /// the far side is the host's own and nothing of the guest's is installed.
     callbacks: &'a [u8],
+    comparison_function: bool,
     /// Parameter indices holding a block, from the method's own encoding.
     blocks: &'a [u8],
     /// Parameter indices holding a plain `id`, from the method's own encoding.
@@ -1084,6 +1112,14 @@ impl Convert for Classes<'_> {
     fn argument(&self, symbol: &str, index: usize, raw: u64) -> Result<u64> {
         if self.callbacks.contains(&(index as u8)) {
             return crate::abi::Callbacks::substitute(self.vm, symbol, raw);
+        }
+        if self.comparison_function && index == 2 {
+            let signature = crate::thunk::ThunkSignature::new(
+                vec![Shape::Scalar(T::Pointer); 3],
+                Some(Shape::Scalar(T::SignedDoubleword)),
+            )
+            .expect("NSComparisonResult (id, id, void *)");
+            return crate::abi::Callbacks::substitute_typed(self.vm, symbol, raw, signature);
         }
         if self.blocks.contains(&(index as u8)) {
             // A block is edited where it lies and travels unchanged, which is
@@ -1295,6 +1331,7 @@ fn send(
         classes: &signature.classes,
         class_return: signature.class_return,
         callbacks: &[],
+        comparison_function: takes_comparison_function(sel, signature),
         blocks: &signature.blocks,
         objects: &signature.objects,
         object_return: signature.object_return,
