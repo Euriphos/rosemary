@@ -5,8 +5,13 @@ use std::sync::{Arc, RwLock};
 use super::kern::*;
 use super::wire::{self, Address, Receiver};
 
+mod construction;
 mod limits;
-pub use limits::mach_port_set_attributes;
+pub(crate) use construction::PortOptions;
+pub use construction::{
+    mach_port_construct, mach_port_destruct, mach_port_get_context, mach_port_set_context,
+};
+pub use limits::{mach_port_get_attributes, mach_port_set_attributes};
 
 /// `mach_port_name_t`, and the two values that are not names.
 pub type Name = u32;
@@ -55,11 +60,18 @@ const FIRST_DYNAMIC: Name = 0x1003;
 const UREFS_MAX: u32 = u16::MAX as u32;
 const MACH_PORT_QLIMIT_MAX: u32 = 1024;
 
+#[derive(Clone, Copy)]
+struct ReceiveGuard {
+    strict: bool,
+    immovable: bool,
+}
+
 /// A receive name may hold send references to the same port too.
 pub struct ReceiveRight {
     receiver: Arc<Receiver>,
     send_refs: u32,
     claim: Option<OwnedFd>,
+    guard: Option<ReceiveGuard>,
 }
 
 impl ReceiveRight {
@@ -68,6 +80,7 @@ impl ReceiveRight {
             receiver: Arc::new(receiver),
             send_refs: 0,
             claim: None,
+            guard: None,
         }
     }
 }
@@ -118,6 +131,18 @@ pub enum Right {
 }
 
 impl Right {
+    fn send_refs(&self) -> u32 {
+        match self {
+            Right::Receive(port) => port.send_refs,
+            Right::Send { refs, .. }
+            | Right::Task { refs, .. }
+            | Right::Thread { refs, .. }
+            | Right::Memory { refs, .. } => *refs,
+            Right::Special => UREFS_MAX,
+            _ => 0,
+        }
+    }
+
     fn type_bits(&self) -> u32 {
         match self {
             Right::Receive(port) => {
@@ -137,7 +162,9 @@ impl Right {
             // it as a send right because that is what the task and host ports
             // are on a real system.
             Right::Semaphore(_) | Right::Special => type_of(RIGHT_SEND),
-            Right::Task { .. } | Right::Thread { .. } | Right::Memory { .. } => type_of(RIGHT_SEND),
+            Right::Task { .. }
+            | Right::Thread { .. }
+            | Right::Memory { .. } => type_of(RIGHT_SEND),
         }
     }
 }
@@ -146,6 +173,7 @@ struct Space {
     names: HashMap<Name, Right>,
     next: Name,
     transferring: HashMap<Name, (Address, usize)>,
+    moving: HashMap<Name, u32>,
 }
 
 impl Space {
@@ -156,6 +184,7 @@ impl Space {
             if name != MACH_PORT_DEAD
                 && !self.names.contains_key(&name)
                 && !self.transferring.contains_key(&name)
+                && !self.moving.contains_key(&name)
             {
                 return name;
             }
@@ -178,6 +207,7 @@ fn space() -> &'static RwLock<Space> {
             names,
             next: FIRST_DYNAMIC,
             transferring: HashMap::new(),
+            moving: HashMap::new(),
         })
     })
 }
@@ -246,6 +276,56 @@ pub fn with_right<R>(name: Name, f: impl FnOnce(&Right) -> R) -> Option<R> {
     guard.names.get(&name).map(f)
 }
 
+pub(crate) fn has_send_ref(name: Name) -> bool {
+    with_right(name, |right| right.send_refs() != 0).unwrap_or(false)
+}
+
+/// A reference promised to one outgoing message until it commits or fails.
+pub(crate) struct MoveReservation(Name);
+
+impl MoveReservation {
+    pub fn commit(mut self) {
+        let name = std::mem::replace(&mut self.0, MACH_PORT_NULL);
+        with(|space| {
+            unreserve_move(space, name);
+            release(space, name);
+        });
+    }
+}
+
+impl Drop for MoveReservation {
+    fn drop(&mut self) {
+        if self.0 != MACH_PORT_NULL {
+            with(|space| unreserve_move(space, self.0));
+        }
+    }
+}
+
+fn unreserve_move(space: &mut Space, name: Name) {
+    let reserved = space.moving.get_mut(&name).expect("reserved send right");
+    *reserved -= 1;
+    if *reserved == 0 {
+        space.moving.remove(&name);
+    }
+}
+
+pub(crate) fn reserve_move(name: Name, once: bool) -> Result<MoveReservation, i32> {
+    with(|space| {
+        let held = space.names.get(&name).ok_or(MACH_SEND_INVALID_RIGHT)?;
+        let available = if once {
+            u32::from(matches!(held, Right::SendOnce { .. }))
+        } else {
+            held.send_refs()
+        };
+        let reserved = space.moving.get(&name).copied().unwrap_or(0);
+        if reserved >= available {
+            return Err(MACH_SEND_INVALID_RIGHT);
+        }
+        space.moving.insert(name, reserved + 1);
+        Ok(MoveReservation(name))
+    })
+}
+
 /// The members of a port set, or `None` if `name` is not one.
 pub fn members(name: Name) -> Option<Vec<Name>> {
     let guard = space().read().unwrap_or_else(|e| e.into_inner());
@@ -278,6 +358,7 @@ pub fn move_receive(name: Name) -> Result<Receiver, i32> {
 
 pub(crate) struct ReceiveTransfer {
     name: Name,
+    guard: Option<ReceiveGuard>,
     memberships: Vec<Name>,
 }
 
@@ -313,8 +394,12 @@ fn transfer_receive<T>(
     finish: impl FnOnce(&mut Receiver) -> Result<T, i32>,
 ) -> Result<(T, Receiver, ReceiveTransfer), i32> {
     with(|space| {
-        if !matches!(space.names.get(&name), Some(Right::Receive(_))) {
-            return Err(MACH_SEND_INVALID_RIGHT);
+        match space.names.get(&name) {
+            Some(Right::Receive(port)) if port.guard.is_some_and(|guard| guard.immovable) => {
+                return Err(MACH_SEND_INVALID_RIGHT);
+            }
+            Some(Right::Receive(_)) => {}
+            _ => return Err(MACH_SEND_INVALID_RIGHT),
         }
         let Some(Right::Receive(port)) = space.names.remove(&name) else {
             unreachable!()
@@ -323,6 +408,7 @@ fn transfer_receive<T>(
             receiver,
             send_refs,
             claim,
+            guard,
         } = port;
         match receiver.transfer() {
             Ok(mut moved) => {
@@ -336,6 +422,7 @@ fn transfer_receive<T>(
                                 receiver: Arc::new(moved),
                                 send_refs,
                                 claim,
+                                guard,
                             }),
                         );
                         return Err(error);
@@ -361,7 +448,15 @@ fn transfer_receive<T>(
                     }
                 }
                 space.transferring.entry(name).or_insert((address, 0)).1 += 1;
-                Ok((result, moved, ReceiveTransfer { name, memberships }))
+                Ok((
+                    result,
+                    moved,
+                    ReceiveTransfer {
+                        name,
+                        guard,
+                        memberships,
+                    },
+                ))
             }
             Err(_) => {
                 space.names.insert(
@@ -370,6 +465,7 @@ fn transfer_receive<T>(
                         receiver,
                         send_refs,
                         claim,
+                        guard,
                     }),
                 );
                 Err(MACH_SEND_INVALID_RIGHT)
@@ -655,6 +751,7 @@ pub(crate) fn restore_receive(transfer: ReceiveTransfer, port: Receiver) {
     with(|space| {
         let name = transfer.name;
         let mut receive = ReceiveRight::new(port);
+        receive.guard = transfer.guard;
         match space.names.remove(&name) {
             Some(Right::Send {
                 address,
@@ -725,13 +822,26 @@ fn release(space: &mut Space, name: Name) -> i32 {
 
 /// Remove `name` and everything behind it, whatever kind of right it is.
 pub fn destroy(name: Name) -> i32 {
-    let retired = with(|space| match space.names.remove(&name) {
-        Some(Right::Receive(port)) => {
-            remove_from_sets(space, name);
-            Ok(Some(port.receiver))
+    destroy_right(name, false)
+}
+
+fn destroy_right(name: Name, check_guard: bool) -> i32 {
+    let retired = with(|space| {
+        if check_guard
+            && let Some(Right::Receive(port)) = space.names.get(&name)
+            && port.guard.is_some()
+            && port.receiver.context() != 0
+        {
+            return Err(KERN_INVALID_RIGHT);
         }
-        Some(_) => Ok(None),
-        None => Err(KERN_INVALID_NAME),
+        match space.names.remove(&name) {
+            Some(Right::Receive(port)) => {
+                remove_from_sets(space, name);
+                Ok(Some(port.receiver))
+            }
+            Some(_) => Ok(None),
+            None => Err(KERN_INVALID_NAME),
+        }
     });
     match retired {
         Ok(Some(receiver)) => {
@@ -820,7 +930,7 @@ pub extern "C" fn mach_port_destroy(task: Name, name: Name) -> i32 {
     if matches!(name, MACH_PORT_NULL | MACH_PORT_DEAD) {
         return KERN_SUCCESS;
     }
-    destroy(name)
+    destroy_right(name, true)
 }
 
 /// `kern_return_t mach_port_mod_refs(ipc_space_t, mach_port_name_t,
@@ -861,10 +971,11 @@ pub extern "C" fn mach_port_mod_refs(task: Name, name: Name, right: u32, delta: 
                 }
                 RIGHT_RECEIVE => match delta {
                     0 => KERN_SUCCESS,
-                    -1 => {
+                    -1 if port.guard.is_none() => {
                         retired = remove_receive(space, name);
                         KERN_SUCCESS
                     }
+                    -1 => KERN_INVALID_RIGHT,
                     _ => KERN_INVALID_VALUE,
                 },
                 _ => KERN_INVALID_RIGHT,
@@ -1077,7 +1188,10 @@ pub extern "C" fn mach_port_insert_right(
         if name == right && disposition == MOVE_SEND_ONCE {
             return KERN_SUCCESS;
         }
-        if space.transferring.contains_key(&name) || space.names.contains_key(&name) {
+        if space.transferring.contains_key(&name)
+            || space.moving.contains_key(&name)
+            || space.names.contains_key(&name)
+        {
             return KERN_NAME_EXISTS;
         }
         if disposition == MOVE_SEND_ONCE {
