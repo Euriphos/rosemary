@@ -527,7 +527,7 @@ impl Receiver {
         })
     }
 
-    pub fn take_parts(&mut self) -> io::Result<Vec<c_int>> {
+    pub fn take_parts(&mut self, retain_rollback: bool) -> io::Result<Vec<c_int>> {
         debug_assert!(self.owns.load(Ordering::Acquire));
         let mut parts = vec![self.listener, self.owner];
         let accepted = self.accepted.get_mut().unwrap_or_else(|e| e.into_inner());
@@ -542,13 +542,43 @@ impl Receiver {
             }
             // The pair distinguishes the bundle from the single held connection.
             parts.extend([package.into_raw_fd(), sender.into_raw_fd()]);
-            accepted.clear();
+            // The sender's private queue keeps its accepted prefix until
+            // success, so a failed send does not need recvmsg to recover it.
+            if !retain_rollback {
+                accepted.clear();
+            }
         } else if let Some(first) = accepted.pop_front() {
             parts.push(first.into_raw_fd());
         }
         self.owner = -1;
         self.listener = -1;
         Ok(parts)
+    }
+
+    /// Reattach our own detached descriptors. Bundled accepted connections
+    /// stayed in the private queue; only the temporary pair is discarded.
+    pub fn restore_local_parts(&mut self, parts: Vec<c_int>) {
+        debug_assert!(self.owner < 0 && self.listener < 0);
+        let accepted = self.accepted.get_mut().unwrap_or_else(|e| e.into_inner());
+        match parts.as_slice() {
+            [_, _] => debug_assert!(accepted.is_empty()),
+            [_, _, head] => {
+                debug_assert!(accepted.is_empty());
+                // SAFETY: the single head was detached from this queue.
+                accepted.push_back(unsafe { OwnedFd::from_raw_fd(*head) });
+            }
+            [_, _, package, sender] => {
+                debug_assert!(accepted.len() > 1);
+                // SAFETY: the temporary bundle belongs to the unsent move.
+                unsafe {
+                    libc::close(*package);
+                    libc::close(*sender);
+                }
+            }
+            _ => unreachable!("locally prepared receive queue"),
+        }
+        self.listener = parts[0];
+        self.owner = parts[1];
     }
 
     pub fn transfer(&self) -> io::Result<Self> {

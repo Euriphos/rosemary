@@ -508,15 +508,15 @@ impl Drop for ReceiveTransfer {
 
 pub(crate) fn take_receive_for_message(
     name: Name,
-) -> Result<(Address, wire::Moved, ReceiveTransfer), i32> {
+) -> Result<(Address, wire::Moved, Receiver, ReceiveTransfer), i32> {
     transfer_receive(name, |receiver| {
         let address = receiver.address();
         receiver
-            .take_parts()
+            .take_parts_for_rollback()
             .map(|parts| (address, parts))
             .map_err(|_| MACH_SEND_NO_BUFFER)
     })
-    .map(|((address, parts), _receiver, transfer)| (address, parts, transfer))
+    .map(|((address, parts), receiver, transfer)| (address, parts, receiver, transfer))
 }
 
 /// Keep the name and port-set membership valid if packaging fails.

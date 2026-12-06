@@ -938,11 +938,11 @@ impl Receiver {
         Ok(receiver)
     }
 
-    /// Restore a detached transport and its receive-side state after a failed send.
+    /// Reconstruct an incoming transport and its receive-side state.
     ///
     /// # Safety
     /// The caller owns all the descriptors as in `adopt`.
-    pub(super) unsafe fn restore(
+    unsafe fn restore(
         fd: c_int,
         senders: c_int,
         claims: Vec<c_int>,
@@ -1197,15 +1197,24 @@ impl Receiver {
 
     /// Release the transport to the caller after packaging any peeked prefix.
     pub fn take_parts(&mut self) -> std::io::Result<Moved> {
+        self.detach_parts(false)
+    }
+
+    /// Prepare a local message move without discarding the rollback state.
+    pub(super) fn take_parts_for_rollback(&mut self) -> std::io::Result<Moved> {
+        self.detach_parts(true)
+    }
+
+    fn detach_parts(&mut self, retain_rollback: bool) -> std::io::Result<Moved> {
         debug_assert!(self.active.load(Ordering::Acquire));
         #[cfg(target_os = "linux")]
         let queue = self
             .queue
             .as_mut()
             .expect("live receive queue")
-            .take_parts()?;
+            .take_parts(retain_rollback)?;
         #[cfg(not(target_os = "linux"))]
-        let queue = self.pack_portable_queue()?;
+        let queue = self.pack_portable_queue(retain_rollback)?;
         let taken = match self.senders >= 0 {
             true => super::senders::untrack(self.address),
             false => None,
@@ -1220,8 +1229,46 @@ impl Receiver {
         })
     }
 
+    /// Restore a locally prepared move using its original private receiver.
+    /// No cancellation, queue state or received descriptor needs recreating.
+    pub(super) fn restore_local_parts(mut self, moved: Moved) -> Self {
+        debug_assert!(!self.active.load(Ordering::Acquire));
+        debug_assert_eq!(self.fd, -1);
+        debug_assert_eq!(self.senders, -1);
+        let Moved {
+            fd,
+            senders,
+            claims,
+            complete,
+            queue,
+        } = moved;
+        #[cfg(target_os = "linux")]
+        self.queue
+            .as_mut()
+            .expect("prepared receive queue")
+            .restore_local_parts(queue);
+        #[cfg(not(target_os = "linux"))]
+        for descriptor in queue {
+            // SAFETY: the original held prefix is still ours; only its
+            // temporary unsent package needs to be released.
+            unsafe { libc::close(descriptor) };
+        }
+        self.fd = fd;
+        self.senders = senders;
+        if senders >= 0 {
+            super::senders::track(self.address, senders, complete, claims);
+        } else {
+            for claim in claims {
+                // SAFETY: claims detached from the original receiver.
+                unsafe { libc::close(claim) };
+            }
+        }
+        self.active.store(true, Ordering::Release);
+        self
+    }
+
     #[cfg(not(target_os = "linux"))]
-    fn pack_portable_queue(&mut self) -> std::io::Result<Vec<c_int>> {
+    fn pack_portable_queue(&mut self, retain_rollback: bool) -> std::io::Result<Vec<c_int>> {
         let held = self.held.get_mut().unwrap_or_else(|e| e.into_inner());
         let sequence = *self.sequence.get_mut();
         let context = *self.context.get_mut();
@@ -1239,7 +1286,9 @@ impl Receiver {
             stored.extend_from_slice(&packet.bytes);
             send_packet(sender.as_raw_fd(), None, &stored, &packet.fds)?;
         }
-        held.clear();
+        if !retain_rollback {
+            held.clear();
+        }
         Ok(vec![package.into_raw_fd()])
     }
 

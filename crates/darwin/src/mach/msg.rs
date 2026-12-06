@@ -323,6 +323,7 @@ enum Pending {
     Receive {
         transfer: space::ReceiveTransfer,
         moved: wire::Moved,
+        rollback: Receiver,
         address: u64,
     },
     Memory {
@@ -356,25 +357,10 @@ impl Pending {
             Pending::Receive {
                 transfer,
                 moved,
-                address,
+                rollback,
+                ..
             } => {
-                // SAFETY: the descriptors taken out of the space above, never
-                // handed to anything else.
-                if let Ok(receiver) = unsafe {
-                    Receiver::restore(
-                        moved.fd,
-                        moved.senders,
-                        moved.claims,
-                        moved.complete,
-                        address,
-                        moved.queue,
-                        Some(Arc::clone(&transfer.state.provenance)),
-                    )
-                } {
-                    space::restore_receive(transfer, receiver);
-                } else {
-                    transfer.state.complete(false);
-                }
+                space::restore_receive(transfer, rollback.restore_local_parts(moved));
             }
         }
     }
@@ -467,7 +453,7 @@ fn export(name: Name, disposition: u32) -> Result<(Reference, Option<Pending>), 
     }
     match disposition {
         MOVE_RECEIVE => {
-            let (address, moved, transfer) = space::take_receive_for_message(name)?;
+            let (address, moved, rollback, transfer) = space::take_receive_for_message(name)?;
             Ok((
                 Reference {
                     kind: refkind::RECEIVE,
@@ -483,6 +469,7 @@ fn export(name: Name, disposition: u32) -> Result<(Reference, Option<Pending>), 
                 Some(Pending::Receive {
                     transfer,
                     moved,
+                    rollback,
                     address,
                 }),
             ))
@@ -2140,6 +2127,72 @@ mod tests {
             )
         };
         name
+    }
+
+    #[test]
+    fn a_prepared_receive_move_restores_its_peeked_queue_with_no_free_descriptors() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        const CHILD: &str = "ROSEMARY_RECEIVE_ROLLBACK_RLIMIT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "mach::msg::tests::a_prepared_receive_move_restores_its_peeked_queue_with_no_free_descriptors", "--nocapture"])
+                .env(CHILD, "1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let source = allocate_receive();
+        let context = 0x1234;
+        assert_eq!(
+            space::mach_port_set_context(space::TASK_SELF, source, context),
+            KERN_SUCCESS
+        );
+        for id in [123, 456] {
+            let mut sent = message(0, source, MACH_PORT_NULL, id, b"retained");
+            assert_eq!(
+                unsafe { mach_msg_send(sent.as_mut_ptr().cast()) },
+                MACH_MSG_SUCCESS
+            );
+        }
+        let owner = space::receiver(source).unwrap();
+        assert!(owner.peek(1).unwrap().is_some());
+        let fd = std::fs::File::open("/dev/null").unwrap();
+        let (_, held) = export(source, MOVE_RECEIVE).unwrap();
+        let held = held.expect("move prepared");
+        let Pending::Receive { rollback, .. } = &held else {
+            unreachable!()
+        };
+        let cancellation = rollback.cancellation_fd();
+        assert!(space::receiver(source).is_none());
+        let mut limit: libc::rlimit = unsafe { core::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        limit.rlim_cur = limit.rlim_cur.min(128);
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        let mut fillers = Vec::new();
+        loop {
+            let copied = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+            if copied < 0 {
+                assert_eq!(crate::errno::get(), libc::EMFILE);
+                break;
+            }
+            fillers.push(unsafe { OwnedFd::from_raw_fd(copied) });
+        }
+        assert!(!fillers.is_empty());
+        held.restore();
+        let restored =
+            space::receiver(source).expect("receive name restored even at the descriptor limit");
+        assert_eq!(restored.cancellation_fd(), cancellation);
+        assert_eq!(restored.context(), context);
+        drop(fillers);
+        assert!(owner.receive(0).is_err(), "old receive owner stays revoked");
+        for id in [123, 456] {
+            let received = take(source, 1000).expect("retained queued message");
+            assert_eq!(word(&received, 20), id);
+            assert_eq!(&received[HEADER..HEADER + 8], b"retained");
+        }
+        space::destroy(source);
     }
 
     #[cfg(target_os = "macos")]
