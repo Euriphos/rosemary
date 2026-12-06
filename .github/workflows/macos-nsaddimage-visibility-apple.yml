@@ -1,0 +1,41 @@
+name: Native Apple NSAddImage local dependency visibility
+on:
+  push:
+    branches:
+      - qa/macos-nsaddimage-visibility-20261206
+    paths:
+      - .github/workflows/macos-nsaddimage-visibility-apple.yml
+      - .github/qa/nsaddimage-visibility-apple/**
+permissions:
+  contents: read
+jobs:
+  apple-oracle:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Record native Apple visibility and ordinary two-level lookup
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/nsaddimage-visibility-apple"
+          mkdir -p "$out"
+          {
+            git rev-parse HEAD
+            uname -m
+            sw_vers
+            clang --version
+            printf 'runner=%s os=%s arch=%s image=%s version=%s\n' "$RUNNER_NAME" "$RUNNER_OS" "$RUNNER_ARCH" "${ImageOS:-}" "${ImageVersion:-}"
+            printf 'workflow_run=%s attempt=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          } | tee "$out/host.txt"
+          test "$(uname -m)" = x86_64
+          bash .github/qa/nsaddimage-visibility-apple/run.sh 2>&1 | tee "$out/native.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: macos-nsaddimage-visibility-apple
+          path: ${{ runner.temp }}/nsaddimage-visibility-apple
+          if-no-files-found: error
+          retention-days: 7
