@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 #[cfg(not(target_os = "linux"))]
 use std::collections::VecDeque;
 use std::ffi::c_int;
@@ -32,6 +32,8 @@ pub struct Datagram {
     pub sequence: u32,
     /// Set only by the local receive right, never by decoding a remote claim.
     pub(super) local_notification: bool,
+    // Receiver-owned state for any locally moved rights. Never deserialized.
+    local_receive_rights: LocalReceiveRights,
 }
 
 impl Drop for Datagram {
@@ -54,6 +56,7 @@ impl Datagram {
             peer: self.peer,
             sequence: self.sequence,
             local_notification: self.local_notification,
+            local_receive_rights: self.local_receive_rights.clone(),
         };
         for &fd in &self.fds {
             // SAFETY: F_DUPFD_CLOEXEC creates a new descriptor owned by copy.
@@ -64,6 +67,17 @@ impl Datagram {
             copy.fds.push(new);
         }
         Ok(copy)
+    }
+
+    pub(super) fn take_local_receive_state(
+        &mut self,
+        index: usize,
+    ) -> Option<Arc<LocalProvenance>> {
+        let at = self
+            .local_receive_rights
+            .iter()
+            .position(|(fd, _)| *fd == index)?;
+        Some(self.local_receive_rights.swap_remove(at).1)
     }
 
     /// Take the descriptor at `index`, leaving nothing behind for [`Drop`].
@@ -212,6 +226,16 @@ pub struct Moved {
     pub claims: Vec<c_int>,
     pub complete: bool,
     pub queue: Vec<c_int>,
+    // The local rollback path owns this state even after detaching descriptors.
+    pub(super) local_provenance: Arc<LocalProvenance>,
+}
+
+impl Moved {
+    pub(super) fn pending_local_provenance(&self) -> Option<Arc<LocalProvenance>> {
+        self.local_provenance
+            .has_pending()
+            .then(|| Arc::clone(&self.local_provenance))
+    }
 }
 
 /// A persistent wakeup for every thread waiting through an old Mach owner or
@@ -324,18 +348,26 @@ impl Moved {
     }
 }
 
-/// Local notification provenance is owned by the receive right, not by its
-/// datagram. A random per-delivery nonce distinguishes two otherwise identical
-/// messages; authenticated identity is never reconstructed from the nonce alone.
-/// The entire registered packet must match. Entries survive a peek, not a
-/// consume or a failed send, and are not serialized when a right leaves this
-/// process.
-struct LocalNotifications {
+/// Provenance is owned by a local receive right, not by a datagram. A receipt
+/// refers to the complete packet (with an unpredictable correlation value).
+/// For a genuine notification it attests kernel origin. For a carried receive
+/// right it also keeps that right's local receipts alive while it is in flight.
+/// Neither kind of receipt is serialized; a remote recipient cannot adopt one.
+pub(super) struct LocalProvenance {
     owner_pid: i32,
-    pending: Mutex<HashSet<Vec<u8>>>,
+    pending: Mutex<HashMap<Vec<u8>, LocalReceipt>>,
 }
 
-impl Default for LocalNotifications {
+/// Each entry is identified by the carried receive right's descriptor index.
+pub(super) type LocalReceiveRights = Vec<(usize, Arc<LocalProvenance>)>;
+
+#[derive(Clone)]
+enum LocalReceipt {
+    Notification,
+    ReceiveRights(LocalReceiveRights),
+}
+
+impl Default for LocalProvenance {
     fn default() -> Self {
         Self {
             owner_pid: crate::process::host_self(),
@@ -347,18 +379,21 @@ impl Default for LocalNotifications {
 const LOCAL_NOTIFICATION_MAGIC: &[u8; 8] = b"RSNOTF01";
 const LOCAL_NOTIFICATION_TAIL: usize = 24;
 
-impl LocalNotifications {
+impl LocalProvenance {
     fn belongs_to(&self, host_pid: i32) -> bool {
         self.owner_pid == host_pid
     }
 
-    fn register(&self, packet: &mut Vec<u8>) -> bool {
-        // A fork copies this Rust state, not the parent's notification authority.
-        // Check before locking: a vanished thread may have held the inherited
-        // mutex when the child was forked.
-        if !self.belongs_to(crate::process::host_self()) {
-            return false;
-        }
+    fn has_pending(&self) -> bool {
+        self.belongs_to(crate::process::host_self())
+            && !self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+    }
+
+    fn register_notification(&self, packet: &mut Vec<u8>) -> bool {
         let mut nonce = [0u8; 16];
         // Never use a predictable fallback for a provenance token.
         if getrandom::fill(&mut nonce).is_err() {
@@ -366,53 +401,57 @@ impl LocalNotifications {
         }
         packet.extend_from_slice(LOCAL_NOTIFICATION_MAGIC);
         packet.extend_from_slice(&nonce);
-        let inserted = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(packet.clone());
+        let inserted = self.register(packet, LocalReceipt::Notification);
         if !inserted {
             packet.truncate(packet.len() - LOCAL_NOTIFICATION_TAIL);
         }
         inserted
     }
 
-    fn cancel(&self, packet: &[u8]) {
+    fn register(&self, packet: &[u8], receipt: LocalReceipt) -> bool {
+        // A fork copies Rust state but not its authority. Check before locking:
+        // a vanished thread may have held an inherited mutex.
         if !self.belongs_to(crate::process::host_self()) {
-            return;
-        }
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(packet);
-    }
-
-    fn is_candidate(packet: &[u8]) -> bool {
-        packet
-            .get(packet.len().saturating_sub(LOCAL_NOTIFICATION_TAIL)..)
-            .is_some_and(|tail| tail.starts_with(LOCAL_NOTIFICATION_MAGIC))
-    }
-
-    fn matches(&self, packet: &[u8], retain: bool) -> bool {
-        if !Self::is_candidate(packet) || !self.belongs_to(crate::process::host_self()) {
             return false;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        match pending.entry(packet.to_vec()) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(receipt);
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
+        }
+    }
+
+    fn cancel(&self, packet: &[u8]) {
+        if self.belongs_to(crate::process::host_self()) {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(packet);
+        }
+    }
+
+    fn receipt(&self, packet: &[u8], retain: bool) -> Option<LocalReceipt> {
+        if !self.belongs_to(crate::process::host_self()) {
+            return None;
+        }
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if retain {
-            pending.contains(packet)
+            pending.get(packet).cloned()
         } else {
             pending.remove(packet)
         }
     }
 
     fn clear(&self) {
-        if !self.belongs_to(crate::process::host_self()) {
-            return;
+        if self.belongs_to(crate::process::host_self()) {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
         }
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
     }
 }
 
@@ -425,7 +464,7 @@ pub struct Receiver {
     address: Address,
     active: AtomicBool,
     cancellation: Cancellation,
-    local_notifications: Arc<LocalNotifications>,
+    local_provenance: Arc<LocalProvenance>,
     #[cfg(target_os = "linux")]
     queue: Option<queue::Receiver>,
     #[cfg(not(target_os = "linux"))]
@@ -559,7 +598,7 @@ impl Receiver {
                 address,
                 active: AtomicBool::new(true),
                 cancellation,
-                local_notifications: Arc::default(),
+                local_provenance: Arc::default(),
                 #[cfg(target_os = "linux")]
                 queue: Some(queue),
                 #[cfg(not(target_os = "linux"))]
@@ -592,17 +631,27 @@ impl Receiver {
     /// `fd` is an owned descriptor for the socket bound to `address`, and
     /// `senders` and `claims` are owned descriptors for its listener (or `-1`)
     /// and the claims on it.
-    pub unsafe fn adopt(
+    pub(super) unsafe fn adopt(
         fd: c_int,
         senders: c_int,
         claims: Vec<c_int>,
         complete: bool,
         address: Address,
         queue_parts: Vec<c_int>,
+        local_provenance: Option<Arc<LocalProvenance>>,
     ) -> std::io::Result<Self> {
         // SAFETY: ownership of each transport descriptor transfers to restore.
-        let receiver =
-            unsafe { Self::restore(fd, senders, claims, complete, address, queue_parts) }?;
+        let receiver = unsafe {
+            Self::restore(
+                fd,
+                senders,
+                claims,
+                complete,
+                address,
+                queue_parts,
+                local_provenance,
+            )
+        }?;
         receiver.reset_receive_state();
         Ok(receiver)
     }
@@ -611,13 +660,14 @@ impl Receiver {
     ///
     /// # Safety
     /// The caller owns all the descriptors as in `adopt`.
-    pub unsafe fn restore(
+    pub(super) unsafe fn restore(
         fd: c_int,
         senders: c_int,
         claims: Vec<c_int>,
         complete: bool,
         address: Address,
         queue_parts: Vec<c_int>,
+        local_provenance: Option<Arc<LocalProvenance>>,
     ) -> std::io::Result<Self> {
         let cancellation = match Cancellation::new() {
             Ok(cancellation) => cancellation,
@@ -671,7 +721,9 @@ impl Receiver {
             address,
             active: AtomicBool::new(true),
             cancellation,
-            local_notifications: Arc::default(),
+            local_provenance: local_provenance
+                .filter(|state| state.belongs_to(crate::process::host_self()))
+                .unwrap_or_default(),
             #[cfg(target_os = "linux")]
             queue: Some(queue),
             #[cfg(not(target_os = "linux"))]
@@ -687,21 +739,43 @@ impl Receiver {
     /// receive right is still in this process. Without a registration the
     /// ordinary notification body is still delivered.
     pub(super) fn send_local_notification(&self, mut packet: Vec<u8>) -> std::io::Result<()> {
-        let registered =
-            self.active.load(Ordering::Acquire) && self.local_notifications.register(&mut packet);
+        let registered = self.active.load(Ordering::Acquire)
+            && self.local_provenance.register_notification(&mut packet);
         let result = send_with_options(self.address, &packet, &[], Some(0), true);
         if registered && result.is_err() {
-            self.local_notifications.cancel(&packet);
+            self.local_provenance.cancel(&packet);
         }
         result
     }
 
-    fn attest_notification(&self, packet: &mut Datagram, retain: bool) {
-        if !LocalNotifications::is_candidate(&packet.bytes) {
-            return;
+    /// Attach a receipt to the exact outer message that carries local receive
+    /// rights. The sending runtime retains its own copy until send commits;
+    /// the receipt lives with the destination's queue until receive or discard.
+    pub(super) fn register_local_receive_rights(
+        &self,
+        packet: &[u8],
+        rights: LocalReceiveRights,
+    ) -> bool {
+        // A moved right is removed from the space before it can be carried;
+        // hence a local receipt cannot refer back to its own destination.
+        if !self.active.load(Ordering::Acquire)
+            || rights
+                .iter()
+                .any(|(_, state)| Arc::ptr_eq(state, &self.local_provenance))
+        {
+            return false;
         }
+        self.local_provenance
+            .register(packet, LocalReceipt::ReceiveRights(rights))
+    }
+
+    pub(super) fn cancel_local_receipt(&self, packet: &[u8]) {
+        self.local_provenance.cancel(packet);
+    }
+
+    fn attest_local_receipt(&self, packet: &mut Datagram, retain: bool) {
         // Linux also authenticates the originating process. Portable datagrams
-        // have only a stated PID; the local registered nonce is the proof.
+        // have only a stated PID; the exact local receipt is the proof.
         #[cfg(target_os = "linux")]
         if !packet
             .peer
@@ -709,7 +783,11 @@ impl Receiver {
         {
             return;
         }
-        packet.local_notification = self.local_notifications.matches(&packet.bytes, retain);
+        match self.local_provenance.receipt(&packet.bytes, retain) {
+            Some(LocalReceipt::Notification) => packet.local_notification = true,
+            Some(LocalReceipt::ReceiveRights(rights)) => packet.local_receive_rights = rights,
+            None => {}
+        }
     }
 
     pub fn address(&self) -> Address {
@@ -781,7 +859,7 @@ impl Receiver {
             address: self.address,
             active: AtomicBool::new(true),
             cancellation,
-            local_notifications: Arc::clone(&self.local_notifications),
+            local_provenance: Arc::clone(&self.local_provenance),
             #[cfg(target_os = "linux")]
             queue: Some(queue),
             #[cfg(not(target_os = "linux"))]
@@ -810,7 +888,7 @@ impl Receiver {
         if !self.active.swap(false, Ordering::AcqRel) {
             return;
         }
-        self.local_notifications.clear();
+        self.local_provenance.clear();
         #[cfg(target_os = "linux")]
         if let Some(queue) = &self.queue {
             queue.revoke();
@@ -874,13 +952,13 @@ impl Receiver {
             false => None,
         };
         self.active.store(false, Ordering::Release);
-        self.local_notifications.clear();
         Ok(Moved {
             fd: std::mem::replace(&mut self.fd, -1),
             senders: std::mem::replace(&mut self.senders, -1),
             complete: taken.as_ref().is_some_and(|t| t.complete),
             claims: taken.map(|t| t.claims).unwrap_or_default(),
             queue,
+            local_provenance: Arc::clone(&self.local_provenance),
         })
     }
 
@@ -954,7 +1032,7 @@ impl Receiver {
     pub fn peek(&self, sequence: u32) -> std::io::Result<Option<Datagram>> {
         self.peek_inner(sequence).map(|packet| {
             packet.map(|mut packet| {
-                self.attest_notification(&mut packet, true);
+                self.attest_local_receipt(&mut packet, true);
                 packet
             })
         })
@@ -1004,7 +1082,7 @@ impl Receiver {
         })
         .map(|packet| {
             packet.map(|mut packet| {
-                self.attest_notification(&mut packet, retained.get());
+                self.attest_local_receipt(&mut packet, retained.get());
                 packet
             })
         })
@@ -1575,6 +1653,7 @@ fn receive_from_with_flags(fd: c_int, extra_flags: c_int) -> std::io::Result<Opt
         peer,
         sequence: 0,
         local_notification: false,
+        local_receive_rights: Vec::new(),
     }))
 }
 
@@ -1656,27 +1735,52 @@ mod tests {
 
     #[test]
     fn local_notification_registration_lasts_through_peek_and_ends_on_consume_or_cancel() {
-        let local = LocalNotifications::default();
-        let other = LocalNotifications::default();
+        let local = LocalProvenance::default();
+        let other = LocalProvenance::default();
         // The registry is process-local even if fork copied its memory.
         assert!(local.belongs_to(crate::process::host_self()));
         assert!(!local.belongs_to(crate::process::host_self().wrapping_add(1)));
         let mut first = vec![1, 2, 3];
         let mut second = first.clone();
-        assert!(local.register(&mut first));
-        assert!(local.register(&mut second));
+        assert!(local.register_notification(&mut first));
+        assert!(local.register_notification(&mut second));
         assert_ne!(first, second);
-        assert!(!other.matches(&first, true));
-        assert!(local.matches(&first, true));
-        assert!(local.matches(&first, true));
-        assert!(local.matches(&first, false));
-        assert!(!local.matches(&first, true));
+        assert!(other.receipt(&first, true).is_none());
+        assert!(matches!(
+            local.receipt(&first, true),
+            Some(LocalReceipt::Notification)
+        ));
+        assert!(matches!(
+            local.receipt(&first, true),
+            Some(LocalReceipt::Notification)
+        ));
+        assert!(matches!(
+            local.receipt(&first, false),
+            Some(LocalReceipt::Notification)
+        ));
+        assert!(local.receipt(&first, true).is_none());
         local.cancel(&second);
-        assert!(!local.matches(&second, true));
+        assert!(local.receipt(&second, true).is_none());
         assert!(local.pending.lock().unwrap().is_empty());
-        assert!(local.register(&mut Vec::new()));
+        assert!(local.register_notification(&mut Vec::new()));
         local.clear();
         assert!(local.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn discarding_a_local_receive_receipt_releases_its_carried_state() {
+        let destination = LocalProvenance::default();
+        let carried = Arc::new(LocalProvenance::default());
+        let weak = Arc::downgrade(&carried);
+        // Synthetic local registry key only; no datagram is sent.
+        let packet = b"local move receipt";
+        assert!(destination.register(packet, LocalReceipt::ReceiveRights(vec![(0, carried)])));
+        let peeked = destination.receipt(packet, true);
+        assert!(weak.upgrade().is_some());
+        drop(peeked);
+        destination.clear();
+        assert!(weak.upgrade().is_none());
+        assert!(destination.receipt(packet, false).is_none());
     }
 
     #[test]
@@ -1835,8 +1939,9 @@ mod tests {
         let queue = (1..message.fds.len())
             .map(|i| message.take_fd(i).unwrap())
             .collect();
-        let adopted = unsafe { Receiver::adopt(carried, -1, Vec::new(), true, address, queue) }
-            .expect("adopt");
+        let adopted =
+            unsafe { Receiver::adopt(carried, -1, Vec::new(), true, address, queue, None) }
+                .expect("adopt");
         assert_eq!(adopted.address(), address);
 
         let in_transit = adopted

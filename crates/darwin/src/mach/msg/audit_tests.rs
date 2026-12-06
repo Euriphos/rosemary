@@ -243,10 +243,7 @@ fn a_snapshot_cannot_claim_a_different_kernel_sender_pid() {
     assert_eq!(space::mach_port_destroy(space::TASK_SELF, port), 0);
 }
 
-/// A genuine kernel no-senders notification gets the canonical local audit
-/// trailer, including after the initial LARGE receive has retained it.
-#[test]
-fn local_no_senders_notification_has_canonical_kernel_audit() {
+fn queued_local_no_senders() -> (Name, Name) {
     let monitored = port();
     let notify = port();
     assert_eq!(
@@ -281,13 +278,43 @@ fn local_no_senders_notification_has_canonical_kernel_audit() {
     };
     assert_eq!(status, MACH_RCV_TOO_LARGE);
     assert_eq!(word(&small, 4), (HEADER + 12) as u32);
-    let receiver = space::receiver(notify).unwrap();
-    assert!(receiver.ready());
-    assert!(receiver.ready());
-    drop(receiver);
-    let moved = space::insert_receive(space::move_receive(notify).unwrap());
+    (monitored, notify)
+}
+
+fn assert_local_kernel_notification(port: Name) {
+    // Inspect the real production trailer twice before consuming it.
+    for _ in 0..2 {
+        let mut sequence = 0;
+        let mut size = 0;
+        let mut id = 0;
+        let mut trailer = [0xa5; 52];
+        let mut count = trailer.len() as u32;
+        assert_eq!(
+            unsafe {
+                mach_port_peek(
+                    space::TASK_SELF,
+                    port,
+                    3 << 24,
+                    &mut sequence,
+                    &mut size,
+                    &mut id,
+                    trailer.as_mut_ptr(),
+                    &mut count,
+                )
+            },
+            KERN_SUCCESS
+        );
+        assert_eq!(id, space::NOTIFY_NO_SENDERS);
+        assert_eq!(size, (HEADER + 12) as u32);
+        assert_eq!(count, 52);
+        assert_eq!([word(&trailer, 12), word(&trailer, 16)], [0, 1]);
+        assert_eq!(
+            std::array::from_fn::<_, 8, _>(|i| word(&trailer, 20 + 4 * i)),
+            [0; 8]
+        );
+    }
     let mut output = [0xa5u8; 128];
-    assert_eq!(receive(moved, 3, &mut output, false), KERN_SUCCESS);
+    assert_eq!(receive(port, 3, &mut output, false), KERN_SUCCESS);
     assert_eq!(word(&output, 20), space::NOTIFY_NO_SENDERS as u32);
     let at = HEADER + 12;
     assert_eq!(word(&output, at + 4), 52);
@@ -296,6 +323,51 @@ fn local_no_senders_notification_has_canonical_kernel_audit() {
         std::array::from_fn::<_, 8, _>(|i| word(&output, at + 20 + 4 * i)),
         [0; 8]
     );
+}
+
+fn move_message(destination: Name, names: &[Name], timeout: bool) -> i32 {
+    let size = HEADER + BODY + names.len() * DESCRIPTOR;
+    let mut bytes = [BITS_COMPLEX | COPY_SEND, size as u32, destination, 0, 0, 41]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<u8>>();
+    bytes.extend_from_slice(&(names.len() as u32).to_le_bytes());
+    for name in names {
+        bytes.extend_from_slice(&name.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&[0, 0, MOVE_RECEIVE as u8, DESCRIPTOR_PORT]);
+    }
+    unsafe {
+        mach_msg(
+            bytes.as_mut_ptr().cast(),
+            SEND_MSG | if timeout { SEND_TIMEOUT } else { 0 },
+            size as u32,
+            0,
+            MACH_PORT_NULL,
+            0,
+            MACH_PORT_NULL,
+        )
+    }
+}
+
+fn take_moved_receive(destination: Name) -> Name {
+    let mut output = [0xa5u8; 128];
+    assert_eq!(receive(destination, 0, &mut output, false), KERN_SUCCESS);
+    assert_eq!(word(&output, HEADER), 1);
+    word(&output, HEADER + BODY)
+}
+
+/// A genuine kernel notification survives retained LARGE, readiness peeks,
+/// direct local move and production Mach port peeks.
+#[test]
+fn local_no_senders_notification_has_canonical_kernel_audit() {
+    let (monitored, notify) = queued_local_no_senders();
+    let receiver = space::receiver(notify).unwrap();
+    assert!(receiver.ready());
+    assert!(receiver.ready());
+    drop(receiver);
+    let moved = space::insert_receive(space::move_receive(notify).unwrap());
+    assert_local_kernel_notification(moved);
     assert_eq!(
         space::mach_port_destroy(space::TASK_SELF, monitored),
         KERN_SUCCESS
@@ -308,6 +380,75 @@ fn local_no_senders_notification_has_canonical_kernel_audit() {
         space::mach_port_destroy(space::TASK_SELF, moved),
         KERN_SUCCESS
     );
+}
+
+/// A valid first MOVE_RECEIVE is restored when a subsequent duplicate move
+/// fails ordinary Mach descriptor validation, on all supported hosts.
+#[test]
+fn local_no_senders_notification_survives_failed_mach_message_move() {
+    let (monitored, notify) = queued_local_no_senders();
+    let destination = port();
+    assert_eq!(
+        move_message(destination, &[notify, notify], false),
+        MACH_SEND_INVALID_RIGHT
+    );
+    assert_local_kernel_notification(notify);
+    for name in [monitored, notify, destination] {
+        assert_eq!(
+            space::mach_port_destroy(space::TASK_SELF, name),
+            KERN_SUCCESS
+        );
+    }
+}
+
+/// Linux's bounded queue can reject an otherwise valid, fully prepared move.
+/// The detached notification provenance must be restored on the send error.
+#[test]
+#[cfg(target_os = "linux")]
+fn local_no_senders_notification_survives_mach_message_send_timeout() {
+    let (monitored, notify) = queued_local_no_senders();
+    let destination = port();
+    space::receiver(destination)
+        .unwrap()
+        .set_queue_limit(0)
+        .unwrap();
+    assert_eq!(
+        move_message(destination, &[notify], true),
+        MACH_SEND_TIMED_OUT
+    );
+    assert_local_kernel_notification(notify);
+    for name in [monitored, notify, destination] {
+        assert_eq!(
+            space::mach_port_destroy(space::TASK_SELF, name),
+            KERN_SUCCESS
+        );
+    }
+}
+
+/// A receive right carrying local provenance can itself be queued on a
+/// locally moved receive right. Neither of the two transfers loses provenance.
+#[test]
+fn local_no_senders_notification_survives_mach_message_move() {
+    let (monitored, notify) = queued_local_no_senders();
+    let mailbox = port();
+    let outer = port();
+    assert_eq!(move_message(mailbox, &[notify], false), KERN_SUCCESS);
+    assert_eq!(move_message(outer, &[mailbox], false), KERN_SUCCESS);
+    let new_mailbox = take_moved_receive(outer);
+    let new_notify = take_moved_receive(new_mailbox);
+    assert_local_kernel_notification(new_notify);
+    for name in [notify, mailbox] {
+        assert_eq!(
+            space::mach_port_deallocate(space::TASK_SELF, name),
+            KERN_SUCCESS
+        );
+    }
+    for name in [monitored, outer, new_mailbox, new_notify] {
+        assert_eq!(
+            space::mach_port_destroy(space::TASK_SELF, name),
+            KERN_SUCCESS
+        );
+    }
 }
 
 /// A remote runtime still sends genuine notifications, but the receiver
