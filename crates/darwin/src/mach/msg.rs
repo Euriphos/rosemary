@@ -102,6 +102,7 @@ mod refkind {
     pub const MEMORY: u8 = 4;
     pub const OUT_OF_LINE: u8 = 5;
     pub const TASK: u8 = 6;
+    pub const FILEPORT: u8 = 7;
     pub const THREAD: u8 = 9;
     pub const PORT_ARRAY: u8 = 10;
 }
@@ -220,6 +221,27 @@ impl Reference {
                 Ok(space::insert_thread(pid, tid))
             };
         }
+        if self.kind == refkind::FILEPORT {
+            if self.disposition as u32 != MOVE_SEND
+                || self.listener
+                || self.claims != 0
+                || self.complete
+                || self.queue_parts != 0
+                || self.offset != 0
+                || self.size != 0
+                || self.protection != 0
+            {
+                return Err(MACH_RCV_BODY_ERROR);
+            }
+            let index = usize::try_from(self.fd_index).map_err(|_| MACH_RCV_BODY_ERROR)?;
+            let fd = message.take_fd(index).ok_or(MACH_RCV_BODY_ERROR)?;
+            let fileport = super::fileport::adopt(
+                self.address,
+                unsafe { OwnedFd::from_raw_fd(fd) },
+                self.memory_flags,
+            )?;
+            return space::insert_fileport(fileport);
+        }
         Ok(match self.kind {
             refkind::SEND => match self.disposition as u32 {
                 MOVE_SEND_ONCE => space::insert_send_once(self.address),
@@ -290,6 +312,10 @@ enum Pending {
         entry: Arc<super::entry::Entry>,
         moved: Option<space::MoveReservation>,
     },
+    Fileport {
+        fileport: Arc<super::fileport::Fileport>,
+        moved: Option<space::MoveReservation>,
+    },
     OutOfLine {
         snapshot: super::entry::Snapshot,
         restore_at: Option<usize>,
@@ -307,6 +333,7 @@ impl Pending {
             Pending::Copied
             | Pending::Moved(_)
             | Pending::Memory { .. }
+            | Pending::Fileport { .. }
             | Pending::OutOfLine { .. }
             | Pending::PortArray { .. } => {}
             Pending::Receive {
@@ -380,6 +407,11 @@ impl Pending {
             Pending::Copied => {}
             Pending::Moved(right) => right.commit(),
             Pending::Memory { moved, .. } => {
+                if let Some(right) = moved {
+                    right.commit();
+                }
+            }
+            Pending::Fileport { moved, .. } => {
                 if let Some(right) = moved {
                     right.commit();
                 }
@@ -468,6 +500,18 @@ fn export(name: Name, disposition: u32) -> Result<(Reference, Option<Pending>), 
                     },
                     Some(held),
                 ));
+            }
+            if disposition != MAKE_SEND
+                && let Some(fileport) = super::fileport::lookup(name)
+            {
+                let reference = Reference {
+                    kind: refkind::FILEPORT,
+                    disposition: MOVE_SEND as u8,
+                    address: fileport.identity,
+                    memory_flags: fileport.wire_flags(),
+                    ..Reference::NONE
+                };
+                return Ok((reference, Some(Pending::Fileport { fileport, moved })));
             }
             let address = space::address_of(name).ok_or(MACH_SEND_INVALID_RIGHT)?;
             let held = moved.map_or(Pending::Copied, Pending::Moved);
@@ -588,6 +632,12 @@ fn attach(
             if let Some(Pending::OutOfLine { snapshot, .. }) = held {
                 reference.fd_index = fds.len() as i16;
                 fds.push(snapshot.fd());
+            }
+        }
+        refkind::FILEPORT => {
+            if let Some(Pending::Fileport { fileport, .. }) = held {
+                reference.fd_index = fds.len() as i16;
+                fds.push(fileport.fd());
             }
         }
         refkind::RECEIVE => {
