@@ -2691,7 +2691,8 @@ fn set_link_edit_error(kind: i32, errno: i32, file: &str, message: String) {
 }
 
 /// The handle an already-loaded image at `path` has, without loading it.
-fn loaded_handle(path: &str) -> Option<u64> {
+/// `keep_alive` is NSAddImage's permanent reference to a successful result.
+fn loaded_handle(path: &str, keep_alive: bool) -> Option<u64> {
     let synthetic = synthetic::find(path);
     let Some(resolved) = real_path(path, synthetic) else {
         return synthetic.map(|library| library.handle);
@@ -2703,19 +2704,29 @@ fn loaded_handle(path: &str) -> Option<u64> {
     {
         return Some(main);
     }
-    find(|i| {
-        if i.unloading.load(Ordering::Acquire) {
-            return None;
-        }
-        if i.path == resolved {
-            return Some(i.handle);
-        }
-        i.linked
-            .iter()
-            .find(|l| l.is_file(&resolved))
-            .map(|l| l.header)
-    })
-    .or_else(|| launch_dependency_named(&resolved))
+    let loaded = {
+        // Serialize retaining a loaded image with release's last-reference
+        // transition. A returned header must not be concurrently unmapped.
+        let images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+        images.iter().find_map(|i| {
+            if i.unloading.load(Ordering::Acquire) {
+                return None;
+            }
+            let header = if i.path == resolved {
+                i.handle
+            } else {
+                i.linked.iter().find(|l| l.is_file(&resolved))?.header
+            };
+            if keep_alive {
+                // FIXME (ACCURACY): the link owns a single MmapSpace and its
+                // terminators. Retaining a companion also retains its root and
+                // siblings, until images can be unloaded independently.
+                i.pinned.store(true, Ordering::Release);
+            }
+            Some(header)
+        })
+    };
+    loaded.or_else(|| launch_dependency_named(&resolved))
 }
 
 /// The address the Mach-O symbol `mangled` has in the image at `header`.
@@ -3762,7 +3773,7 @@ pub(crate) mod entry {
         }
         // Not loaded is an answer here, not a failure.
         if options & RETURN_ONLY_IF_LOADED != 0 {
-            return super::loaded_handle(&path).unwrap_or(0);
+            return super::loaded_handle(&path, true).unwrap_or(0);
         }
         match super::open(&path) {
             Ok(handle) => {
@@ -4413,12 +4424,16 @@ mod tests {
         let real_image = system_directory.join("libsystem_configuration.1.dylib");
         let system = open("/usr/lib/libSystem.B.dylib").unwrap();
         let fallback = synthetic::find(path).unwrap().handle;
-        let loaded_image = |path: &str| {
+        let add_loaded_image = |path: &str| {
             let name = CString::new(path).unwrap();
             const RETURN_ONLY_IF_LOADED: u32 = 0x4;
             // SAFETY: name is NUL-terminated.
             unsafe { entry::ns_add_image(name.as_ptr(), RETURN_ONLY_IF_LOADED) }
         };
+        // Observe ordinary loader ownership without adding a permanent NSAddImage
+        // reference. Public queries below separately exercise the retain path.
+        let loaded_image = |path: &str| loaded_handle(path, false).unwrap_or(0);
+        assert_eq!(add_loaded_image(path), fallback);
         assert_eq!(loaded_image(path), fallback);
         assert_eq!(loaded_image(name), fallback);
         assert_eq!(open(path).unwrap(), fallback);
@@ -4524,6 +4539,7 @@ mod tests {
         compile(&source, &real_image, path, Some(&dependency));
         std::os::unix::fs::symlink(&real_image, &image).unwrap();
         assert_eq!(resolve_path(path).as_deref(), real_image.to_str());
+        assert_eq!(add_loaded_image(path), 0);
         assert_eq!(loaded_image(path), 0);
         assert_eq!(loaded_image(name), 0);
         assert_eq!(
@@ -4658,8 +4674,20 @@ mod tests {
             .find(|i| i.name == path)
             .unwrap();
         register_mapped_images(&launch.report);
+        assert_eq!(
+            launch_dependency_named(real_image.to_str().unwrap()),
+            Some(config.base)
+        );
         assert_eq!(loaded_image(path), config.base);
         assert_eq!(loaded_image(name), config.base);
+        assert!(!launch.pinned.load(Ordering::Acquire));
+        assert_eq!(add_loaded_image(path), config.base);
+        release(launch).unwrap();
+        // The actual NSAddImage result retains the mapping even after its
+        // ordinary loader reference is dropped.
+        assert!(launch.pinned.load(Ordering::Acquire));
+        assert!(!launch.unloading.load(Ordering::Acquire));
+        assert_eq!(loaded_image(path), config.base);
     }
 
     #[test]
