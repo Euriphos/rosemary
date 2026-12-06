@@ -1114,9 +1114,7 @@ impl<M: Regions> Program<M> {
         };
         // A loaded image is not memory the guest writes, so the Mono call rule
         // does not apply to it. See [`crate::region`].
-        let region = crate::region::region_for(bytes, base, va, false)?;
-        let code = slice_of(bytes, base, &region)?;
-        Some((region, code))
+        crate::region::lift_mapped(bytes, base, va)
     }
 
     /// The recorded function starts inside `range`, ascending.

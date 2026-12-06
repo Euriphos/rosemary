@@ -157,6 +157,16 @@ pub fn region_for(bytes: &[u8], base: u64, pc: u64, writable: bool) -> Option<Re
     Walk::new(bytes, base, pc, writable).run()
 }
 
+/// Select and copy the region inside an already borrowed image mapping.
+pub(crate) fn lift_mapped(bytes: &[u8], base: u64, pc: u64) -> Option<(Region, Vec<u8>)> {
+    let region = region_for(bytes, base, pc, false)?;
+    let start = usize::try_from(region.range.start.checked_sub(base)?).ok()?;
+    let end = usize::try_from(region.range.end.checked_sub(base)?)
+        .ok()?
+        .min(bytes.len());
+    Some((region, bytes.get(start..end)?.to_vec()))
+}
+
 /// The state of one region's decode. A transcription of FEX's `Decoder`
 /// members, with the same names where they had good ones.
 struct Walk<'a> {

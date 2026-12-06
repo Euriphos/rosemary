@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
-use machish::memory::MmapSpace;
+use machish::memory::{MmapSpace, Regions};
 use machish::report::ImageReport;
 use microlift::arch::x86_64::X86_64;
 use microlift::core::{LiftedCode, LifterConfig, lift_to_code};
@@ -455,7 +455,7 @@ fn prepare<'a>(
         false => Names::default(),
     };
     progress.discovered(entries.order.len(), &entries.by_source());
-    let (plan, hot) = plan(vm, &entries, progress);
+    let (plan, hot) = plan(memory, &entries, progress);
     progress.planned(plan.len(), hot);
     layout.prune();
     Ok(Job {
@@ -495,7 +495,7 @@ struct Planned {
 /// Selects a region for each entry in order, skipping an entry an earlier region
 /// already declared as a resume point: the run-time cache finds it there. Returns
 /// the plan and how many of its regions are hot.
-fn plan(vm: &Vm, entries: &Entries, progress: &ImageBoard) -> (Vec<Planned>, usize) {
+fn plan(memory: &MmapSpace, entries: &Entries, progress: &ImageBoard) -> (Vec<Planned>, usize) {
     let mut covered = std::collections::HashSet::new();
     let mut out = Vec::new();
     let mut hot = 0;
@@ -504,7 +504,12 @@ fn plan(vm: &Vm, entries: &Entries, progress: &ImageBoard) -> (Vec<Planned>, usi
         if covered.contains(&pc) {
             continue;
         }
-        let Some((region, bytes)) = vm.program.lift_region(pc) else {
+        // The caller already borrows this mapping. Looking it up again via
+        // Program would lock the same dynamically loaded image twice.
+        let Some((base, bytes)) = memory.region_at(pc) else {
+            continue;
+        };
+        let Some((region, bytes)) = crate::region::lift_mapped(bytes, base, pc) else {
             continue;
         };
         let range = &region.range;

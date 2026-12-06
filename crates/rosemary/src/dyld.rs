@@ -1129,13 +1129,7 @@ pub fn function_starts_in(range: std::ops::Range<u64>) -> Vec<u64> {
 pub fn lift_region(va: u64) -> Option<(crate::region::Region, Vec<u8>)> {
     image_holding(va)?.with_memory(|memory| {
         let (base, bytes) = memory.region_at(va)?;
-        // A loaded image, so not memory the guest writes; see [`crate::region`].
-        let region = crate::region::region_for(bytes, base, va, false)?;
-        let start = usize::try_from(region.range.start - base).ok()?;
-        let end = usize::try_from(region.range.end - base)
-            .ok()?
-            .min(bytes.len());
-        Some((region, bytes.get(start..end)?.to_vec()))
+        crate::region::lift_mapped(bytes, base, va)
     })?
 }
 
