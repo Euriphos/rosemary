@@ -72,6 +72,21 @@ pub fn lookup(tag: u64, symbol: &str) -> Lookup {
 
 /// Data imports whose names carry a suffix, so [`REFUSED`] cannot list them.
 fn data_family(name: &str) -> Option<&'static str> {
+    if name.starts_with("_xpc_type_") {
+        return Some("an XPC class address, not a function");
+    }
+    if matches!(
+        name,
+        "_xpc_bool_true"
+            | "_xpc_bool_false"
+            | "_xpc_error_connection_interrupted"
+            | "_xpc_error_connection_invalid"
+            | "_xpc_error_termination_imminent"
+            | "_xpc_error_key_description"
+            | "_xpc_event_key_name"
+    ) {
+        return Some("an XPC data export, not a function");
+    }
     const DATA: &str = "an Objective-C metadata import, read through its slot and never called";
     let families = [
         "OBJC_CLASS_$_",
