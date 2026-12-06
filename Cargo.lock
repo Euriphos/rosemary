@@ -3840,6 +3840,7 @@ dependencies = [
  "corefoundation",
  "coremedia",
  "exports",
+ "libc",
 ]
 
 [[package]]
