@@ -70,9 +70,17 @@ static int visibility(const char *scope, const char *query,
     printf("=== visibility scope=%s query=%s ===\n", scope, query);
     observe("before_dlopen", parent, leaf);
     assert(!present(parent) && !present(leaf));
+    void *explicit_leaf = NULL;
+    if (!strncmp(scope, "prelocal", 8)) {
+        explicit_leaf = open(leaf, RTLD_NOW | RTLD_LOCAL, "explicit local leaf");
+        assert(explicit_leaf && present(leaf));
+        assert(dlsym(explicit_leaf, leaf_symbol));
+        observe("after_explicit_local_leaf", parent, leaf);
+    }
+    int global_parent = !strcmp(scope, "global") ||
+                        !strcmp(scope, "prelocal-global");
     void *handle = open(parent, RTLD_NOW |
-                        (!strcmp(scope, "global") ? RTLD_GLOBAL : RTLD_LOCAL),
-                        "parent");
+                        (global_parent ? RTLD_GLOBAL : RTLD_LOCAL), "parent");
     if (!handle)
         return 3;
     assert(present(parent) && present(leaf));
@@ -90,6 +98,10 @@ static int visibility(const char *scope, const char *query,
     observe("after_query", parent, leaf);
     close_handle(handle, "parent");
     observe("after_parent_close", parent, leaf);
+    if (explicit_leaf) {
+        close_handle(explicit_leaf, "explicit leaf");
+        observe("after_explicit_leaf_close", parent, leaf);
+    }
     return 0;
 }
 

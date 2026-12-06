@@ -12,7 +12,7 @@ clang -arch x86_64 -dynamiclib "$src/leaf.c" -install_name "$leaf" -o "$leaf"
 clang -arch x86_64 -dynamiclib "$src/parent.c" "$leaf" -install_name "$parent" -o "$parent"
 clang -arch x86_64 -Wall -Wextra -Werror -Wno-deprecated-declarations "$src/probe.c" -o "$dir/probe"
 otool -L "$parent"
-for scope in local global; do
+for scope in local global prelocal prelocal-global; do
     for query in none zero loaded-only; do
         status=0
         "$dir/probe" visibility "$scope" "$query" "$parent" "$leaf" || status=$?
