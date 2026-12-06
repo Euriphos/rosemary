@@ -507,6 +507,7 @@ pub const NOTIFICATION_NAMES: &[&str] = &[
     text::CONTROL_DID_CHANGE,
     application::DID_CHANGE_SCREEN_PARAMETERS,
     workspace::WILL_SLEEP,
+    "NSWorkspaceWillPowerOffNotification",
     workspace::DID_WAKE,
     workspace::SCREENS_DID_SLEEP,
     workspace::SCREENS_DID_WAKE,
@@ -1184,6 +1185,27 @@ mod tests {
         assert_eq!(
             unsafe { foundation::string::bytes(object) },
             window::DID_CHANGE_SCREEN.as_bytes()
+        );
+    }
+
+    #[test]
+    fn the_workspace_power_off_notification_exports_a_stable_string_cell() {
+        const NAME: &str = "NSWorkspaceWillPowerOffNotification";
+        let lookup = || {
+            data_symbols()
+                .into_iter()
+                .find(|(name, _)| name == "_NSWorkspaceWillPowerOffNotification")
+                .expect("power-off notification is published")
+                .1
+        };
+        let cell = lookup();
+        assert_eq!(cell, lookup());
+        // SAFETY: AppKit publishes an owned pointer cell containing an interned string.
+        let object = unsafe { *(cell as *const objc::object::Id) };
+        assert_eq!(object as u64, foundation::notification::name_object(NAME));
+        assert_eq!(
+            unsafe { foundation::string::bytes(object) },
+            NAME.as_bytes()
         );
     }
 
