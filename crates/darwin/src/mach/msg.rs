@@ -609,7 +609,7 @@ pub fn deliver_no_senders(destination: wire::Address, count: u32) {
     let mut payload = Vec::with_capacity(NDR.len() + 4);
     payload.extend_from_slice(&NDR);
     payload.extend_from_slice(&count.to_le_bytes());
-    let mut bytes = encode(
+    let bytes = encode(
         MOVE_SEND_ONCE,
         space::NOTIFY_NO_SENDERS,
         &Reference::NONE,
@@ -617,9 +617,13 @@ pub fn deliver_no_senders(destination: wire::Address, count: u32) {
         &[],
         &payload,
     );
-    trailer::Snapshot::kernel().append(&mut bytes);
-    // A destination that is gone has nothing left to tell.
-    let _ = wire::send_with_options(destination, &bytes, &[], Some(0), true);
+    // Only a local receive right can attest that the runtime generated this
+    // notification. A remote recipient gets the same notification body but
+    // cannot establish kernel identity through this transport.
+    let _ = match space::receiver_at(destination) {
+        Some(port) => port.send_local_notification(bytes),
+        None => wire::send_with_options(destination, &bytes, &[], Some(0), true),
+    };
 }
 
 /// Put the descriptors a right travels with beside `fds`, and say where they are.
@@ -1329,6 +1333,7 @@ unsafe fn receive_result_options(
         &message.bytes,
         decoded.payload_at + payload_len,
         message.peer,
+        message.local_notification,
     ) {
         Ok(snapshot) => snapshot,
         Err(error) => return ReceiveResult::error(error),
@@ -1824,9 +1829,12 @@ pub unsafe extern "C" fn mach_port_peek(
         .sum::<usize>();
     let body = if complex { BODY + descriptor_bytes } else { 0 };
     let size = HEADER + body + payload_len;
-    let Ok(snapshot) =
-        trailer::Snapshot::parse(bytes, decoded.payload_at + payload_len, message.peer)
-    else {
+    let Ok(snapshot) = trailer::Snapshot::parse(
+        bytes,
+        decoded.payload_at + payload_len,
+        message.peer,
+        message.local_notification,
+    ) else {
         return KERN_FAILURE;
     };
     let Ok(mut encoded_trailer) = trailer::encode(req_size, snapshot, message.sequence, 0) else {

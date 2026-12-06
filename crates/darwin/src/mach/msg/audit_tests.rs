@@ -242,3 +242,162 @@ fn a_snapshot_cannot_claim_a_different_kernel_sender_pid() {
     );
     assert_eq!(space::mach_port_destroy(space::TASK_SELF, port), 0);
 }
+
+/// A genuine kernel no-senders notification gets the canonical local audit
+/// trailer, including after the initial LARGE receive has retained it.
+#[test]
+fn local_no_senders_notification_has_canonical_kernel_audit() {
+    let monitored = port();
+    let notify = port();
+    assert_eq!(
+        unsafe {
+            space::mach_port_request_notification(
+                space::TASK_SELF,
+                monitored,
+                space::NOTIFY_NO_SENDERS,
+                0,
+                notify,
+                MAKE_SEND_ONCE,
+                core::ptr::null_mut(),
+            )
+        },
+        KERN_SUCCESS,
+    );
+    assert_eq!(
+        space::mach_port_deallocate(space::TASK_SELF, monitored),
+        KERN_SUCCESS
+    );
+    let mut small = [0xa5u8; 32];
+    let status = unsafe {
+        mach_msg(
+            small.as_mut_ptr().cast(),
+            RCV_MSG | RCV_TIMEOUT | RCV_LARGE | (3 << 24),
+            0,
+            small.len() as u32,
+            notify,
+            2000,
+            MACH_PORT_NULL,
+        )
+    };
+    assert_eq!(status, MACH_RCV_TOO_LARGE);
+    assert_eq!(word(&small, 4), (HEADER + 12) as u32);
+    let receiver = space::receiver(notify).unwrap();
+    assert!(receiver.ready());
+    assert!(receiver.ready());
+    drop(receiver);
+    let moved = space::insert_receive(space::move_receive(notify).unwrap());
+    let mut output = [0xa5u8; 128];
+    assert_eq!(receive(moved, 3, &mut output, false), KERN_SUCCESS);
+    assert_eq!(word(&output, 20), space::NOTIFY_NO_SENDERS as u32);
+    let at = HEADER + 12;
+    assert_eq!(word(&output, at + 4), 52);
+    assert_eq!([word(&output, at + 12), word(&output, at + 16)], [0, 1]);
+    assert_eq!(
+        std::array::from_fn::<_, 8, _>(|i| word(&output, at + 20 + 4 * i)),
+        [0; 8]
+    );
+    assert_eq!(
+        space::mach_port_destroy(space::TASK_SELF, monitored),
+        KERN_SUCCESS
+    );
+    assert_eq!(
+        space::mach_port_deallocate(space::TASK_SELF, notify),
+        KERN_SUCCESS
+    );
+    assert_eq!(
+        space::mach_port_destroy(space::TASK_SELF, moved),
+        KERN_SUCCESS
+    );
+}
+
+/// A remote runtime still sends genuine notifications, but the receiver
+/// cannot establish their kernel provenance across the portable wire boundary.
+#[test]
+fn remote_no_senders_notification_keeps_body_without_attested_kernel_identity() {
+    const DESTINATION: &str = "ROSEMARY_TEST_REMOTE_KERNEL_NOTIFICATION";
+    if let Ok(destination) = std::env::var(DESTINATION) {
+        let destination: wire::Address = destination.parse().unwrap();
+        let mut monitored = Vec::new();
+        for _ in 0..2 {
+            let name = port();
+            let notify = space::insert_send_once(destination);
+            assert_eq!(
+                unsafe {
+                    space::mach_port_request_notification(
+                        space::TASK_SELF,
+                        name,
+                        space::NOTIFY_NO_SENDERS,
+                        0,
+                        notify,
+                        MOVE_SEND_ONCE,
+                        core::ptr::null_mut(),
+                    )
+                },
+                KERN_SUCCESS
+            );
+            assert_eq!(
+                space::mach_port_deallocate(space::TASK_SELF, name),
+                KERN_SUCCESS
+            );
+            monitored.push(name);
+        }
+        // Keep the child alive until receiving is finished.
+        assert_eq!(
+            std::io::Read::read(&mut std::io::stdin(), &mut [0u8]).unwrap(),
+            0
+        );
+        for name in monitored {
+            assert_eq!(
+                space::mach_port_destroy(space::TASK_SELF, name),
+                KERN_SUCCESS
+            );
+        }
+        return;
+    }
+
+    let notify = port();
+    let address = space::address_of(notify).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "mach::msg::audit_tests::remote_no_senders_notification_keeps_body_without_attested_kernel_identity",
+        ])
+        .env(DESTINATION, address.to_string())
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = [0xa5u8; 128];
+    let status = unsafe {
+        mach_msg(
+            output.as_mut_ptr().cast(),
+            RCV_MSG | RCV_TIMEOUT | (3 << 24),
+            0,
+            output.len() as u32,
+            notify,
+            2000,
+            MACH_PORT_NULL,
+        )
+    };
+    assert_eq!(status, MACH_RCV_INVALID_TRAILER);
+    assert!(output.iter().all(|byte| *byte == 0xa5));
+    let status = unsafe {
+        mach_msg(
+            output.as_mut_ptr().cast(),
+            RCV_MSG | RCV_TIMEOUT,
+            0,
+            output.len() as u32,
+            notify,
+            2000,
+            MACH_PORT_NULL,
+        )
+    };
+    assert_eq!(status, KERN_SUCCESS);
+    assert_eq!(word(&output, 20), space::NOTIFY_NO_SENDERS as u32);
+    assert_eq!(word(&output, 4), (HEADER + 12) as u32);
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    assert_eq!(
+        space::mach_port_destroy(space::TASK_SELF, notify),
+        KERN_SUCCESS
+    );
+}
