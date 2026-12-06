@@ -28,6 +28,13 @@ int main(void) {
             printf("%s bytes=%zu zero=%d import-flat=%d import-owner=%d\n",rows[i].name,rows[i].bytes,
                    !memcmp(rows[i].direct,zero,rows[i].bytes),rows[i].direct==flat,rows[i].direct==owned);
         }
+        printf("cross-family distinct=%d,%d,%d\n", (const void *)ns_point!=(const void *)cg_point,
+               (const void *)ns_rect!=(const void *)cg_rect,(const void *)ns_size!=(const void *)cg_size);
+        void *first=dlopen("/System/Library/Frameworks/Foundation.framework/Foundation",RTLD_LAZY|RTLD_FIRST);
+        void *urlns=dlsym(RTLD_DEFAULT,"NSURLTypeIdentifierKey");
+        void *urlcf=dlsym(RTLD_DEFAULT,"kCFURLTypeIdentifierKey");
+        printf("URL cells=%d objects=%d first-Foundation=%d\n",urlns&&urlns==urlcf,
+               urlns&&urlcf&&*(void **)urlns==*(void **)urlcf,first&&dlsym(first,"NSURLTypeIdentifierKey")!=NULL);
         const char *names[]={"NSURLTypeIdentifierKey","kCFURLTypeIdentifierKey"};
         for(unsigned i=0;i<2;i++){
             const void *flat=dlsym(RTLD_DEFAULT,names[i]), *fc=cf?dlsym(cf,names[i]):NULL, *fn=ns?dlsym(ns,names[i]):NULL;
