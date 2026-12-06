@@ -83,7 +83,6 @@ pub fn exit() {
 /// Darwin's `void exit(int)`: the calling thread's thread-local terminators
 /// first, then the process's `atexit` handlers.
 pub extern "C" fn darwin_exit(status: i32) -> ! {
-    exit();
     darwin::exit::exit_process(status)
 }
 

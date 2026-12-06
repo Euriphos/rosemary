@@ -40,6 +40,7 @@ fn fill_dyld_sections(exec: &dyn Execution) {
 
 /// Run initializers and then the entry point, returning `main`'s status.
 pub fn run(exec: &dyn Execution) -> Result<i32, VmError> {
+    darwin::exit::set_guest_thread_cleanup(crate::tls::exit);
     #[cfg(target_os = "linux")]
     darwin::exit::set_process_cleanup(appkit::window::shutdown_wayland_video);
     // Before anything the program can fault in, which is everything below. The
@@ -69,11 +70,7 @@ pub fn run(exec: &dyn Execution) -> Result<i32, VmError> {
     crate::thread::clear_errno();
     fill_dyld_sections(exec);
     run_initializers(exec)?;
-    let status = exec.enter_main()?;
-    // `exit(main(...))`, as dyld's start does: the main thread's thread-local
-    // terminators run before the process's `atexit` handlers.
-    crate::tls::exit();
-    Ok((status & 0xff) as i32)
+    exec.enter_main().map(|status| (status & 0xff) as i32)
 }
 
 /// Where each image ended up, under `ROSEMARY_TRACE_VM`.
