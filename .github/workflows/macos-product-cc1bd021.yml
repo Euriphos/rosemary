@@ -1,0 +1,111 @@
+name: Rosemary product checks on Intel macOS
+
+on:
+  push:
+    branches:
+      - qa/macos-reference-994bbdf9
+    paths:
+      - .github/workflows/macos-product-cc1bd021.yml
+
+permissions:
+  contents: read
+
+jobs:
+  product:
+    runs-on: macos-15-intel
+    timeout-minutes: 65
+    env:
+      PRODUCT_SHA: cc1bd02179d7367be605d65412af58dba71b511a
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.PRODUCT_SHA }}
+          persist-credentials: false
+      - name: Confirm the product revision and install its build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/product-checks"
+          {
+            git rev-parse HEAD
+            uname -m
+            sw_vers
+          } | tee "$RUNNER_TEMP/product-checks/host.txt"
+          test "$(git rev-parse HEAD)" = "$PRODUCT_SHA"
+          test "$(uname -m)" = x86_64
+          brew install sdl3 pkgconf
+          rustup toolchain install 1.99.0 --profile minimal
+          rustc +1.99.0 --version | tee -a "$RUNNER_TEMP/product-checks/host.txt"
+      - name: Run and count the exact product tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset ROSEMARY_NO_FOREIGN
+
+          results="$RUNNER_TEMP/product-checks"
+          printf 'label\ttest\tresult\n' > "$results/results.tsv"
+          run_test() {
+            local label="$1" test_name="$2"
+            shift 2
+            local log="$results/$label.log"
+            echo "::group::$test_name"
+            if cargo +1.99.0 test --locked "$@" "$test_name" -- --exact --nocapture 2>&1 | tee "$log" &&
+               grep -qx 'running 1 test' "$log" &&
+               grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log" &&
+               ! grep -Eqi '(^|[[:space:]])skipping(: native| [[:alnum:]_:]+:)' "$log"; then
+              printf '%s\t%s\t1 passed\n' "$label" "$test_name" >> "$results/results.tsv"
+              echo '::endgroup::'
+              return 0
+            fi
+            printf '%s\t%s\tfailed or did not run\n' "$label" "$test_name" >> "$results/results.tsv"
+            echo '::endgroup::'
+            return 1
+          }
+
+          status=0
+          run_test encoder-host compression::host::tests::mixed_mode_uses_an_apple_encoder_for_host_only_arguments --release -p videotoolbox --lib || status=1
+          run_test encoder-disabled compression::host::tests::no_foreign_mode_never_uses_an_apple_encoder --release -p videotoolbox --lib || status=1
+          run_test encoder-abi shims::coremedia::tests::disabled_host_encoder_returns_before_lookup_or_argument_reads -p rosemary --lib || status=1
+          run_test cfdata-retain foreign::tests::retain_count_is_forwarded_to_host_corefoundation_for_a_mutable_object -p corefoundation --lib || status=1
+          run_test exit-owner exit::tests::process_exit_serializes_competitors_and_allows_owner_reentry -p darwin --lib || status=1
+          run_test exit-fork exit::tests::process_exit_replaces_the_inherited_owner_in_a_fork_child -p darwin --lib || status=1
+          run_test mach-notification mach::wire::tests::local_notification_registration_lasts_through_peek_and_ends_on_consume_or_cancel -p darwin --lib || status=1
+          run_test mach-audit-canonical mach::msg::audit_tests::local_no_senders_notification_has_canonical_kernel_audit -p darwin --lib || status=1
+          run_test mach-audit-move-failed mach::msg::audit_tests::local_no_senders_notification_survives_failed_mach_message_move -p darwin --lib || status=1
+          run_test mach-audit-move-success mach::msg::audit_tests::local_no_senders_notification_survives_mach_message_move -p darwin --lib || status=1
+          run_test mach-audit-in-transit mach::msg::audit_tests::local_no_senders_notification_survives_move_to_mailbox_in_transit -p darwin --lib || status=1
+          run_test mach-audit-generated-transit mach::msg::audit_tests::local_no_senders_notification_is_attested_when_generated_during_transit -p darwin --lib || status=1
+
+          echo '::group::Link the Intel macOS command-line driver'
+          if cargo +1.99.0 build --locked -p rosemary --bin rosemary 2>&1 | tee "$results/cli-link.log" &&
+             test -x target/debug/rosemary &&
+             file target/debug/rosemary | tee "$results/cli-format.txt" | grep -Eq 'Mach-O 64-bit executable x86_64'; then
+            echo '::endgroup::'
+            echo '::group::Provision the hash-pinned Intel MiniDarwin base for guest tests'
+            if ROSEMARY_PREFIX_SETUP=download target/debug/rosemary prefix create "$RUNNER_TEMP/qa-prefix" --arch x86_64 2>&1 | tee "$results/prefix-create.log" &&
+               target/debug/rosemary prefix verify "$RUNNER_TEMP/qa-prefix" 2>&1 | tee "$results/prefix-verify.log"; then
+              echo '::endgroup::'
+              run_test guest-tlv-exit thread_local_terminators_run_in_darwin_s_order -p rosemary --test tlv || status=1
+            else
+              printf 'guest-tlv-exit\tthread_local_terminators_run_in_darwin_s_order\tMiniDarwin provisioning failed\n' >> "$results/results.tsv"
+              echo '::endgroup::'
+              status=1
+            fi
+          else
+            printf 'guest-tlv-exit\tthread_local_terminators_run_in_darwin_s_order\tCLI did not link\n' >> "$results/results.tsv"
+            echo '::endgroup::'
+            status=1
+          fi
+          cat "$results/results.tsv"
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: macos-product-cc1bd021
+          path: ${{ runner.temp }}/product-checks
+          if-no-files-found: error
+          retention-days: 7
