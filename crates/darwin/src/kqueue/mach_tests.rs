@@ -1030,3 +1030,147 @@ fn an_unusable_linear_buffer_reports_invalid_data_and_consumes_the_message() {
     assert_eq!(poll(queue.0, &mut got), 0);
     space::destroy(port);
 }
+
+#[test]
+fn a_disabled_legacy_mach_note_can_be_touched_after_destruction() {
+    for (port, initial_ext) in [(receive_port(), [42, 64]), (empty_port_set(), [53, 96])] {
+        let queue = QueueFd::new();
+        let note = Kevent64 {
+            ident: u64::from(port),
+            filter: EVFILT_MACHPORT,
+            flags: EV_ADD | EV_DISABLE,
+            fflags: MACH_RCV_MSG,
+            udata: 17,
+            ext: initial_ext,
+            ..Kevent64::default()
+        };
+        change_notes(queue.0, &[note]);
+        assert_eq!(
+            space::mach_port_destroy(space::TASK_SELF, port),
+            KERN_SUCCESS
+        );
+        let mut event = Kevent64::default();
+        assert_eq!(poll(queue.0, &mut event), 0);
+        let invalid = Kevent64 {
+            flags: EV_ENABLE | EV_RECEIPT,
+            fflags: 0,
+            udata: 18,
+            ..note
+        };
+        assert_eq!(
+            unsafe {
+                kevent64(
+                    queue.0,
+                    &invalid,
+                    1,
+                    &mut event,
+                    1,
+                    KEVENT_FLAG_IMMEDIATE,
+                    std::ptr::null(),
+                )
+            },
+            1
+        );
+        assert_eq!(
+            (event.flags, event.data),
+            (EV_ENABLE | EV_RECEIPT | EV_ERROR, i64::from(libc::EINVAL))
+        );
+        assert_eq!(poll(queue.0, &mut event), 0);
+        let ext = [654, 128];
+        change_notes(
+            queue.0,
+            &[Kevent64 {
+                flags: EV_ENABLE,
+                udata: 19,
+                ext,
+                ..note
+            }],
+        );
+        assert_eq!(poll(queue.0, &mut event), 1);
+        assert_eq!(
+            (event.flags, event.data, event.udata, event.ext),
+            (EV_ADD | EV_DISABLE | EV_EOF | EV_ONESHOT, 0, 19, ext)
+        );
+        assert_eq!(poll(queue.0, &mut event), 0);
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+#[test]
+fn poll_can_touch_a_mach_note_with_clear_without_adding_an_edge_watch() {
+    use std::os::fd::FromRawFd;
+
+    let (backend, fd) = PollBackend::new().expect("portable backend");
+    // SAFETY: PollBackend returns ownership of this queue descriptor.
+    let _fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    let mut state = Queue::new(backend);
+    let port = receive_port();
+    let add = Kevent {
+        ident: port as usize,
+        filter: EVFILT_MACHPORT,
+        flags: EV_ADD,
+        ..Kevent::default()
+    };
+    let touch = Kevent {
+        flags: EV_ADD | EV_CLEAR,
+        udata: 18,
+        ..add
+    };
+    assert_eq!(
+        apply(&mut state, &touch, None),
+        Err(crate::errno::from_host(libc::EINVAL))
+    );
+    assert_eq!(apply(&mut state, &add, None), Ok(()));
+    assert_eq!(apply(&mut state, &touch, None), Ok(()));
+    let kept = state
+        .registrations
+        .get(&change_key(&add))
+        .expect("the original note");
+    assert_eq!((kept.flags, kept.udata), (EV_ADD, 18));
+    assert!(state.port_watch.is_empty());
+    assert_eq!(
+        space::mach_port_destroy(space::TASK_SELF, port),
+        KERN_SUCCESS
+    );
+}
+
+#[test]
+fn a_classic_mach_add_touches_udata_without_replacing_flags() {
+    let queue = QueueFd::new();
+    let port = receive_port();
+    let mut note = Kevent {
+        ident: port as usize,
+        filter: EVFILT_MACHPORT,
+        flags: EV_ADD,
+        udata: 17,
+        ..Kevent::default()
+    };
+    let mut event = Kevent::default();
+    let timeout = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the queue and event records are owned by this test.
+    unsafe {
+        assert_eq!(
+            kevent(queue.0, &note, 1, std::ptr::null_mut(), 0, &timeout),
+            0
+        );
+        note.flags |= EV_ONESHOT | EV_CLEAR;
+        note.udata = 18;
+        assert_eq!(
+            kevent(queue.0, &note, 1, std::ptr::null_mut(), 0, &timeout),
+            0
+        );
+        send(port, 37, &[]);
+        assert_eq!(
+            kevent(queue.0, std::ptr::null(), 0, &mut event, 1, &timeout),
+            1
+        );
+        assert_eq!((event.flags, event.udata), (EV_ADD, 18));
+    }
+    assert_eq!(
+        space::mach_port_destroy(space::TASK_SELF, port),
+        KERN_SUCCESS
+    );
+}
