@@ -1,4 +1,4 @@
-"""Measure six public API cases on macOS and save the exact Intel Mach-O probes."""
+"""Measure compatibility API cases on macOS and save the exact Intel Mach-O probes."""
 import hashlib
 import json
 from pathlib import Path
@@ -18,6 +18,7 @@ CASES = (
     ("colors", "light"), ("colors", "dark"),
     *(("appkit", mode) for mode in ("colors-light", "colors-dark", "workspace", "uti", "order", "nested", "reentrant1", "reentrant2", "implicit-flush", "implicit-commit", "implicit-runloop", "setting-flush", "setting-commit", "setting-runloop")),
     ("media","aperture"), ("media","key"),
+    *(("bitmap", case) for case in ("raw","theme-light","theme-dark","padded","outside")),
 )
 
 
@@ -87,6 +88,7 @@ def main():
                               ("extra", "extra.m", ["-framework", "Foundation"]), ("other","touch.c",[]),
                               ("colors", "colors.m", ["-framework", "AppKit", "-framework", "Foundation"]),
                               ("appkit","appkit.m",["-framework","AppKit","-framework","Foundation","-framework","QuartzCore","-framework","CoreServices","-framework","CoreFoundation","-fblocks"]),
+                              ("bitmap","bitmap.m",["-framework","AppKit","-framework","Carbon","-framework","CoreGraphics"]),
                               ("media","media.m",["-framework","Foundation","-framework","CoreMedia","-framework","CoreFoundation","-framework","CoreVideo","-framework","VideoToolbox"])):
         command = ["xcrun", "--sdk", "macosx", "clang", "-arch", "x86_64",
                    "-mmacosx-version-min=10.15", "-O1", "-Wall", "-Wextra",
