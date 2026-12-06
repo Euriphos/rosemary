@@ -34,6 +34,8 @@ pub struct Window {
     initial_first_responder: Id,
     /// NSSelectionDirection, set only while traversing the key-view loop.
     key_view_direction: key_view::Direction,
+    autorecalculates_key_view_loop: bool,
+    key_view_loop_dirty: bool,
     /// `-setNextResponder:`, unretained; a window has none until given one.
     next_responder: Id,
     minimum: NSSize,
@@ -3440,10 +3442,18 @@ unsafe extern "C" fn initial_first_responder(receiver: Id, _sel: Sel) -> Id {
     window_of(receiver).initial_first_responder
 }
 
+pub(crate) fn note_key_view_loop_changed(window: Id) {
+    if is_window(window) {
+        let window = window_of(window);
+        window.key_view_loop_dirty = window.autorecalculates_key_view_loop;
+    }
+}
+
 /// `-recalculateKeyViewLoop`: every visible view under the content view that
 /// accepts first responder, linked into a loop in reading order - top to
 /// bottom, then left to right, in the window's coordinates.
 unsafe extern "C" fn recalculate_key_view_loop(receiver: Id, _sel: Sel) {
+    window_of(receiver).key_view_loop_dirty = false;
     fn collect(view: Id, out: &mut Vec<Id>) {
         for child in crate::view::subviews_of(view) {
             if crate::view::is_hidden_itself(child) {
@@ -4566,6 +4576,9 @@ pub(crate) fn install() {
         "makeFirstResponder:" => make_first_responder, c"c24@0:8@16";
         "initialFirstResponder" => initial_first_responder, c"@16@0:8";
         "keyViewSelectionDirection" => key_view::selection_direction, c"Q16@0:8";
+        "autorecalculatesKeyViewLoop" => key_view::autorecalculates, c"c16@0:8";
+        "setAutorecalculatesKeyViewLoop:" => key_view::set_autorecalculates, c"v20@0:8c16";
+        "_recalculateKeyViewLoopIfNeeded" => key_view::recalculate_if_needed, c"v16@0:8";
         "selectKeyViewFollowingView:" => key_view::select_following, c"v24@0:8@16";
         "selectKeyViewPrecedingView:" => key_view::select_preceding, c"v24@0:8@16";
         "selectNextKeyView:" => key_view::select_next, c"v24@0:8@16";
