@@ -720,11 +720,12 @@ pub(crate) fn image_bgra(image: CFTypeRef) -> Option<(usize, usize, Vec<u8>)> {
 }
 
 pub unsafe extern "C" fn CGColorSpaceCreateWithName(name: CFTypeRef) -> CFTypeRef {
-    let gray = !name.is_null() && {
-        // SAFETY: a string, as the parameter is declared.
-        let text = unsafe { foundation::string::bytes(name as _) };
-        text.windows(4).any(|w| w == b"Gray")
-    };
+    // SAFETY: a nullable string, as the parameter is declared.
+    let text = unsafe { foundation::string::bytes(name as _) };
+    if text == SRGB_SPACE_NAME.as_bytes() {
+        return make_srgb_space();
+    }
+    let gray = text.windows(4).any(|w| w == b"Gray");
     make_space(name, if gray { 1 } else { 3 })
 }
 
@@ -734,9 +735,12 @@ fn make_space(name: CFTypeRef, components: usize) -> CFTypeRef {
     let space = unsafe { corefoundation::base::allocate::<ColorSpace>(class) };
     // SAFETY: a fresh allocation, and null or the caller's string.
     unsafe {
-        (*space).name = match name.is_null() {
-            true => name,
-            false => corefoundation::api::CFRetain(name),
+        (*space).name = if name.is_null() {
+            name
+        } else if corefoundation::string::is_mutable(name) {
+            corefoundation::api::CFStringCreateCopy(std::ptr::null(), name)
+        } else {
+            corefoundation::api::CFRetain(name)
         };
         (*space).components = components;
     }
@@ -744,10 +748,11 @@ fn make_space(name: CFTypeRef, components: usize) -> CFTypeRef {
 }
 
 pub(crate) fn make_srgb_space() -> CFTypeRef {
-    make_space(
-        foundation::notification::name_object(SRGB_SPACE_NAME) as _,
-        3,
-    )
+    make_space(srgb_space_name(), 3)
+}
+
+fn srgb_space_name() -> CFTypeRef {
+    foundation::notification::name_object(SRGB_SPACE_NAME) as _
 }
 
 pub unsafe extern "C" fn CGColorSpaceCreateDeviceGray() -> CFTypeRef {
@@ -808,10 +813,7 @@ pub unsafe extern "C" fn CGColorSpaceCopyICCData(space: CFTypeRef) -> CFTypeRef 
     let Some(space) = color_space_of(space) else {
         return std::ptr::null();
     };
-    // SAFETY: this live space retains its name, when it has one.
-    if space.name.is_null()
-        || unsafe { foundation::string::bytes(space.name as _) } != SRGB_SPACE_NAME.as_bytes()
-    {
+    if space.name != srgb_space_name() {
         return std::ptr::null();
     }
     corefoundation::collections::new_data(crate::icc::srgb_profile())
@@ -886,6 +888,31 @@ mod tests {
                 assert!(CGColorSpaceCopyICCProfile(space).is_null());
                 CGColorSpaceRelease(space);
             }
+        }
+    }
+
+    #[test]
+    fn named_color_space_keeps_its_identity_when_the_input_string_changes() {
+        crate::bootstrap();
+        let name = srgb_space_name();
+        let suffix = foundation::notification::name_object(".changed") as CFTypeRef;
+        // SAFETY: the live CFMutableString and copies are released below.
+        unsafe {
+            let mutable = corefoundation::api::CFStringCreateMutableCopy(std::ptr::null(), 0, name);
+            assert!(!mutable.is_null());
+            let space = CGColorSpaceCreateWithName(mutable);
+            corefoundation::api::CFStringAppend(mutable, suffix);
+            assert_ne!(
+                foundation::string::bytes(mutable as _),
+                SRGB_SPACE_NAME.as_bytes()
+            );
+            CFRelease(mutable);
+
+            assert_eq!(CGColorSpaceGetName(space), name);
+            let profile = CGColorSpaceCopyICCData(space);
+            assert_eq!(profile_bytes(profile), crate::icc::srgb_profile());
+            CFRelease(profile);
+            CGColorSpaceRelease(space);
         }
     }
 
