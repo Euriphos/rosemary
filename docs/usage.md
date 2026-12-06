@@ -218,7 +218,8 @@ generation in the snapshot describe guest-supplied state. A runtime-generated
 notification carries kernel audit identity when its local receive right can
 verify the origin. Remote notifications still deliver their bodies. A request
 for security or audit identity returns `MACH_RCV_INVALID_TRAILER` if the origin
-cannot be verified.
+cannot be verified. Local receive-right moves and failed sends preserve local
+notification proof; transferring the right to another process does not.
 
 A new prefix gets its base when it is created, and nothing is downloaded
 without consent: `rosemary run` asks with a dialog or on the terminal, and
