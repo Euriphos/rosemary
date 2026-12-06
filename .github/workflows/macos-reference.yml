@@ -69,3 +69,22 @@ jobs:
           brew install sdl3 pkgconf
           rustup toolchain install 1.99.0 --profile minimal
           cargo +1.99.0 test --locked -p rosemary --lib shims::coremedia::tests::disabled_host_encoder_returns_before_lookup_or_argument_reads -- --exact --nocapture
+
+  foundation-retain-count:
+    name: Rosemary CoreFoundation retain count on Intel macOS
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 0daddb13d94d5c10d60e79d130bfa2815cf3d647
+          persist-credentials: false
+      - name: Compare builtin forwarding with Apple's mutable CFData
+        env:
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_INCREMENTAL: '0'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 0daddb13d94d5c10d60e79d130bfa2815cf3d647
+          rustup toolchain install 1.99.0 --profile minimal
+          cargo +1.99.0 test --locked -p corefoundation --lib retain_count_is_forwarded_to_host_corefoundation_for_a_mutable_object -- --nocapture

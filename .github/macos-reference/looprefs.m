@@ -34,6 +34,10 @@ int main(int argc,char **argv) {
             if(pthread_create(&t,NULL,run,!strcmp(argv[1],"worker-ns")?(void *)1:NULL) || pthread_join(t,NULL))return 5;
         }else if(!strcmp(argv[1],"main") || !strcmp(argv[1],"main-ns")) {
             run(!strcmp(argv[1],"main-ns")?(void *)1:NULL);
+        }else if(!strcmp(argv[1],"main-get") || !strcmp(argv[1],"main-both") || !strcmp(argv[1],"main-prime")){
+            if(strcmp(argv[1],"main-get")) [NSRunLoop mainRunLoop];
+            if(strcmp(argv[1],"main-prime")) CFRunLoopGetMain();
+            observation(CFRunLoopGetCurrent());
         }else if(!strcmp(argv[1],"data")){
             CFMutableDataRef d=CFDataCreateMutable(NULL,0);
             observation(d);
