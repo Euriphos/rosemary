@@ -649,3 +649,101 @@ fn the_whole_link_reports_sparse_file_backed_reservations_for_independent_owners
     std::fs::remove_file(root).unwrap();
     std::fs::remove_file(leaf).unwrap();
 }
+
+#[test]
+fn a_filesystem_diamond_coalesces_aliases_without_changing_loader_relative_search() {
+    use machish::report::DependencyTarget::Mapped;
+    use machish::spec::constants::LC_LOAD_DYLIB;
+    use std::os::unix::fs::symlink;
+
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("alias_diamond_{}", std::process::id()));
+    for subdir in ["B", "C", "shared"] {
+        std::fs::create_dir_all(dir.join(subdir)).unwrap();
+    }
+    let write = |name, base, deps: &[(u32, &str)]| {
+        std::fs::write(dir.join(name), bare_image(base, deps)).unwrap();
+    };
+    let load = LC_LOAD_DYLIB;
+    write(
+        "root",
+        0x1000,
+        &[
+            (load, "@loader_path/B/middle"),
+            (load, "@loader_path/C/middle"),
+        ],
+    );
+    write(
+        "B/middle",
+        0x2000,
+        &[(load, "@loader_path/leaf"), (load, "@loader_path/unique")],
+    );
+    write(
+        "C/middle",
+        0x3000,
+        &[
+            (load, "@loader_path/../shared/leaf"),
+            (load, "@loader_path/unique"),
+        ],
+    );
+    write("shared/leaf", 0x4000, &[(load, "@loader_path/side")]);
+    write("B/unique", 0x5000, &[]);
+    write("C/unique", 0x6000, &[]);
+    write("B/side", 0x7000, &[]);
+    symlink("../shared/leaf", dir.join("B/leaf")).unwrap();
+    let root = dir.join("root");
+    let report = Loader::new(X86_64)
+        .link_with(
+            machish::Bytes::map(&root).unwrap(),
+            root.to_str().unwrap(),
+            &mut BufferSpace::new(0),
+            &mut FsDylibSource::new(),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(report.images.len(), 7);
+    let images = &report.images;
+    assert_eq!(images[0].dependencies[0].target, Mapped(1));
+    assert_eq!(images[0].dependencies[1].target, Mapped(2));
+    assert_eq!(images[1].dependencies[0].target, Mapped(3));
+    assert_eq!(images[2].dependencies[0].target, Mapped(3));
+    assert_eq!(images[1].dependencies[1].target, Mapped(4));
+    assert_eq!(images[2].dependencies[1].target, Mapped(5));
+    assert_eq!(images[3].path, dir.join("B/leaf").to_string_lossy());
+    assert_eq!(images[3].dependencies[0].target, Mapped(6));
+    assert_eq!(images[6].path, dir.join("B/side").to_string_lossy());
+}
+
+#[test]
+fn a_filesystem_cycle_reaching_the_root_via_alias_maps_it_once() {
+    use machish::report::DependencyTarget::Mapped;
+    use machish::spec::constants::LC_LOAD_DYLIB;
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("alias_cycle_{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("lib")).unwrap();
+    let root = dir.join("root");
+    std::fs::write(
+        &root,
+        bare_image(0x1000, &[(LC_LOAD_DYLIB, "@loader_path/lib/middle")]),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("lib/middle"),
+        bare_image(0x2000, &[(LC_LOAD_DYLIB, "@loader_path/../alias")]),
+    )
+    .unwrap();
+    // The root is reached through a different path to the same inode.
+    std::fs::hard_link(&root, dir.join("alias")).unwrap();
+    let report = Loader::new(X86_64)
+        .link_with(
+            machish::Bytes::map(&root).unwrap(),
+            root.to_str().unwrap(),
+            &mut BufferSpace::new(0),
+            &mut FsDylibSource::new(),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(report.images.len(), 2);
+    assert_eq!(report.images[0].dependencies[0].target, Mapped(1));
+    assert_eq!(report.images[1].dependencies[0].target, Mapped(0));
+}
