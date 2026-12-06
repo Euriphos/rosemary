@@ -39,9 +39,7 @@ pub unsafe extern "C" fn cxa_atexit(func: *const (), arg: *mut c_void, dso: *con
 }
 
 pub extern "C" fn exit(status: c_int) -> ! {
-    crate::exit::finalize(0);
-    // SAFETY: ends the process; the remaining host handlers run as usual.
-    unsafe { libc::exit(status) }
+    crate::exit::exit_process(status)
 }
 
 /// `void __cxa_finalize(void *dso)`
