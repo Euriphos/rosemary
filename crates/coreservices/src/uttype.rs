@@ -47,6 +47,43 @@ const CONFORMS: &[(&str, &[&str])] = &[
     ("public.text", &["public.data", "public.content"]),
     ("public.plain-text", &["public.text"]),
     ("public.utf8-plain-text", &["public.plain-text"]),
+    (
+        "public.tab-separated-values-text",
+        &["public.plain-text", "public.delimited-values-text"],
+    ),
+    ("public.delimited-values-text", &["public.text"]),
+    (
+        "public.utf8-tab-separated-values-text",
+        &["public.tab-separated-values-text", "public.utf8-plain-text"],
+    ),
+    ("com.apple.cocoa.pasteboard.color", &["public.data"]),
+    ("com.apple.cocoa.pasteboard.sound", &["public.data"]),
+    (
+        "com.apple.cocoa.pasteboard.character-formatting",
+        &["public.data"],
+    ),
+    (
+        "com.apple.cocoa.pasteboard.paragraph-formatting",
+        &["public.data"],
+    ),
+    (
+        "com.apple.cocoa.pasteboard.multiple-text-selection",
+        &["public.data"],
+    ),
+    (
+        "com.apple.cocoa.pasteboard.find-panel-search-options",
+        &["public.data"],
+    ),
+    ("com.apple.pict", &["public.image"]),
+    (
+        "com.apple.flat-rtfd",
+        &["public.data", "public.composite-content"],
+    ),
+    (
+        "com.apple.webarchive",
+        &["public.data", "public.composite-content"],
+    ),
+    ("com.apple.ink.inktext", &["public.data"]),
     ("public.html", &["public.text"]),
     ("public.rtf", &["public.text"]),
     ("public.json", &["public.text"]),
