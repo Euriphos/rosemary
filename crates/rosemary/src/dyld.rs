@@ -3055,6 +3055,30 @@ fn describe(addr: u64) -> Option<Described> {
     }
     if let Some(found) = find(|i| {
         region_of(i, addr).map(|_| {
+            // Companion images share the root's memory owner, not its Mach-O
+            // header or exports. Keep root behavior for addresses outside the
+            // companion segments (including link-owned trampolines).
+            if let Some(report) = i.report.images.iter().skip(1).find(|image| {
+                image
+                    .segments
+                    .iter()
+                    .any(|s| addr >= s.vmaddr && addr < s.vmaddr.wrapping_add(s.vmsize))
+            }) {
+                let exports = i
+                    .linked
+                    .iter()
+                    .find(|l| l.header == report.base)
+                    .and_then(LinkedImage::exports);
+                let (sname, saddr) = exports
+                    .map(|e| nearest_export(e, report.slide, addr))
+                    .unwrap_or((0, 0));
+                return Described {
+                    fname: path_cstr(&report.path),
+                    fbase: report.base,
+                    sname,
+                    saddr,
+                };
+            }
             let (sname, saddr) = nearest_export(&i.exports, i.slide, addr);
             Described {
                 fname: path_cstr(&i.path),
@@ -4533,6 +4557,19 @@ mod tests {
             Scope::of_handle(config_header),
             Some(Scope::Linked(..))
         ));
+        let described = describe(real_dns).unwrap();
+        assert_eq!(described.fbase, config_header);
+        // SAFETY: describe returns an interned, nul-terminated pathname.
+        assert_eq!(
+            unsafe { std::ffi::CStr::from_ptr(described.fname as *const _) }
+                .to_str()
+                .unwrap(),
+            guest_spelling(&config_report.path)
+        );
+        let root_data = lookup_in_image(fresh_consumer.handle, "_copy_config").unwrap();
+        let root = describe(root_data).unwrap();
+        assert_eq!(root.fbase, fresh_consumer.handle);
+        assert_eq!(root.saddr, root_data);
         release(fresh_consumer).unwrap();
         assert_eq!(loaded_image(path), 0);
         assert!(Scope::of_handle(config_header).is_none());
