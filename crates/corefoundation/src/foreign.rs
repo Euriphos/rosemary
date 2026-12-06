@@ -84,4 +84,59 @@ mod tests {
         // SAFETY: null is the one value this is explicitly asked about.
         assert!(!unsafe { is(std::ptr::null()) });
     }
+
+    #[test]
+    fn retain_count_is_forwarded_to_host_corefoundation_for_a_mutable_object() {
+        use crate::api::{CFGetRetainCount, CFRelease, CFRetain};
+        use crate::base::CFIndex;
+        if !forwarding() {
+            eprintln!("skipping: native CoreFoundation forwarding is disabled");
+            return;
+        }
+
+        struct Library(*mut c_void);
+        impl Drop for Library {
+            fn drop(&mut self) {
+                unsafe { libc::dlclose(self.0) };
+            }
+        }
+
+        struct Owned(CFTypeRef);
+        impl Drop for Owned {
+            fn drop(&mut self) {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+
+        // A test binary need not load the real framework before invoking the
+        // synthetic one's API. Publish the actual library for foreign::entry.
+        let host = unsafe {
+            libc::dlopen(
+                c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation".as_ptr(),
+                libc::RTLD_LAZY | libc::RTLD_GLOBAL,
+            )
+        };
+        assert!(!host.is_null());
+        let _library = Library(host);
+        unsafe {
+            let create: unsafe extern "C" fn(CFTypeRef, CFIndex) -> CFTypeRef = std::mem::transmute(
+                entry(c"CFDataCreateMutable").expect("host CFDataCreateMutable"),
+            );
+            let host_count: unsafe extern "C" fn(CFTypeRef) -> CFIndex =
+                std::mem::transmute(entry(c"CFGetRetainCount").expect("host CFGetRetainCount"));
+            let data = Owned(create(std::ptr::null(), 0));
+            assert!(!data.0.is_null());
+            assert!(is(data.0));
+            let baseline = host_count(data.0);
+            assert_eq!(CFGetRetainCount(data.0), baseline);
+            let first = Owned(CFRetain(data.0));
+            let second = Owned(CFRetain(data.0));
+            assert_eq!(CFGetRetainCount(data.0), baseline + 2);
+            drop(second);
+            assert_eq!(CFGetRetainCount(data.0), baseline + 1);
+            drop(first);
+            assert_eq!(CFGetRetainCount(data.0), host_count(data.0));
+            assert_eq!(CFGetRetainCount(data.0), baseline);
+        }
+    }
 }
