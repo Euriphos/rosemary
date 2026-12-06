@@ -29,3 +29,20 @@ jobs:
           path: ${{ runner.temp }}/reference.tar.gz
           if-no-files-found: error
           retention-days: 7
+
+  host-encoder:
+    name: Rosemary encoder implementation on Intel macOS
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: f43485562c1af8eb0c6a6eb9e24114909177d49e
+          persist-credentials: false
+      - name: Run the product encoder tests on macOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = f43485562c1af8eb0c6a6eb9e24114909177d49e
+          rustup toolchain install 1.99.0 --profile minimal
+          cargo +1.99.0 test --locked --release -p videotoolbox --lib compression::host::tests -- --nocapture

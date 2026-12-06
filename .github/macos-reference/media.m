@@ -40,9 +40,22 @@ int main(int argc, char **argv) {
                 printf("non-dictionary rc=%d out=%s\n",(int)status,d==(void *)(uintptr_t)1?"unchanged":d?"object":"nil");
                 if(!status && d && d!=(void *)(uintptr_t)1) CFRelease(d);
             }
+        } else if (!strcmp(argv[1],"aliases")) {
+            void *cm=dlopen("/System/Library/Frameworks/CoreMedia.framework/CoreMedia", RTLD_LAZY);
+            void *cv=dlopen("/System/Library/Frameworks/CoreVideo.framework/CoreVideo", RTLD_LAZY);
+            const char *suffixes[]={"","Width","Height","HorizontalOffset","VerticalOffset","WidthRational","HeightRational","HorizontalOffsetRational","VerticalOffsetRational"};
+            for(unsigned i=0;i<sizeof(suffixes)/sizeof(*suffixes);i++){
+                char a[160],b[160];
+                snprintf(a,sizeof(a),"kCMFormatDescription%s_CleanAperture%s",i?"Key":"Extension",suffixes[i]);
+                snprintf(b,sizeof(b),"kCVImageBufferCleanAperture%sKey",suffixes[i]);
+                CFStringRef *ca=cm?dlsym(cm,a):NULL, *cb=cv?dlsym(cv,b):NULL;
+                printf("%s cm=%s cv=%s cells=%d objects=%d equal=%d\n", i?suffixes[i]:"Extension",
+                    ca&&*ca?[(NSString *)*ca UTF8String]:"missing",cb&&*cb?[(NSString *)*cb UTF8String]:"missing",
+                    ca&&cb&&ca==cb,ca&&cb&&*ca&&*ca==*cb,ca&&cb&&*ca&&*cb&&CFEqual(*ca,*cb));
+            }
         } else if (!strcmp(argv[1],"rational")) {
-            aperture(@{@"WidthRational":@[@600,@1],@"HeightRational":@[@440,@1],@"HorizontalOffsetRational":@[@3,@1],@"VerticalOffsetRational":@[@7,@1]}, "rational array");
-            aperture(@{@"Width":@600,@"Height":@440,@"HorizontalOffsetRational":@[@3,@1],@"VerticalOffsetRational":@[@7,@1]}, "mixed rational");
+            aperture(@{@"WidthAsRational":@[@600,@1],@"HeightAsRational":@[@440,@1],@"HorizontalOffsetAsRational":@[@3,@1],@"VerticalOffsetAsRational":@[@7,@1]}, "rational array");
+            aperture(@{@"Width":@600,@"Height":@440,@"HorizontalOffsetAsRational":@[@3,@1],@"VerticalOffsetAsRational":@[@7,@1]}, "mixed rational");
         } else if (!strcmp(argv[1],"aperture")) {
             aperture(nil,"no extension");
             aperture(@{@"Width":@600,@"Height":@440,@"HorizontalOffset":@3,@"VerticalOffset":@7},"integer");
