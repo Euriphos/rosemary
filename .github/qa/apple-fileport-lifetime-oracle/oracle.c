@@ -249,7 +249,8 @@ static void observe_copy(const char *label, int fd, int peer, enum kind kind) {
     describe("last send right fd", final);
     assert(close(final) == 0);
     deallocate(second);
-    assert(mach_port_destroy(mach_task_self(), mailbox) == KERN_SUCCESS);
+    deallocate(mailbox);
+    assert(mach_port_mod_refs(mach_task_self(), mailbox, MACH_PORT_RIGHT_RECEIVE, -1) == KERN_SUCCESS);
     if (peer >= 0)
         assert(close(peer) == 0);
 }
