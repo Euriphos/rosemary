@@ -124,6 +124,7 @@ const SOCKEV_DISCONNECTED: isize = 0x2;
 /// `MACH_RCV_MSG` in an `EVFILT_MACHPORT` registration's `fflags`: receive the
 /// message into the buffer the `ext` words name as the event fires.
 const MACH_RCV_MSG: u32 = 0x0000_0002;
+const MACH_RCV_LARGE_IDENTITY: u32 = 0x0000_0008;
 
 /// What one `EV_ADD` recorded.
 #[derive(Clone, Copy)]
@@ -189,7 +190,7 @@ fn port_event(registration: &Registration, member: Name) -> Option<Kevent64> {
     let [buffer, size] = registration.ext;
     let size = u32::try_from(size).unwrap_or(u32::MAX);
     // SAFETY: the guest registered `ext` as a buffer of `ext[1]` bytes.
-    let (result, filled) = unsafe {
+    let received = unsafe {
         crate::mach::msg::receive_waiting(
             buffer as *mut u8,
             size,
@@ -197,9 +198,15 @@ fn port_event(registration: &Registration, member: Name) -> Option<Kevent64> {
             registration.fflags as i32,
         )
     }?;
-    event.fflags = result as u32;
+    event.fflags = received.status as u32;
+    if received.status == crate::mach::kern::MACH_RCV_TOO_LARGE
+        && registration.fflags & MACH_RCV_LARGE_IDENTITY != 0
+    {
+        event.data = received.port as isize;
+    }
     let mut event = registration.fired64(event);
-    event.ext[1] = u64::from(filled);
+    event.ext[1] =
+        u64::from(received.message_size.next_multiple_of(4)) + u64::from(received.trailer_size);
     Some(event)
 }
 
@@ -1630,6 +1637,10 @@ fn sync_ports<B: ReadinessBackend>(
         .flat_map(|r| receivers(r.ident as Name))
         .map(|(_, port)| (port.fd(), port))
         .collect();
+    for port in wanted.values() {
+        port.prepare_poll()
+            .map_err(|error| crate::errno::from_host(error.raw_os_error().unwrap_or(libc::EIO)))?;
+    }
     // Removed while `watch` still holds the receiver, so the descriptor named
     // is still the socket that was watched.
     watch.retain(|fd, port| {
