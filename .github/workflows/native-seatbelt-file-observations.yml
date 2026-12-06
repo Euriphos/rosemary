@@ -1,0 +1,33 @@
+name: Native Intel Seatbelt file observations
+on:
+  push:
+    branches: [qa/native-seatbelt-file-observations-20261206]
+    paths:
+      - .github/workflows/native-seatbelt-file-observations.yml
+      - .github/qa/seatbelt-file-observations/**
+permissions:
+  contents: read
+jobs:
+  observed:
+    runs-on: macos-15-intel
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Observe two ordinary files before and after the helper policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/seatbelt-file-observations"
+          mkdir -p "$out"
+          { git rev-parse HEAD; uname -m; sw_vers; xcrun clang --version; } > "$out/host.txt"
+          test "$(uname -m)" = x86_64
+          python3 .github/qa/seatbelt-file-observations/run.py "$out"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: seatbelt-file-observations
+          path: ${{ runner.temp }}/seatbelt-file-observations
+          retention-days: 7
+          if-no-files-found: error

@@ -1,0 +1,40 @@
+"""Use the published Chromium source and an independent fresh child per profile."""
+import hashlib
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import urllib.request
+
+out = Path(sys.argv[1]).resolve()
+out.mkdir(parents=True, exist_ok=True)
+probe = out / 'probe'
+subprocess.run(['xcrun', 'clang', '-arch', 'x86_64', '-Werror', '-Wall', '-Wextra',
+                Path(__file__).with_name('probe.c'), '-o', probe],check=True)
+base = 'https://raw.githubusercontent.com/chromium/chromium/3a75ada69d1ac06d6903a2c981ab90a8162f1ba0/sandbox/policy/mac/'
+def packed(name):
+    with urllib.request.urlopen(base+name+'.sb',timeout=15) as page:
+        lines=page.read().decode().splitlines()
+    return ''.join(line.rstrip()+'\n' for line in lines if line.rstrip() and not line.startswith(';'))
+profiles={'open-control':'(version 1)\n(allow default)\n',
+          'deny-other':'(version 1)\n(allow default)\n(deny file-read* (literal (param "OTHER_PATH")))\n',
+          'allow-directory':'(version 1)\n(deny default (with no-log))\n(allow file-read* (subpath (param "ALLOW_DIR")))\n',
+          'gpu':packed('gpu'), 'network':packed('common')+packed('network')}
+for role,digest in {'gpu':'ed509f2aa945c3da6644c6dd11a4af500babcb1187085e326af7185295cbd157', 'network':'f85e1c9f34575320075eba21807176744e7515b4acc7b066884e379774dcb946'}.items():
+    actual=hashlib.sha256(profiles[role].encode()).hexdigest()
+    assert actual==digest, (role,actual)
+with tempfile.TemporaryDirectory(prefix='rosemary-seatbelt-observe-') as tmp:
+    root=Path(tmp).resolve()
+    allowed=root/'allow'
+    allowed.mkdir()
+    inside=allowed/'input'
+    outside=root/'other'
+    for path in (inside,outside):path.write_text('fixture\n')
+    for name,profile in profiles.items():
+        src=out/(name+'.sb')
+        src.write_text(profile)
+        p=subprocess.run([probe,src,allowed,inside,outside,root/'guest-home'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=12)
+        (out/(name+'.log')).write_bytes(p.stdout)
+        (out/(name+'.rc')).write_text(str(p.returncode)+'\n')
+        print(name,p.returncode,p.stdout.decode(),flush=True)
+if any(int((out/(name+'.rc')).read_text()) for name in profiles):sys.exit(1)
