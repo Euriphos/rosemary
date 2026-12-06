@@ -151,6 +151,15 @@ fn clean_aperture(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn host_encoder_argument(address: u64) -> bool {
+    let object = address as *const c_void;
+    // SAFETY: the encoder's C signature requires a CF object or null.
+    address == 0
+        || (!corefoundation::base::is_opaque(object)
+            && unsafe { corefoundation::foreign::is(object) })
+}
+
 /// `OSStatus VTCompressionSessionCompleteFrames(VTCompressionSessionRef session,
 /// CMTime completeUntilPresentationTimeStamp)`
 fn complete_frames(
@@ -158,6 +167,13 @@ fn complete_frames(
     ctx: &mut RegisterContext,
     mem: &mut dyn GuestMemory,
 ) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if crate::frameworks::using_builtin()
+        && (!corefoundation::foreign::forwarding() || !host_encoder_argument(ctx.rdi))
+    {
+        super::set_int_return(ctx, videotoolbox::constants::kVTParameterErr);
+        return Ok(());
+    }
     // SAFETY: the declaration from VTCompressionSession.h.
     let f = unsafe { entry::<extern "C" fn(u64, CmTime) -> i32>(symbol)? };
     let until = time_argument(symbol, ctx, mem, 0)?;
@@ -179,13 +195,32 @@ fn encode_frame(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemo
     let f = unsafe { entry::<EncodeFrame>(symbol)? };
     let pts = time_argument(symbol, ctx, mem, 0)?;
     let duration = time_argument(symbol, ctx, mem, 1)?;
-    // The encoder is the host's even with the builtin frameworks, and cannot
-    // read this runtime's pixel buffers; it is handed a copy the host made.
-    let copy = match crate::frameworks::using_builtin() {
-        // SAFETY: the guest's buffer argument, null or an object.
-        true => unsafe { corevideo::pixel_buffer::host_copy(ctx.rsi as usize as *const c_void) },
-        false => None,
+    // Apple cannot read builtin objects. Copy the pixel buffer through the
+    // existing CoreVideo bridge, or fail before calling the encoder.
+    #[cfg(target_os = "macos")]
+    let copy = if crate::frameworks::using_builtin() {
+        if !corefoundation::foreign::forwarding()
+            || !host_encoder_argument(ctx.rdi)
+            || !host_encoder_argument(ctx.rdx)
+        {
+            super::set_int_return(ctx, videotoolbox::constants::kVTParameterErr);
+            return Ok(());
+        }
+        if host_encoder_argument(ctx.rsi) {
+            None
+        } else {
+            // SAFETY: the guest buffer argument is null or an object.
+            let Some(copy) = (unsafe { corevideo::pixel_buffer::host_copy(ctx.rsi as *const c_void) }) else {
+                super::set_int_return(ctx, videotoolbox::constants::kVTParameterErr);
+                return Ok(());
+            };
+            Some(copy)
+        }
+    } else {
+        None
     };
+    #[cfg(not(target_os = "macos"))]
+    let copy: Option<*const c_void> = None;
     let image = copy.map_or(ctx.rsi, |copy| copy as usize as u64);
     let status = f(ctx.rdi, image, pts, duration, ctx.rdx, ctx.rcx, ctx.r8);
     if let Some(copy) = copy {
