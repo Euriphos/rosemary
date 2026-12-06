@@ -1008,16 +1008,16 @@ pub fn contains(va: u64) -> bool {
     find(|i| region_of(i, va).map(|_| ())).is_some()
 }
 
-/// The mapped region holding `va`, for an image the *guest* loaded.
-///
-/// The loader of the *executable* owns only the executable's regions, so a pass
-/// that walks a `dlopen`ed image's metadata - selector uniquing and reference
-/// rewriting both - cannot find its addresses there. This is where they are.
-pub fn region_containing(va: u64) -> Option<(u64, &'static [u8])> {
+/// Run a memory access while the image owning the full range remains mapped.
+pub(crate) fn with_mapping<R>(va: u64, len: usize, access: impl FnOnce(*mut u8) -> R) -> Option<R> {
     if va < REGION_LO.load(Ordering::Relaxed) || va >= REGION_HI.load(Ordering::Relaxed) {
         return None;
     }
-    find(|image| region_of(image, va))
+    image_holding(va)?.with_memory(|memory| {
+        let (base, bytes) = memory.region_at(va)?;
+        let offset = usize::try_from(va - base).ok()?;
+        (len <= bytes.len().checked_sub(offset)?).then(|| access(va as usize as *mut u8))
+    })?
 }
 
 /// The recorded function starts inside `range`, for an image the *guest* loaded.
@@ -1035,8 +1035,8 @@ pub fn function_starts_in(range: std::ops::Range<u64>) -> Vec<u64> {
 
 /// The region to lift in order to execute `va`, if it is in a loaded image.
 pub fn lift_region(va: u64) -> Option<(crate::region::Region, Vec<u8>)> {
-    find(|image| {
-        let (base, bytes) = region_of(image, va)?;
+    image_holding(va)?.with_memory(|memory| {
+        let (base, bytes) = memory.region_at(va)?;
         // A loaded image, so not memory the guest writes; see [`crate::region`].
         let region = crate::region::region_for(bytes, base, va, false)?;
         let start = usize::try_from(region.range.start - base).ok()?;
@@ -1044,20 +1044,15 @@ pub fn lift_region(va: u64) -> Option<(crate::region::Region, Vec<u8>)> {
             .ok()?
             .min(bytes.len());
         Some((region, bytes.get(start..end)?.to_vec()))
-    })
+    })?
 }
 
-fn region_of(image: &'static Image, va: u64) -> Option<(u64, &'static [u8])> {
-    let &(base, len) = image
+fn region_of(image: &Image, va: u64) -> Option<(u64, usize)> {
+    image
         .regions
         .iter()
-        .find(|(base, len)| va >= *base && va < base + *len as u64)?;
-    // SAFETY: mapped until `unload`, which first takes the image out of the
-    // published view. A reader holding an older view that asks about an address
-    // inside an unloaded image is following the guest's own use-after-free.
-    Some((base, unsafe {
-        std::slice::from_raw_parts(base as usize as *const u8, len)
-    }))
+        .copied()
+        .find(|(base, len)| va >= *base && va < base + *len as u64)
 }
 
 /// `va` as `image+offset`, for an image the guest loaded. See

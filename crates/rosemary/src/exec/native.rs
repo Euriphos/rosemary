@@ -440,37 +440,39 @@ impl Native {
 struct HostView<'a>(&'a MmapSpace);
 
 impl HostView<'_> {
-    fn span(&self, va: u64, len: usize) -> Result<*mut u8, machish::Error> {
+    fn with_span<R>(
+        &self,
+        va: u64,
+        len: usize,
+        access: impl FnOnce(*mut u8) -> R,
+    ) -> Result<R, machish::Error> {
         use machish::memory::Regions;
         let outside = || machish::Error::Memory("the address is in no mapped region");
-        let (base, bytes) = self
-            .0
-            .region_at(va)
-            .or_else(|| crate::dyld::region_containing(va))
-            .ok_or_else(outside)?;
-        let offset = usize::try_from(va - base).map_err(|_| outside())?;
-        if bytes.len() - offset < len {
-            return Err(outside());
+        if let Some((base, bytes)) = self.0.region_at(va) {
+            let offset = usize::try_from(va - base).map_err(|_| outside())?;
+            if bytes.len() - offset < len {
+                return Err(outside());
+            }
+            return Ok(access(va as usize as *mut u8));
         }
-        Ok(va as usize as *mut u8)
+        crate::dyld::with_mapping(va, len, access).ok_or_else(outside)
     }
 }
 
 impl crate::abi::GuestMemory for HostView<'_> {
     fn read(&self, va: u64, out: &mut [u8]) -> Result<(), machish::Error> {
-        let src = self.span(va, out.len())?;
-        // SAFETY: `span` checked the whole range lies in a region the loader
-        // mapped, and the mapping outlives this view.
-        unsafe { core::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), out.len()) };
-        Ok(())
+        self.with_span(va, out.len(), |src| {
+            // SAFETY: the mapping stays live through the bounded read.
+            unsafe { core::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), out.len()) };
+        })
     }
 
     fn write(&mut self, va: u64, data: &[u8]) -> Result<(), machish::Error> {
-        let dst = self.span(va, data.len())?;
-        // SAFETY: as above. Every caller writes into `__DATA`, which the loader
-        // left writable.
-        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len()) };
-        Ok(())
+        self.with_span(va, data.len(), |dst| {
+            // SAFETY: every caller writes into writable __DATA and the
+            // mapping stays live through the bounded write.
+            unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len()) };
+        })
     }
 }
 

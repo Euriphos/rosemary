@@ -352,17 +352,11 @@ fn read_image_code<M: Regions>(program: &Program<M>, va: u64, out: &mut [u8]) ->
     if program.memory.read(va, out).is_ok() {
         return true;
     }
-    let Some((base, bytes)) = crate::dyld::region_containing(va) else {
-        return false;
-    };
-    let from = (va - base) as usize;
-    match bytes.get(from..from + out.len()) {
-        Some(code) => {
-            out.copy_from_slice(code);
-            true
-        }
-        None => false,
-    }
+    crate::dyld::with_mapping(va, out.len(), |src| {
+        // SAFETY: the image mapping stays live through the bounded read.
+        unsafe { core::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), out.len()) };
+    })
+    .is_some()
 }
 
 /// The half of the cache a lift mutates.
