@@ -219,16 +219,27 @@ pub(super) unsafe fn cant_write(fp: *mut File) -> bool {
     unsafe { ((*fp).flags & flag::WR == 0 || (*fp).bf.base.is_null()) && !swsetup(fp) }
 }
 
-/// Write out the buffer, as `__sflush` does. False on an error, with `ERR` set.
+/// Write pending output or reconcile the descriptor with buffered input.
 pub(super) unsafe fn sflush(fp: *mut File) -> bool {
     // SAFETY: the caller's locked stream; `p` lies within `bf`.
     unsafe {
         let t = (*fp).flags;
-        if t & flag::WR == 0 {
-            return true;
-        }
         let mut p = (*fp).bf.base;
         if p.is_null() {
+            return true;
+        }
+        if t & flag::RD != 0 && (*fp).seek.is_some() && (*fp).r > 0 {
+            if sseek(fp, -i64::from((*fp).r), libc::SEEK_CUR) < 0 {
+                return crate::errno::get() == libc::ESPIPE;
+            }
+            free_ub(fp);
+            (*fp).p = p;
+            (*fp).r = 0;
+            (*fp).flags &= !flag::EOF;
+            state(fp).mbstate = [0; 16];
+            return true;
+        }
+        if t & flag::WR == 0 {
             return true;
         }
         let mut n = (*fp).p.offset_from(p) as c_int;
@@ -314,18 +325,14 @@ pub(super) unsafe fn refill_prepare(fp: *mut File) -> Result<bool, ()> {
 /// thread holds rather than waiting on it.
 fn flush_line_buffered() {
     for fp in super::every_stream() {
-        // SAFETY: a registered stream, read before its lock is tried only for
-        // the flags, which a race can at worst make this skip or flush once
-        // more.
+        // SAFETY: stable slot storage; inspect flags only while holding its lock.
         unsafe {
-            let flags = (*fp).flags;
-            if flags & flag::IGN != 0 || flags & (flag::LBF | flag::WR) != (flag::LBF | flag::WR) {
+            let Some(_guard) = super::Locked::try_new(fp) else {
                 continue;
-            }
-            let extra = &*(*fp).extra;
-            if extra.lock.try_lock() {
+            };
+            let flags = (*fp).flags;
+            if flags & (flag::IGN | flag::LBF | flag::WR) == (flag::LBF | flag::WR) {
                 sflush(fp);
-                extra.lock.unlock();
             }
         }
     }
@@ -751,7 +758,7 @@ pub(super) unsafe fn seek(fp: *mut File, offset: i64, whence: c_int) -> c_int {
             crate::errno::set(libc::EINVAL);
             return -1;
         }
-        if !sflush(fp) || sseek(fp, offset, whence) < 0 {
+        if ((*fp).flags & flag::WR != 0 && !sflush(fp)) || sseek(fp, offset, whence) < 0 {
             return -1;
         }
         if has_ub(fp) {
@@ -788,21 +795,31 @@ pub(super) unsafe fn purge(fp: *mut File) {
 }
 
 /// Undo everything a stream holds and run its close callback, as `fclose`
-/// does before the `FILE` is released. Returns `EOF` if either the flush or
-/// the close failed.
-pub(super) unsafe fn teardown(fp: *mut File) -> c_int {
+/// does before the `FILE` is released. A close error takes precedence over
+/// a flush error.
+pub(super) unsafe fn teardown(fp: *mut File) -> Result<(), c_int> {
     // SAFETY: the caller's locked stream.
     unsafe {
-        let mut rc = 0;
-        if (*fp).flags & flag::WR != 0 && !sflush(fp) {
-            rc = EOF;
-        }
+        let mut result = if sflush(fp) {
+            Ok(())
+        } else {
+            Err(crate::errno::get())
+        };
         if let Some(close) = (*fp).close
             && close((*fp).cookie) < 0
         {
-            rc = EOF;
+            result = Err(crate::errno::get());
         }
         reset_buffers(fp);
+        clear_file(fp);
+        result
+    }
+}
+
+/// Reset the descriptor and callbacks after closing the stream's backing object.
+pub(super) unsafe fn clear_file(fp: *mut File) {
+    // SAFETY: the caller holds this closed stream's lock.
+    unsafe {
         (*fp).file = -1;
         (*fp).flags = 0;
         (*fp).cookie = std::ptr::null_mut::<c_void>();
@@ -810,7 +827,6 @@ pub(super) unsafe fn teardown(fp: *mut File) -> c_int {
         (*fp).write = None;
         (*fp).seek = None;
         (*fp).close = None;
-        rc
     }
 }
 
