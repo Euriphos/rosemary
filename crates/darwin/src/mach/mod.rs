@@ -43,8 +43,13 @@ fn nanoseconds(clock: libc::clockid_t) -> u64 {
         .wrapping_add(ts.tv_nsec as u64)
 }
 
-unsafe extern "C" fn absolute_time() -> u64 {
+/// Monotonic ticks on the same timeline as guest `mach_absolute_time`.
+pub fn host_time() -> u64 {
     nanoseconds(libc::CLOCK_MONOTONIC)
+}
+
+unsafe extern "C" fn absolute_time() -> u64 {
+    host_time()
 }
 
 /// `kern_return_t mach_wait_until(uint64_t deadline)`: sleep until
@@ -115,6 +120,7 @@ exports::exports! {
         "mach_error_string" => kern::mach_error_string,
 
         "mach_task_self" => task::mach_task_self,
+        "task_self_trap" => task::task_self_trap,
         "mach_host_self" => task::mach_host_self,
         "mach_thread_self" => task::mach_thread_self,
         "task_info" => info::task_info,
@@ -186,6 +192,7 @@ exports::exports! {
         "mach_port_set_attributes" => space::mach_port_set_attributes,
         "mach_port_get_attributes" => space::mach_port_get_attributes,
         "mach_port_request_notification" => space::mach_port_request_notification,
+        "mach_port_peek" | "_kernelrpc_mach_port_peek" => msg::mach_port_peek,
 
         "vm_region_64" => vm::vm_region_64,
         "vm_region_recurse_64" | "mach_vm_region_recurse" => vm::vm_region_recurse_64,
