@@ -6,6 +6,8 @@ use std::sync::Mutex;
 
 use corefoundation::base::CFTypeRef;
 
+pub mod callbacks;
+
 /// `OSStatus`, in the two values these calls answer with.
 type OSStatus = i32;
 const SUCCESS: OSStatus = 0;
@@ -303,6 +305,8 @@ pub unsafe extern "C" fn SecItemUpdate(query: CFTypeRef, changes: CFTypeRef) -> 
 
 exports::exports! {
     functions {
+        "SecKeychainAddCallback" => callbacks::SecKeychainAddCallback,
+        "SecKeychainRemoveCallback" => callbacks::SecKeychainRemoveCallback,
         "SecItemAdd" => SecItemAdd,
         "SecItemCopyMatching" => SecItemCopyMatching,
         "SecItemDelete" => SecItemDelete,
