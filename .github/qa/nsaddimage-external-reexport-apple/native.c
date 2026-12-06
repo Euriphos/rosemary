@@ -4,10 +4,11 @@
 #include <mach-o/loader.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 int main(int argc, char **argv) {
-    assert(argc == 5);
+    assert(argc == 5 || argc == 7);
     int global = strcmp(argv[4], "global") == 0;
     void *leaf = dlopen(argv[1], RTLD_NOW | (global ? RTLD_GLOBAL : RTLD_LOCAL));
     if (!leaf) { fprintf(stderr, "leaf: %s\n", dlerror()); return 11; }
@@ -18,6 +19,14 @@ int main(int argc, char **argv) {
     if (!root) { fprintf(stderr, "root: %s\n", dlerror()); return 13; }
     const struct mach_header *header = NSAddImage(argv[3], NSADDIMAGE_OPTION_RETURN_ONLY_IF_LOADED);
     assert(header && header->magic == MH_MAGIC_64);
+    if (argc == 7) {
+        uint32_t options = (uint32_t)strtoul(argv[5], NULL, 0);
+        printf("isolated %s options=%u symbol=%s about to lookup\n", argv[4], options, argv[6]);
+        fflush(stdout);
+        NSSymbol result = NSLookupSymbolInImage(header, argv[6], options);
+        printf("isolated %s options=%u symbol=%s returned %p\n", argv[4], options, argv[6], (void *)result);
+        return 0;
+    }
     NSSymbol alias = NSLookupSymbolInImage(header, "_aliased_value", NSLOOKUPSYMBOLINIMAGE_OPTION_RETURN_ON_ERROR);
     NSSymbol whole = NSLookupSymbolInImage(header, "_external_value", NSLOOKUPSYMBOLINIMAGE_OPTION_RETURN_ON_ERROR);
     printf("%s NSLookupSymbolInImage alias=%p original=%p expected=%p\n", argv[4], alias ? NSAddressOfSymbol(alias) : NULL, whole ? NSAddressOfSymbol(whole) : NULL, expected);

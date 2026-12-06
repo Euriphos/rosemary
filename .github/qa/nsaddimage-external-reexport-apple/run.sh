@@ -12,3 +12,14 @@ clang -dynamiclib "$src/root.c" -Wl,-install_name,"$root" -Wl,-needed_library,"$
 clang -Wno-deprecated-declarations "$src/native.c" -o "$dir/probe"
 "$dir/probe" "$leaf" "$root" "$middle" local
 "$dir/probe" "$leaf" "$root" "$middle" global
+
+# Each potentially non-returning call has its own fresh process.
+for visibility in local global; do
+    for options in 0 1 2 3; do
+        for symbol in _aliased_value _external_value _root_value; do
+            status=0
+            "$dir/probe" "$leaf" "$root" "$middle" "$visibility" "$options" "$symbol" || status=$?
+            printf 'isolated status visibility=%s options=%s symbol=%s exit=%s\n' "$visibility" "$options" "$symbol" "$status"
+        done
+    done
+done
