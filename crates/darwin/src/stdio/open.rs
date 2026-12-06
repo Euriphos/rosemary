@@ -33,7 +33,7 @@ pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut
         crate::errno::set(libc::EMFILE);
         return std::ptr::null_mut();
     }
-    let fp = super::allocate();
+    let (fp, guard) = super::allocate();
     // SAFETY: a fresh stream. `ftell` after an append-mode open answers the
     // end, which `O_APPEND` alone would not until the first write.
     unsafe {
@@ -43,6 +43,8 @@ pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut
             engine::sseek(fp, 0, libc::SEEK_END);
         }
     }
+    super::publish(fp);
+    drop(guard);
     fp
 }
 
@@ -74,7 +76,7 @@ pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut File {
     if mode.cloexec && unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
         return std::ptr::null_mut();
     }
-    let fp = super::allocate();
+    let (fp, guard) = super::allocate();
     let mut flags = mode.flags;
     // A descriptor not opened for appending is appended to by seeking first.
     if mode.append && held & libc::O_APPEND == 0 {
@@ -82,6 +84,8 @@ pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut File {
     }
     // SAFETY: a fresh stream.
     unsafe { attach_fd(fp, fd, flags) };
+    super::publish(fp);
+    drop(guard);
     fp
 }
 
@@ -105,34 +109,59 @@ pub unsafe extern "C" fn freopen(
     }
     // SAFETY: the caller's mode.
     let Some(parsed) = (unsafe { Mode::parse(mode) }) else {
+        let error = crate::errno::get();
         // SAFETY: the caller's stream, which fails closed.
         unsafe { super::fclose(fp) };
+        crate::errno::set(error);
         return std::ptr::null_mut();
     };
     // SAFETY: the caller's live stream, locked for the whole reopen.
     unsafe {
         let guard = Locked::new(fp);
+        let closed = (*fp).flags == 0;
+        if closed {
+            if path.is_null() {
+                crate::errno::set(libc::EINVAL);
+                return std::ptr::null_mut();
+            }
+            // An opener may already have reserved this slot while we waited.
+            if !super::streams::reserve_closed(fp) {
+                crate::errno::set(libc::EBADF);
+                return std::ptr::null_mut();
+            }
+        }
         let (fd, wanted, was_open);
         if path.is_null() {
             // Only the mode changes, on the same descriptor.
-            if (*fp).flags & flag::WR != 0 {
-                engine::sflush(fp);
-            }
             let fd_now = c_int::from((*fp).file);
             let held = libc::fcntl(fd_now, libc::F_GETFL);
             let access = held & libc::O_ACCMODE;
             if held < 0 || (access != libc::O_RDWR && access != parsed.access) {
-                drop(guard);
-                super::fclose(fp);
-                crate::errno::set(libc::EBADF);
+                let error = if held < 0 {
+                    crate::errno::get()
+                } else {
+                    libc::EBADF
+                };
+                let _ = engine::teardown(fp);
+                guard.retire();
+                crate::errno::set(error);
                 return std::ptr::null_mut();
+            }
+            if (*fp).flags & flag::WR != 0 {
+                engine::sflush(fp);
             }
             if (held & libc::O_APPEND != 0) != parsed.append {
                 let toggled = match parsed.append {
                     true => held | libc::O_APPEND,
                     false => held & !libc::O_APPEND,
                 };
-                libc::fcntl(fd_now, libc::F_SETFL, toggled);
+                if libc::fcntl(fd_now, libc::F_SETFL, toggled) < 0 {
+                    let error = crate::errno::get();
+                    let _ = engine::teardown(fp);
+                    guard.retire();
+                    crate::errno::set(error);
+                    return std::ptr::null_mut();
+                }
             }
             if parsed.truncate {
                 libc::ftruncate(fd_now, 0);
@@ -182,14 +211,8 @@ pub unsafe extern "C" fn freopen(
             close((*fp).cookie);
         }
         engine::reset_buffers(fp);
-        if fd < 0 {
-            (*fp).flags = 0;
-            drop(guard);
-            crate::errno::set(error);
-            return std::ptr::null_mut();
-        }
         let mut fd = fd;
-        if wanted >= 0 && wanted != fd {
+        if fd >= 0 && wanted >= 0 && wanted != fd {
             if crate::net::descriptor::dup2(fd, wanted) >= 0 {
                 crate::net::descriptor::close(fd);
                 fd = wanted;
@@ -197,17 +220,25 @@ pub unsafe extern "C" fn freopen(
                 close((*fp).cookie);
             }
         }
-        if !fits(fd) {
-            crate::net::descriptor::close(fd);
-            (*fp).flags = 0;
-            drop(guard);
-            crate::errno::set(libc::EMFILE);
+        if fd < 0 || !fits(fd) {
+            let error = if fd < 0 {
+                error
+            } else {
+                crate::net::descriptor::close(fd);
+                libc::EMFILE
+            };
+            engine::clear_file(fp);
+            guard.retire();
+            crate::errno::set(error);
             return std::ptr::null_mut();
         }
         attach_fd(fp, fd, parsed.flags);
         if parsed.append {
             super::state(fp).opened_append = true;
             engine::sseek(fp, 0, libc::SEEK_END);
+        }
+        if closed {
+            super::publish(fp);
         }
         drop(guard);
         fp
@@ -223,16 +254,24 @@ pub unsafe extern "C" fn freopen(
 pub unsafe extern "C" fn fclose(fp: *mut File) -> c_int {
     // SAFETY: the caller's stream.
     unsafe {
-        if fp.is_null() || (*fp).flags == 0 {
+        if fp.is_null() {
+            crate::errno::set(libc::EFAULT);
+            return EOF;
+        }
+        let guard = Locked::new(fp);
+        if (*fp).flags == 0 {
             crate::errno::set(libc::EBADF);
             return EOF;
         }
-        let rc = {
-            let _guard = Locked::new(fp);
-            engine::teardown(fp)
-        };
-        super::release(fp);
-        rc
+        let result = engine::teardown(fp);
+        guard.retire();
+        match result {
+            Ok(()) => 0,
+            Err(error) => {
+                crate::errno::set(error);
+                EOF
+            }
+        }
     }
 }
 
