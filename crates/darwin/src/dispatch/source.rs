@@ -20,6 +20,7 @@ use crate::kqueue::Kevent;
 const EVFILT_READ: i16 = -1;
 const EVFILT_WRITE: i16 = -2;
 const EVFILT_SIGNAL: i16 = -6;
+const EVFILT_MACHPORT: i16 = -8;
 const EVFILT_USER: i16 = -10;
 
 const EV_ADD: u16 = 0x0001;
@@ -27,6 +28,11 @@ const EV_DELETE: u16 = 0x0002;
 const EV_ENABLE: u16 = 0x0004;
 const EV_CLEAR: u16 = 0x0020;
 const EV_DISPATCH: u16 = 0x0080;
+const EV_UDATA_SPECIFIC: u16 = 0x0100;
+const EV_VANISHED: u16 = 0x0200;
+
+const MACH_RCV_SYNC_PEEK: u32 = 0x8000;
+const DISPATCH_MACH_RECV_MESSAGE: u64 = 0x2;
 
 const NOTE_TRIGGER: u32 = 0x0100_0000;
 
@@ -42,9 +48,10 @@ enum Type {
     Signal,
     Vnode,
     Timer,
+    MachRecv,
 }
 
-const TYPES: [Type; 8] = [
+const TYPES: [Type; 9] = [
     Type::DataAdd,
     Type::DataOr,
     Type::DataReplace,
@@ -53,10 +60,11 @@ const TYPES: [Type; 8] = [
     Type::Signal,
     Type::Vnode,
     Type::Timer,
+    Type::MachRecv,
 ];
 
 /// One word per type; only the addresses matter.
-static TYPE_OBJECTS: [u64; 8] = [0; 8];
+static TYPE_OBJECTS: [u64; 9] = [0; 9];
 
 fn type_object(t: Type) -> u64 {
     &TYPE_OBJECTS[t as usize] as *const u64 as u64
@@ -89,6 +97,9 @@ pub fn type_vnode() -> u64 {
 }
 pub fn type_timer() -> u64 {
     type_object(Type::Timer)
+}
+pub fn type_mach_recv() -> u64 {
+    type_object(Type::MachRecv)
 }
 
 enum Handler {
@@ -127,6 +138,10 @@ struct State {
     pending: u64,
     /// The monitor's id for this source, once armed.
     id: Option<u64>,
+    /// The monitor disabled the readiness registration when it fired.
+    needs_rearm: bool,
+    /// The monitored receive right left the task's Mach namespace.
+    vanished: bool,
     /// A delivery is queued or running. A source's handler never runs
     /// alongside itself, even on a concurrent queue.
     scheduled: bool,
@@ -148,6 +163,8 @@ impl Default for State {
             suspended: 0,
             pending: 0,
             id: None,
+            needs_rearm: false,
+            vanished: false,
             scheduled: false,
             cancelled: false,
             cancel_queued: false,
@@ -202,13 +219,33 @@ impl Source {
 
     fn merge(&self, value: u64) {
         let mut state = self.lock();
+        if state.cancelled {
+            return;
+        }
         state.pending = match self.kind {
             Type::DataAdd | Type::Signal | Type::Timer => state.pending.wrapping_add(value),
             Type::DataOr | Type::Vnode => state.pending | value,
             // Readiness reports the current amount, not a sum.
-            Type::DataReplace | Type::Read | Type::Write => value,
+            Type::DataReplace | Type::Read | Type::Write | Type::MachRecv => value,
         };
+        if matches!(self.kind, Type::Read | Type::Write | Type::MachRecv) {
+            state.needs_rearm = true;
+        }
         self.schedule(&mut state);
+    }
+
+    /// Let the monitor look for more readiness after the outstanding delivery.
+    fn rearm_if_idle(&self, state: &mut State) {
+        if state.needs_rearm
+            && !state.cancelled
+            && state.suspended == 0
+            && !state.scheduled
+            && state.pending == 0
+            && let Some(id) = state.id
+        {
+            state.needs_rearm = false;
+            monitor().change(self, id, EV_ENABLE);
+        }
     }
 
     /// Queue a delivery if one is owed and none is in flight.
@@ -230,12 +267,15 @@ impl Source {
             return;
         }
         state.cancel_queued = true;
-        state.event = None;
-        let Some(handler) = state.cancel.take() else {
-            return;
-        };
-        let work = Box::into_raw(Box::new((handler, self.context())));
-        // SAFETY: `run_cancel` takes ownership of the box.
+        let handle = self.self_handle();
+        object::retain(handle);
+        let work = Box::into_raw(Box::new(Cancellation {
+            source: handle,
+            event: state.event.take(),
+            handler: state.cancel.take(),
+            context: self.context(),
+        }));
+        // Dispose handlers on their queue, without holding the source lock.
         unsafe { queue::async_f(self.queue, work as u64, run_cancel as *const () as u64) };
     }
 
@@ -245,10 +285,31 @@ impl Source {
     }
 }
 
+struct Cancellation {
+    source: u64,
+    event: Option<std::sync::Arc<Handler>>,
+    handler: Option<Handler>,
+    context: u64,
+}
+
 unsafe extern "C" fn run_cancel(work: *mut c_void) {
     // SAFETY: boxed by `finish_cancel` and run once.
-    let work = unsafe { Box::from_raw(work as *mut (Handler, u64)) };
-    unsafe { work.0.run(work.1) };
+    let work = unsafe { Box::from_raw(work as *mut Cancellation) };
+    if let Some(s) = unsafe { source(work.source) } {
+        s.lock().pending = 0;
+        s.data.store(0, Ordering::Release);
+    }
+    let Cancellation {
+        source,
+        event,
+        handler,
+        context,
+    } = *work;
+    drop(event);
+    if let Some(handler) = handler {
+        unsafe { handler.run(context) };
+    }
+    unsafe { object::release(source) };
 }
 
 /// Run one delivery on the target queue.
@@ -262,7 +323,10 @@ unsafe extern "C" fn deliver(context: *mut c_void) {
         let mut state = s.lock();
         let data = std::mem::take(&mut state.pending);
         s.data.store(data, Ordering::Release);
-        if state.cancelled || data == 0 {
+        if state.cancelled || state.suspended > 0 || data == 0 {
+            if state.suspended > 0 && !state.cancelled {
+                state.pending = data;
+            }
             None
         } else {
             state.event.clone()
@@ -278,14 +342,8 @@ unsafe extern "C" fn deliver(context: *mut c_void) {
         if state.cancelled {
             s.finish_cancel(&mut state);
         } else {
-            // Level-triggered readiness was disabled when it fired, so the
-            // handler had the chance to consume it first.
-            if matches!(s.kind, Type::Read | Type::Write)
-                && let Some(id) = state.id
-            {
-                monitor().change(s, id, EV_ENABLE);
-            }
             s.schedule(&mut state);
+            s.rearm_if_idle(&mut state);
         }
     }
     // SAFETY: the reference `schedule` took.
@@ -355,6 +413,7 @@ impl Monitor {
             Type::Read => Some(EVFILT_READ),
             Type::Write => Some(EVFILT_WRITE),
             Type::Signal => Some(EVFILT_SIGNAL),
+            Type::MachRecv => Some(EVFILT_MACHPORT),
             _ => None,
         }
     }
@@ -366,7 +425,12 @@ impl Monitor {
         self.submit(&Kevent {
             ident: s.handle as usize,
             filter,
-            flags,
+            flags: flags
+                | if s.kind == Type::MachRecv {
+                    EV_UDATA_SPECIFIC
+                } else {
+                    0
+                },
             udata: id as usize,
             ..Kevent::default()
         });
@@ -385,6 +449,7 @@ impl Monitor {
             .insert(id, handle);
         let flags = match filter {
             EVFILT_SIGNAL => EV_ADD,
+            EVFILT_MACHPORT => EV_ADD | EV_DISPATCH | EV_UDATA_SPECIFIC | EV_VANISHED,
             _ => EV_ADD | EV_DISPATCH,
         };
         let added = self.submit(&Kevent {
@@ -407,7 +472,13 @@ impl Monitor {
             self.submit(&Kevent {
                 ident: s.handle as usize,
                 filter,
-                flags: EV_DELETE,
+                flags: EV_DELETE
+                    | if s.kind == Type::MachRecv {
+                        EV_ENABLE | EV_UDATA_SPECIFIC
+                    } else {
+                        0
+                    },
+                udata: id as usize,
                 ..Kevent::default()
             });
         }
@@ -462,12 +533,24 @@ fn run_monitor(kq: c_int) {
             };
             // SAFETY: the reference just taken.
             if let Some(s) = unsafe { source(handle) } {
-                // Zero readable bytes at end of file is still an event.
-                let value = match s.kind {
-                    Type::Signal => event.data.max(1) as u64,
-                    _ => (event.data as u64).max(1),
-                };
-                s.merge(value);
+                if event.flags & EV_VANISHED != 0 {
+                    let mut state = s.lock();
+                    if state.id == Some(id) {
+                        state.id = None;
+                        state.vanished = true;
+                        state.pending = 0;
+                        state.needs_rearm = false;
+                        monitor.disarm(s, id);
+                    }
+                } else {
+                    // Zero readable bytes at end of file is still an event.
+                    let value = match s.kind {
+                        Type::Signal => event.data.max(1) as u64,
+                        Type::MachRecv => DISPATCH_MACH_RECV_MESSAGE,
+                        _ => (event.data as u64).max(1),
+                    };
+                    s.merge(value);
+                }
             }
             // SAFETY: as above.
             unsafe { object::release(handle) };
@@ -480,6 +563,20 @@ fn run_monitor(kq: c_int) {
 pub unsafe extern "C" fn create(kind: u64, handle: u64, mask: u64, target: u64) -> u64 {
     let Some(kind) = type_of(kind) else {
         return 0;
+    };
+    let (handle, mask) = if kind == Type::MachRecv {
+        let mask = mask as u32;
+        if handle == 0 || mask & !MACH_RCV_SYNC_PEEK != 0 {
+            return 0;
+        }
+        if mask & MACH_RCV_SYNC_PEEK != 0 {
+            // FIXME (ACCURACY): the Mach kqueue backend lacks sync-peek QoS policy.
+            eprintln!("rosemary: dispatch: Mach receive sync-peek is unsupported");
+            return 0;
+        }
+        (u64::from(handle as u32), u64::from(mask))
+    } else {
+        (handle, mask)
     };
     if kind == Type::Vnode {
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -514,12 +611,18 @@ fn set_handler(handle: u64, handler: Option<Handler>, cancel: bool) {
     let Some(s) = (unsafe { source(handle) }) else {
         return;
     };
-    let mut state = s.lock();
-    if cancel {
-        state.cancel = handler;
-    } else {
-        state.event = handler.map(std::sync::Arc::new);
-    }
+    let (old_event, old_cancel) = {
+        let mut state = s.lock();
+        if cancel {
+            (None, std::mem::replace(&mut state.cancel, handler))
+        } else {
+            (
+                std::mem::replace(&mut state.event, handler.map(std::sync::Arc::new)),
+                None,
+            )
+        }
+    };
+    drop((old_event, old_cancel));
 }
 
 fn block_handler(block: u64) -> Option<Handler> {
@@ -558,19 +661,17 @@ pub unsafe extern "C" fn cancel(handle: u64) {
     let Some(s) = (unsafe { source(handle) }) else {
         return;
     };
-    let id = {
-        let mut state = s.lock();
-        if state.cancelled {
-            return;
-        }
-        state.cancelled = true;
-        s.timer_changed.notify_all();
-        state.id.take()
-    };
-    if let Some(id) = id {
+    let mut state = s.lock();
+    if state.cancelled {
+        return;
+    }
+    state.cancelled = true;
+    s.timer_changed.notify_all();
+    // Delivery and resume can also schedule cancellation. Keep the source
+    // locked until its watch is gone and the cancel handler may close the right.
+    if let Some(id) = state.id.take() {
         monitor().disarm(s, id);
     }
-    let mut state = s.lock();
     s.finish_cancel(&mut state);
 }
 
@@ -629,20 +730,13 @@ pub(crate) fn resume(handle: u64) -> bool {
             state.timer_running = true;
             start_timer(s);
         }
-    } else if state.id.is_none() && !state.cancelled {
-        drop(state);
+    } else if state.id.is_none() && !state.cancelled && !state.vanished {
+        // Publish the id before an already-ready port can finish its handler.
         let id = monitor().arm(s);
-        state = s.lock();
-        if state.cancelled {
-            drop(state);
-            if let Some(id) = id {
-                monitor().disarm(s, id);
-            }
-            return true;
-        }
         state.id = id;
     }
     s.schedule(&mut state);
+    s.rearm_if_idle(&mut state);
     s.finish_cancel(&mut state);
     true
 }
@@ -745,6 +839,10 @@ pub(crate) fn suspend(handle: u64) -> bool {
     s.lock().suspended += 1;
     true
 }
+
+#[cfg(test)]
+#[path = "source_mach_tests.rs"]
+mod mach_tests;
 
 #[cfg(test)]
 mod tests {
