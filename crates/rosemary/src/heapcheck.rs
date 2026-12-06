@@ -105,22 +105,24 @@ unsafe extern "C" fn checked_realloc(p: *mut c_void, size: usize, ra: u64) -> *m
 
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
-    ".globl rosemary_checked_free",
-    "rosemary_checked_free:",
+    ".globl {entry}",
+    "{entry}:",
     // The return address is still at the top of the stack, so it becomes the
     // second argument and the tail jump leaves the frame exactly as `free`
     // would have left it.
     "mov rsi, [rsp]",
     "jmp {inner}",
+    entry = sym rosemary_checked_free,
     inner = sym checked_free,
 );
 
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
-    ".globl rosemary_checked_realloc",
-    "rosemary_checked_realloc:",
+    ".globl {entry}",
+    "{entry}:",
     "mov rdx, [rsp]",
     "jmp {inner}",
+    entry = sym rosemary_checked_realloc,
     inner = sym checked_realloc,
 );
 
