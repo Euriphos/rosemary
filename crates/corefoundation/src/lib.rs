@@ -266,7 +266,6 @@ exports::exports! {
         diskarbitration,
         fsevents,
         urlresource,
-        sysconfig,
         stream,
     }
 }
@@ -467,7 +466,6 @@ pub fn data_symbols() -> Vec<(String, u64)> {
     out.extend(preferences::data_symbols());
     out.extend(diskarbitration::data_symbols());
     out.extend(urlresource::data_symbols());
-    out.extend(sysconfig::data_symbols());
     out
 }
 
