@@ -33,11 +33,13 @@ pub struct Stat {
 }
 
 impl DarwinTranslation<libc::stat> for Stat {
+    // Host stat field widths vary by OS. Conversions may be identities on macOS.
+    #[allow(clippy::useless_conversion)]
     fn to_host(&self) -> libc::stat {
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         stat.st_dev = self.dev as _;
-        stat.st_mode = self.mode;
-        stat.st_nlink = self.nlink;
+        stat.st_mode = self.mode.into();
+        stat.st_nlink = self.nlink.into();
         stat.st_ino = self.ino;
         stat.st_uid = self.uid;
         stat.st_gid = self.gid;
@@ -50,7 +52,7 @@ impl DarwinTranslation<libc::stat> for Stat {
         stat.st_ctime_nsec = self.ctime.nsec;
         stat.st_size = self.size;
         stat.st_blocks = self.blocks;
-        stat.st_blksize = self.blksize;
+        stat.st_blksize = self.blksize.into();
         #[cfg(target_os = "macos")]
         {
             stat.st_birthtime = self.birthtime.sec;
