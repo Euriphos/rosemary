@@ -204,16 +204,23 @@ pub(crate) unsafe fn give_back(deallocator: CFAllocatorRef, buffer: *mut c_void)
     }
 }
 
-/// Hand a foreign object back to the CoreFoundation that made it.
+enum RetainRoute {
+    Local,
+    Opaque,
+    #[cfg(target_os = "macos")]
+    Forwarded,
+}
+
+/// Hand a foreign object back to the CoreFoundation that made it, or
+/// classify which local ownership system is responsible for it.
 ///
-/// Returns whether it did. See [`crate::foreign`]: the alternative is reading
-/// Apple's object as one of this runtime's, which walks a class structure that
-/// is not there.
+/// See [`crate::foreign`]: interpreting Apple's object as one of this
+/// runtime's would walk a class structure that is not there.
 #[cfg(target_os = "macos")]
-unsafe fn forwarded(name: &std::ffi::CStr, object: CFTypeRef) -> bool {
+unsafe fn retain_route(name: &std::ffi::CStr, object: CFTypeRef) -> RetainRoute {
     // SAFETY: null or an object.
     if !unsafe { crate::foreign::is(object) } {
-        return false;
+        return RetainRoute::Local;
     }
     if std::env::var_os("ROSEMARY_TRACE_FOREIGN_CF").is_some() {
         eprintln!(
@@ -221,10 +228,9 @@ unsafe fn forwarded(name: &std::ffi::CStr, object: CFTypeRef) -> bool {
             name.to_string_lossy()
         );
     }
-    // A handle of this tree's that has no isa to read. Nothing to forward and
-    // nothing to count: see [`crate::base::is_opaque`].
+    // A handle of this tree's that has no Objective-C isa.
     if crate::base::is_opaque(object) {
-        return true;
+        return RetainRoute::Opaque;
     }
     if !crate::foreign::forwarding() {
         objc::fail!(
@@ -247,37 +253,50 @@ unsafe fn forwarded(name: &std::ffi::CStr, object: CFTypeRef) -> bool {
         let f: unsafe extern "C" fn(CFTypeRef) -> CFTypeRef = std::mem::transmute(f);
         f(object);
     }
-    true
+    RetainRoute::Forwarded
 }
 
 /// Off Darwin every object the guest holds is this runtime's, so there is
 /// nothing to forward and nothing to check for.
 #[cfg(not(target_os = "macos"))]
-unsafe fn forwarded(_name: &std::ffi::CStr, object: CFTypeRef) -> bool {
+unsafe fn retain_route(_name: &std::ffi::CStr, object: CFTypeRef) -> RetainRoute {
     // The opaque handles are here too - `IOHIDDeviceRef` is one on every host -
     // even though a foreign object is not.
-    crate::base::is_opaque(object)
+    if crate::base::is_opaque(object) {
+        RetainRoute::Opaque
+    } else {
+        RetainRoute::Local
+    }
 }
 
 pub unsafe extern "C" fn CFRetain(object: CFTypeRef) -> CFTypeRef {
-    if unsafe { forwarded(c"CFRetain", object) } {
-        return object;
+    match unsafe { retain_route(c"CFRetain", object) } {
+        RetainRoute::Local => objc::arc::retain(object as Id) as CFTypeRef,
+        RetainRoute::Opaque => {
+            unsafe { runloop::cf_retain(object) };
+            object
+        }
+        #[cfg(target_os = "macos")]
+        RetainRoute::Forwarded => object,
     }
-    objc::arc::retain(object as Id) as CFTypeRef
 }
 
 pub unsafe extern "C" fn CFRelease(object: CFTypeRef) {
-    if unsafe { forwarded(c"CFRelease", object) } {
-        return;
+    match unsafe { retain_route(c"CFRelease", object) } {
+        RetainRoute::Local => objc::arc::release(object as Id),
+        RetainRoute::Opaque => unsafe { runloop::cf_release(object) },
+        #[cfg(target_os = "macos")]
+        RetainRoute::Forwarded => {}
     }
-    objc::arc::release(object as Id);
 }
 
 pub unsafe extern "C" fn CFAutorelease(object: CFTypeRef) -> CFTypeRef {
-    if unsafe { forwarded(c"CFAutorelease", object) } {
-        return object;
+    match unsafe { retain_route(c"CFAutorelease", object) } {
+        RetainRoute::Local => objc::arc::autorelease(object as Id) as CFTypeRef,
+        RetainRoute::Opaque => object,
+        #[cfg(target_os = "macos")]
+        RetainRoute::Forwarded => object,
     }
-    objc::arc::autorelease(object as Id) as CFTypeRef
 }
 
 /// `CFTypeRef CFMakeCollectable(CFTypeRef cf)`.
@@ -290,7 +309,7 @@ pub unsafe extern "C" fn CFMakeCollectable(object: CFTypeRef) -> CFTypeRef {
 
 pub unsafe extern "C" fn CFGetRetainCount(object: CFTypeRef) -> CFIndex {
     if crate::base::is_opaque(object) {
-        return 1;
+        return unsafe { runloop::cf_retain_count(object) }.unwrap_or(1);
     }
     objc::arc::retain_count(object as Id) as CFIndex
 }
