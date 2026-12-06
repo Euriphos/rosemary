@@ -1015,6 +1015,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CGDisplayIOServicePort", U32, U32),
     sig!("CGDisplayIsMain", I32, U32),
     sig!("CGDisplayIsBuiltin", I32, U32),
+    sig!("CGDisplayUsesForceToGray", U8),
+    sig!("SLDisplayUsesForceToGray", U8),
     sig!("CGDisplayIsOnline", I32, U32),
     sig!("CGDisplayIsAsleep", I32, U32),
     sig!("CGDisplaySerialNumber", U32, U32),
