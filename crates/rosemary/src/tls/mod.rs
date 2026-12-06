@@ -80,12 +80,11 @@ pub fn exit() {
     state::exit();
 }
 
-/// Darwin's `void exit(int)`: the calling thread's thread-local terminators first,
-/// then the host's `exit` and with it every `atexit` handler.
+/// Darwin's `void exit(int)`: the calling thread's thread-local terminators
+/// first, then the process's `atexit` handlers.
 pub extern "C" fn darwin_exit(status: i32) -> ! {
     exit();
-    // SAFETY: ends the process; nothing here is borrowed across it.
-    unsafe { libc::exit(status) }
+    darwin::exit::exit_process(status)
 }
 
 /// Whether `symbol` names dyld's bootstrap, which [`register`] replaces in every

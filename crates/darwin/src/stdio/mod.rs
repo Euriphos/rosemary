@@ -350,14 +350,14 @@ pub(crate) use streams::{allocate, every_stream, publish};
 pub fn register_cleanup() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        // Not `fflush(NULL)`: a stream another thread holds at exit is
-        // skipped rather than waited on forever.
-        extern "C" fn cleanup() {
-            api::flush_all(false);
-        }
         // SAFETY: a plain `extern "C"` function with no captures.
-        unsafe { libc::atexit(cleanup) };
+        unsafe { libc::atexit(flush_at_exit) };
     });
+}
+
+/// Skip streams that another thread still holds at process exit.
+pub(crate) extern "C" fn flush_at_exit() {
+    api::flush_all(false);
 }
 
 /// The guest's current `stdin`, for a shim that reads what the guest would.
