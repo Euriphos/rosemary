@@ -1703,13 +1703,45 @@ mod tests {
         assert_eq!(&buf[..len - 1], b"x86_64");
     }
 
-    /// A name and its MIB must report the same value or the same absence.
+    /// A name and its MIB must agree, allowing independent live host samples.
     #[test]
     #[cfg(not(target_os = "macos"))]
     fn every_named_key_agrees_with_its_mib() {
         let _held = lock_guest_arch(GuestArch::X86_64);
         for key in KEYS {
-            assert_eq!(ask_name(key.name), ask(key.mib), "{}", key.name);
+            let by_name = ask_name(key.name);
+            let by_mib = ask(key.mib);
+            match key.mib {
+                [CTL_VM, VM_SWAPUSAGE] if cfg!(target_os = "linux") => {
+                    let mut mib = [0; 2];
+                    let mut len = mib.len();
+                    // SAFETY: the name is terminated and the output buffers are writable.
+                    let rc = unsafe {
+                        sysctlnametomib(c"vm.swapusage".as_ptr(), mib.as_mut_ptr(), &mut len)
+                    };
+                    assert_eq!(rc, 0);
+                    assert_eq!(&mib[..len], key.mib);
+
+                    for sample in [by_name, by_mib] {
+                        let sample = sample.expect("vm.swapusage is answered");
+                        assert_eq!(sample.len(), 32);
+                        let total = u64::from_ne_bytes(sample[0..8].try_into().unwrap());
+                        let free = u64::from_ne_bytes(sample[8..16].try_into().unwrap());
+                        let used = u64::from_ne_bytes(sample[16..24].try_into().unwrap());
+                        assert_eq!(free.checked_add(used), Some(total));
+                        assert_eq!(sample[24..28], page_size().to_ne_bytes());
+                        assert_eq!(sample[28..32], 0u32.to_ne_bytes());
+                    }
+                }
+                [CTL_KERN, KERN_MEMORYSTATUS_LEVEL] => {
+                    for sample in [by_name, by_mib] {
+                        let bytes = sample.expect("kern.memorystatus_level is answered");
+                        let level = u32::from_ne_bytes(bytes.try_into().unwrap());
+                        assert!(level <= 100);
+                    }
+                }
+                _ => assert_eq!(by_name, by_mib, "{}", key.name),
+            }
         }
     }
 
