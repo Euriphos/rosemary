@@ -334,8 +334,15 @@ pub(crate) fn forget(layer: Id) {
     let node = {
         let mut nodes = NODES.lock().unwrap_or_else(|e| e.into_inner());
         let Some(nodes) = nodes.as_mut() else { return };
-        let Some(node) = nodes.remove(&(layer as usize)) else { return };
-        for child in node.sublayers.iter().copied().chain((node.mask != 0).then_some(node.mask)) {
+        let Some(node) = nodes.remove(&(layer as usize)) else {
+            return;
+        };
+        for child in node
+            .sublayers
+            .iter()
+            .copied()
+            .chain((node.mask != 0).then_some(node.mask))
+        {
             if let Some(child) = nodes.get_mut(&child) {
                 child.superlayer = 0;
             }
@@ -349,7 +356,11 @@ pub(crate) fn forget(layer: Id) {
         registered.remove(&(layer as usize));
         SCENE_ANIMATION_COUNT.store(registered.len(), Ordering::Release);
     }
-    for child in node.sublayers.into_iter().chain((node.mask != 0).then_some(node.mask)) {
+    for child in node
+        .sublayers
+        .into_iter()
+        .chain((node.mask != 0).then_some(node.mask))
+    {
         objc::arc::release(child as Id);
     }
     for (_, running) in &node.animations {
@@ -1043,7 +1054,9 @@ fn resized_frame(frame: NSRect, old: NSSize, new: NSSize, mask: u32) -> NSRect {
 
 /// Take a child out of either its parent's list or the separate mask slot.
 fn unlink(nodes: &mut HashMap<usize, Node>, child: usize, parent: usize) -> bool {
-    let Some(node) = nodes.get_mut(&parent) else { return false };
+    let Some(node) = nodes.get_mut(&parent) else {
+        return false;
+    };
     if node.mask == child {
         node.mask = 0;
         return true;
@@ -1057,7 +1070,9 @@ fn detach(layer: Id) {
     let changed_parent = {
         let mut nodes = NODES.lock().unwrap_or_else(|e| e.into_inner());
         let Some(nodes) = nodes.as_mut() else { return };
-        let Some(child) = nodes.get_mut(&(layer as usize)) else { return };
+        let Some(child) = nodes.get_mut(&(layer as usize)) else {
+            return;
+        };
         let parent = std::mem::take(&mut child.superlayer);
         unlink(nodes, layer as usize, parent).then_some(parent as Id)
     };
@@ -1083,7 +1098,9 @@ fn attach(receiver: Id, layer: Id, placement: Placement) {
     let updates = (|| {
         let mut nodes = NODES.lock().unwrap_or_else(|e| e.into_inner());
         let nodes = nodes.get_or_insert_with(HashMap::new);
-        if matches!(placement, Placement::Mask) && nodes.get(&parent).map_or(0, |node| node.mask) == child {
+        if matches!(placement, Placement::Mask)
+            && nodes.get(&parent).map_or(0, |node| node.mask) == child
+        {
             return None;
         }
         // A mask is a child for ownership and autoresizing purposes. As with
@@ -1109,7 +1126,9 @@ fn attach(receiver: Id, layer: Id, placement: Placement) {
         let old_mask = match placement {
             Placement::Mask => std::mem::replace(&mut owner.mask, child),
             Placement::Sublayer(index) => {
-                let at = index.unwrap_or(owner.sublayers.len()).min(owner.sublayers.len());
+                let at = index
+                    .unwrap_or(owner.sublayers.len())
+                    .min(owner.sublayers.len());
                 owner.sublayers.insert(at, child);
                 0
             }
