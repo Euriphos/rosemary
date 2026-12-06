@@ -1,6 +1,6 @@
 //! NSRunLoop is the Objective-C wrapper of one thread's existing CFRunLoop.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -31,7 +31,7 @@ impl Drop for Retained {
 
 pub(crate) struct State {
     pub(crate) cf: Arc<cf::RunLoop>,
-    ordered: Mutex<Vec<Pending>>,
+    ordered: Mutex<Ordered>,
     pub(crate) delayed: Mutex<Vec<Weak<Retained>>>,
 }
 
@@ -43,14 +43,45 @@ struct RunLoop {
 
 static MAIN: OnceLock<usize> = OnceLock::new();
 thread_local! {
-    static CURRENT: OnceCell<Retained> = const { OnceCell::new() };
+    static CURRENT: OnceCell<WorkerLoop> = const { OnceCell::new() };
+    // Non-destructing TLS: CURRENT is already inaccessible while dropping.
+    static EXIT: Cell<Exit> = const { Cell::new(Exit::Live) };
+}
+
+#[derive(Clone, Copy)]
+enum Exit {
+    Live,
+    Releasing(Id),
+    Finished,
+}
+
+struct WorkerLoop(Retained);
+
+impl Drop for WorkerLoop {
+    fn drop(&mut self) {
+        let object = self.0.get();
+        if objc::arc::retain_count(object) != 1 {
+            EXIT.set(Exit::Finished);
+            return; // A caller still owns the wrapper and its pending state.
+        }
+        // Keep the worker's actual NS/CF pair accessible while releasing the
+        // targets that the loop owned. Their -dealloc methods may ask for the
+        // current loop. The wrapper still has its thread's strong reference.
+        EXIT.set(Exit::Releasing(object));
+        let pool = objc::arc::pool_push();
+        if let Some(state) = state(object) {
+            state.close_ordered();
+        }
+        objc::arc::pool_pop(pool);
+        EXIT.set(Exit::Finished);
+    }
 }
 
 fn wrapper(cf: Arc<cf::RunLoop>) -> Id {
     let class = objc::class::lookup(c"NSRunLoop").expect("registered by runloop::install");
     let state = Arc::new(State {
         cf,
-        ordered: Mutex::new(Vec::new()),
+        ordered: Mutex::new(Ordered::default()),
         delayed: Mutex::new(Vec::new()),
     });
     // SAFETY: this is the layout NSRunLoop was registered with.
@@ -67,9 +98,18 @@ fn current_object() -> Id {
     if unsafe { darwin::pthread::main_np() } != 0 {
         return main_object();
     }
+    match EXIT.get() {
+        Exit::Releasing(object) => return object,
+        Exit::Finished => return std::ptr::null_mut(),
+        Exit::Live => {}
+    }
+    // Register the CF owner before the wrapper, so it remains current while
+    // the wrapper releases its Objective-C participants at thread exit.
+    let cf = cf::current();
     CURRENT
         .try_with(|cell| {
-            cell.get_or_init(|| Retained(wrapper(cf::current()) as usize))
+            cell.get_or_init(|| WorkerLoop(Retained(wrapper(cf) as usize)))
+                .0
                 .get()
         })
         .unwrap_or_default()
@@ -195,20 +235,43 @@ struct Pending {
     observer: Arc<cf::Observer>,
 }
 
+#[derive(Default)]
+struct Ordered {
+    closing: bool,
+    pending: Vec<Pending>,
+}
+
 impl State {
     fn take(&self, request: &Perform) -> Option<Pending> {
         let pending = {
             let mut queue = self.ordered.lock().unwrap_or_else(|e| e.into_inner());
             let index = queue
+                .pending
                 .iter()
                 .position(|p| std::ptr::eq(p.request.as_ref(), request))?;
-            queue.remove(index)
+            queue.pending.remove(index)
         };
+        self.detach(&pending);
+        Some(pending)
+    }
+
+    fn detach(&self, pending: &Pending) {
         pending.observer.invalidate();
         for mode in &pending.request.modes {
             self.cf.remove_observer(&pending.observer, mode);
         }
-        Some(pending)
+    }
+
+    fn close_ordered(&self) {
+        let pending = {
+            let mut queue = self.ordered.lock().unwrap_or_else(|e| e.into_inner());
+            queue.closing = true;
+            std::mem::take(&mut queue.pending)
+        };
+        for request in pending {
+            self.detach(&request);
+            // Drops both the target and argument outside the queue lock.
+        }
     }
 }
 
@@ -270,7 +333,10 @@ unsafe extern "C" fn perform(
     // Publish the request before exposing the observer to its owner. Keep the
     // lock through registration so firing/cancelling can remove every mode.
     let mut queue = state.ordered.lock().unwrap_or_else(|e| e.into_inner());
-    queue.push(Pending {
+    if queue.closing {
+        return;
+    }
+    queue.pending.push(Pending {
         request: Arc::clone(&request),
         observer: Arc::clone(&observer),
     });
@@ -296,6 +362,7 @@ fn cancel(object: Id, filter: impl Fn(&Perform) -> bool) {
         .ordered
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .pending
         .clone();
     for pending in pending {
         // Never run -isEqual: or release a guest object under the queue lock.
@@ -346,6 +413,72 @@ pub(crate) fn install() {
 mod tests {
     use super::*;
     use corefoundation::callbacks::Policy;
+
+    #[test]
+    fn a_released_ordered_target_sees_its_original_run_loop_on_worker_exit() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static OBSERVED: AtomicU8 = AtomicU8::new(0);
+
+        #[repr(C)]
+        struct Target {
+            isa: *const c_void,
+            expected: Id,
+        }
+
+        unsafe extern "C" fn target_dealloc(object: Id, _sel: Sel) {
+            let expected = unsafe { (*object.cast::<Target>()).expected };
+            let class = objc::class::ptr(objc::class::lookup(c"NSRunLoop").unwrap()) as Id;
+            let send: unsafe extern "C" fn(Id, Sel) -> Id =
+                unsafe { std::mem::transmute(objc::msg::entry()) };
+            let loop_ =
+                unsafe { darwin::call_as_darwin!(send(class, objc::sel::get("currentRunLoop"))) };
+            let sel = objc::sel::get("getCFRunLoop");
+            let same_cf =
+                !loop_.is_null() && unsafe { get_cf(loop_, sel) == api::CFRunLoopGetCurrent() };
+            OBSERVED.store(
+                1 | (u8::from(loop_ == expected) << 1) | (u8::from(same_cf) << 2),
+                Ordering::Release,
+            );
+            objc::arc::finalize(object);
+        }
+
+        crate::bootstrap();
+        std::thread::spawn(|| unsafe {
+            let class = corefoundation::base::register(
+                c"RosemaryWorkerExitOrderedTarget",
+                None,
+                size_of::<Target>(),
+                false,
+            );
+            methods!(class, { "dealloc" => target_dealloc, c"v16@0:8"; });
+            let target = corefoundation::base::allocate::<Target>(class);
+            let loop_ = current_object();
+            (*target).expected = loop_;
+            let mode = crate::string::from_str("NeverDrained");
+            let modes = corefoundation::collections::new_array(
+                &[mode.cast()],
+                Policy::from_type_callbacks(),
+                false,
+            );
+            let sel = objc::sel::get("neverCalled:");
+            perform(
+                loop_,
+                sel,
+                sel,
+                target.cast(),
+                std::ptr::null_mut(),
+                0,
+                modes.cast_mut(),
+            );
+            api::CFRelease(modes);
+            objc::arc::release(mode);
+            objc::arc::release(target.cast());
+            assert_eq!(OBSERVED.load(Ordering::Acquire), 0);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(OBSERVED.load(Ordering::Acquire), 7);
+    }
 
     #[test]
     fn current_and_main_wrap_the_existing_cf_loop_with_thread_affinity() {
