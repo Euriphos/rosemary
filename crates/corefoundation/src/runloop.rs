@@ -292,6 +292,8 @@ pub struct RunLoop {
     retains: AtomicUsize,
     /// Explicit CFRetain calls, independent of holds owned by Rust guards.
     guest_retains: AtomicUsize,
+    /// Set only by the public main-loop getters, not by implicit main-loop use.
+    main_published: AtomicBool,
     modes: Mutex<BTreeMap<String, Mode>>,
     /// What `kCFRunLoopCommonModes` stands for: the modes in the set, and every
     /// item added under the alias, which a mode joining the set later receives.
@@ -327,6 +329,7 @@ impl RunLoop {
         RunLoop {
             retains: AtomicUsize::new(1),
             guest_retains: AtomicUsize::new(0),
+            main_published: AtomicBool::new(false),
             modes: Mutex::new(BTreeMap::new()),
             common: Mutex::new(Common {
                 names: vec![DEFAULT_MODE.to_string()],
@@ -894,9 +897,16 @@ pub(crate) unsafe fn cf_autorelease(object: CFTypeRef) {
 /// The caller has a live CF object.
 pub(crate) unsafe fn cf_retain_count(pointer: CFTypeRef) -> Option<isize> {
     let pointer = run_loop_handle(pointer)?;
+    let loop_ = unsafe { &*pointer };
+    if loop_.main_published.load(Ordering::Acquire) {
+        // The immortal main CFRunLoop's native 64-bit retain-count sentinel.
+        // Still balance explicit C/RAII references, including ones taken
+        // before publication, rather than pinning those Arc references too.
+        return Some(((1_i64 << 60) - 1) as isize);
+    }
     // Short-lived Rust snapshots can still keep a borrowed object live after
     // a thread's final permanent owner releases it.
-    Some(unsafe { &*pointer }.retains.load(Ordering::Relaxed).max(1) as isize)
+    Some(loop_.retains.load(Ordering::Relaxed).max(1) as isize)
 }
 
 /// Build an observer.
@@ -1201,6 +1211,15 @@ pub fn main() -> Arc<RunLoop> {
     main
 }
 
+/// Publish the main loop, as CFRunLoopGetMain and +[NSRunLoop mainRunLoop]
+/// do. Internal loop users and the public current getters leave its retain
+/// count ordinary until an actual public main getter is called.
+pub fn main_for_guest() -> Arc<RunLoop> {
+    let loop_ = main();
+    loop_.main_published.store(true, Ordering::Release);
+    loop_
+}
+
 /// Work sent to the main queue ends the main loop's wait, as the queue's port
 /// does on a Mac.
 fn wake_main() {
@@ -1217,6 +1236,53 @@ fn fresh() -> Arc<RunLoop> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn the_public_main_getter_marks_main_immortal_but_balances_existing_retains() {
+        const CHILD: &str = "ROSEMARY_TEST_CF_MAIN_PUBLICATION_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // A main getter marks this process's loop forever. Run in an
+            // isolated child so the order of XCTest-like fixtures cannot
+            // accidentally establish or erase the before state.
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "runloop::tests::the_public_main_getter_marks_main_immortal_but_balances_existing_retains",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        crate::bootstrap();
+        use crate::api::{CFAutorelease, CFGetRetainCount, CFRelease, CFRetain, CFRunLoopGetMain};
+        let main = main();
+        let original = Arc::as_ptr(&main).cast();
+        let baseline = Arc::strong_count(&main);
+        unsafe {
+            assert_eq!(CFGetRetainCount(original), 1);
+            CFRetain(original);
+            assert_eq!(CFGetRetainCount(original), 2);
+            assert_eq!(Arc::strong_count(&main), baseline + 1);
+            assert_eq!(CFRunLoopGetMain(), original);
+            let immortal = ((1_i64 << 60) - 1) as isize;
+            assert_eq!(CFGetRetainCount(original), immortal);
+            CFRelease(original);
+            assert_eq!(Arc::strong_count(&main), baseline);
+            let pool = objc::arc::pool_push();
+            CFAutorelease(CFRetain(original));
+            assert_eq!(Arc::strong_count(&main), baseline + 1);
+            assert_eq!(CFGetRetainCount(original), immortal);
+            objc::arc::pool_pop(pool);
+            assert_eq!(Arc::strong_count(&main), baseline);
+        }
+    }
 
     #[test]
     fn autoreleasing_a_retained_run_loop_drops_only_the_pools_reference() {
