@@ -85,12 +85,8 @@ pub(crate) fn rect_argument(
     })
 }
 
-/// `void CGContextClearRect(CGContextRef, CGRect)`
-fn context_clear_rect(
-    symbol: &str,
-    ctx: &mut RegisterContext,
-    mem: &mut dyn GuestMemory,
-) -> Result<()> {
+/// `void CGContextClearRect/FillRect(CGContextRef, CGRect)`
+fn context_rect(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
     let host = host_or_refuse(symbol)?;
     let rect = rect_argument(symbol, ctx, mem, 0)?;
     // SAFETY: the symbol [`shim_for`] matched, which is
@@ -293,9 +289,10 @@ pub fn shim_for(name: &str) -> Option<Shim> {
         // than thirty-two, so it is the agreeing case rather than the
         // disagreeing one, and it still cannot be a table entry.
         "CGDisplayScreenSize" => Some(bind!("CGDisplayScreenSize" => screen_size_of_display)),
-        // The bitmap-context pair, which is how a `CGImage` becomes texture
-        // bytes: a `CGRect` **argument**, passed on the guest's stack.
-        "CGContextClearRect" => Some(bind!("CGContextClearRect" => context_clear_rect)),
+        // The bitmap-context operations take a CGRect **argument**, passed
+        // on the guest's stack.
+        "CGContextClearRect" => Some(bind!("CGContextClearRect" => context_rect)),
+        "CGContextFillRect" => Some(bind!("CGContextFillRect" => context_rect)),
         "CGContextDrawImage" => Some(bind!("CGContextDrawImage" => context_draw_image)),
         "CGEventGetLocation" => Some(bind!("CGEventGetLocation" => event_location)),
         "NSInsetRect" => Some(bind!("NSInsetRect" => inset_rect)),
