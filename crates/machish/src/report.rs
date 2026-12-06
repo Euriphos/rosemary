@@ -4,6 +4,7 @@ use core::ops::Range;
 
 use crate::error::{Error, Result};
 use crate::fixups::BindKind;
+use crate::image::DependencyKind;
 use crate::raw::Word;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +79,25 @@ pub struct Interposition {
     pub replacee: Word,
 }
 
+/// The concrete owner selected for a dependency or a resolved import.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DependencyTarget {
+    /// Index into the original whole-link report's images.
+    Mapped(usize),
+    /// A provider outside this link, optionally identifying its existing image.
+    External(Option<Word>),
+    /// No image was found.
+    Missing,
+}
+
+/// A dependency, including those that supply no bound symbols.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DependencyReport {
+    pub install_name: String,
+    pub kind: DependencyKind,
+    pub target: DependencyTarget,
+}
+
 /// Everything binding one image produced.
 #[derive(Clone, Debug, Default)]
 pub struct ImageReport {
@@ -93,6 +113,10 @@ pub struct ImageReport {
     /// [`crate::fixups::FixupDecoder::name`].
     pub encoding: &'static str,
     pub bindings: Vec<BindingRecord>,
+    /// The defining image/provider for each binding, in binding order.
+    pub binding_targets: Vec<DependencyTarget>,
+    /// Declared dependencies in ordinal order, followed by implied dependencies.
+    pub dependencies: Vec<DependencyReport>,
     /// Imports left unsatisfied. Non-weak entries here mean the image will
     /// fault the first time it uses one.
     pub missing: Vec<MissingSymbol>,
