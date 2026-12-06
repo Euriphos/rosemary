@@ -883,11 +883,16 @@ pub(crate) fn insert_fileport(fileport: Arc<super::fileport::Fileport>) -> Resul
             } = right
                 && existing.identity == fileport.identity
             {
-                if !existing.same_capability(&fileport) {
-                    return Err(MACH_RCV_BODY_ERROR);
+                match existing.same_capability(&fileport) {
+                    Some(true) => {
+                        *refs = refs.saturating_add(1).min(UREFS_MAX);
+                        return Ok(name);
+                    }
+                    Some(false) => return Err(MACH_RCV_BODY_ERROR),
+                    // FIXME (ACCURACY): without host identity, give the valid
+                    // incoming capability its own name.
+                    None => continue,
                 }
-                *refs = refs.saturating_add(1).min(UREFS_MAX);
-                return Ok(name);
             }
         }
         let name = space.fresh_name();
