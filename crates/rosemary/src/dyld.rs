@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::CString;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use crate::cxxlib::Flavor;
 use darwin::library;
@@ -52,6 +52,7 @@ pub struct Image {
     unloading: AtomicBool,
     /// Keeps the image present while its load callbacks and constructors run.
     initializing: AtomicBool,
+    initialization: Initialization,
     /// Order of constructor entry, including images whose initialization failed.
     init_started: AtomicU64,
     initialized: AtomicU64,
@@ -70,6 +71,12 @@ pub struct Image {
 impl Image {
     fn file_matches(&self, path: &str) -> bool {
         self.path == path || self.identity.matches(path)
+    }
+
+    /// New references and bindings must not choose a failed load or an image
+    /// that has already begun finalization.
+    fn reusable(&self) -> bool {
+        !self.unloading.load(Ordering::Acquire) && !self.initialization.failed()
     }
 
     fn dependencies(&self) -> impl Iterator<Item = &'static Image> + '_ {
@@ -93,6 +100,69 @@ impl Image {
             .filter(|s| s.vmsize != 0)
             .map(|s| s.vmaddr..s.vmaddr.wrapping_add(s.vmsize))
             .collect()
+    }
+}
+
+/// A published mapping is bindable before its constructor completes, but an
+/// ordinary open on another thread must not return it until then.
+struct Initialization {
+    state: Mutex<InitState>,
+    changed: Condvar,
+}
+
+enum InitState {
+    Pending(std::thread::ThreadId),
+    Ready,
+    Failed(String),
+}
+
+impl Initialization {
+    fn new(initialize: bool) -> Self {
+        Self {
+            state: Mutex::new(if initialize {
+                InitState::Pending(std::thread::current().id())
+            } else {
+                InitState::Ready
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn failed(&self) -> bool {
+        matches!(
+            *self.state.lock().unwrap_or_else(|e| e.into_inner()),
+            InitState::Failed(_)
+        )
+    }
+
+    /// Called without the registry lock. The initializing thread may
+    /// reenter its own image via a constructor or an add-image callback.
+    fn wait(&self) -> Result<(), String> {
+        let current = std::thread::current().id();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match &*state {
+                InitState::Ready => return Ok(()),
+                InitState::Failed(reason) => return Err(reason.clone()),
+                InitState::Pending(owner) if *owner == current => return Ok(()),
+                InitState::Pending(_) => {
+                    state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+    }
+
+    /// Leave a completed dependency ready even if a later initializer in
+    /// the same link fails. An independently retained dependency can live on.
+    fn finish(&self, result: Result<(), &str>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*state, InitState::Pending(_)) {
+            *state = match result {
+                Ok(()) => InitState::Ready,
+                Err(reason) => InitState::Failed(reason.to_owned()),
+            };
+            self.changed.notify_all();
+        }
     }
 }
 
@@ -525,8 +595,7 @@ impl machish::resolve::SymbolProvider for LoadedImages {
         requested_paths(request, selected_path)
             .find_map(|path| {
                 find(|image| {
-                    (!image.unloading.load(Ordering::Acquire) && image.file_matches(&path))
-                        .then_some(image.handle)
+                    (image.reusable() && image.file_matches(&path)).then_some(image.handle)
                 })
             })
             .or_else(|| {
@@ -537,7 +606,7 @@ impl machish::resolve::SymbolProvider for LoadedImages {
                     snapshot()
                         .into_iter()
                         .filter(|image| {
-                            !image.unloading.load(Ordering::Acquire)
+                            image.reusable()
                                 && image.install_name.as_deref() == Some(request.install_name)
                         })
                         .map(|image| image.handle),
@@ -559,10 +628,8 @@ impl machish::resolve::SymbolProvider for LoadedImages {
         header: u64,
         sym: &machish::fixups::SymbolRef<'_>,
     ) -> Option<(machish::resolve::Resolved, Option<u64>)> {
-        find(|image| {
-            (image.handle == header && !image.unloading.load(Ordering::Acquire)).then_some(image)
-        })
-        .and_then(|image| resolve_loaded_with_owner(image, sym.name, 0))
+        find(|image| (image.handle == header && image.reusable()).then_some(image))
+            .and_then(|image| resolve_loaded_with_owner(image, sym.name, 0))
     }
 
     fn resolve(&self, sym: &machish::fixups::SymbolRef<'_>) -> Option<machish::resolve::Resolved> {
@@ -577,7 +644,7 @@ impl machish::resolve::SymbolProvider for LoadedImages {
             return None;
         }
         find(|image| {
-            if image.unloading.load(Ordering::Acquire) || !image.global.load(Ordering::Acquire) {
+            if !image.reusable() || !image.global.load(Ordering::Acquire) {
                 return None;
             }
             resolve_loaded_with_owner(image, sym.name, 0)
@@ -1215,11 +1282,12 @@ fn open_with_visibility(path: &str, global: bool) -> std::result::Result<u64, St
         return Ok(library.handle);
     };
 
-    {
+    let existing = {
         let images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(image) = reuse(&images, &resolved, global) {
-            return Ok(image.handle);
-        }
+        reuse(&images, &resolved, global)
+    };
+    if let Some(image) = existing {
+        return wait_open(image);
     }
     if let Some(header) = launch_dependency_named(&resolved) {
         return Ok(header);
@@ -1249,11 +1317,12 @@ fn open_if_loaded(path: &str, global: bool) -> Option<u64> {
     let Some(resolved) = real_path(path, synthetic) else {
         return synthetic.map(|library| library.handle);
     };
-    {
+    let existing = {
         let images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(image) = reuse(&images, &resolved, global) {
-            return Some(image.handle);
-        }
+        reuse(&images, &resolved, global)
+    };
+    if let Some(image) = existing {
+        return wait_open(image).ok();
     }
     launch_dependency_named(&resolved)
 }
@@ -1373,9 +1442,10 @@ fn open_with<S: MachSpec + 'static>(
     flavor: Flavor,
     global: bool,
 ) -> std::result::Result<u64, String> {
+    let exec = crate::exec::active().ok_or_else(|| "no execution backend is active".to_string())?;
     let (root, new) = link(resolved, bytes, spec, flavor, global, true)?;
     if new.is_empty() {
-        return Ok(root.handle);
+        return wait_open(root);
     }
     let report = LinkReport {
         images: new
@@ -1383,8 +1453,11 @@ fn open_with<S: MachSpec + 'static>(
             .filter_map(|image| image.report.root().cloned())
             .collect(),
     };
-    let exec = crate::exec::active().ok_or_else(|| "no execution backend is active".to_string())?;
-    let result = (|| {
+    let result: Result<u64, String> = (|| {
+        // Linking retained edges to these providers before dropping IMAGES.
+        // Wait for a foreign initializer outside it, before running any new
+        // callbacks or initializers that could enter those providers.
+        wait_dependencies(&new)?;
         crate::tls::register(&report, exec.engine());
         exec.realize_loaded_objc(&report)
             .map_err(|e| format!("{resolved}: objc: {e}"))?;
@@ -1399,12 +1472,18 @@ fn open_with<S: MachSpec + 'static>(
             image.init_started.store(order, Ordering::Release);
             run_initializers(image)?;
             image.initialized.store(order, Ordering::Release);
+            image.initialization.finish(Ok(()));
         }
         Ok(root.handle)
     })();
     let reclaim = {
         let images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
         for image in new {
+            // Any still-pending image was not initialized. Let its waiters
+            // unwind their reserved references and report the same failure.
+            image
+                .initialization
+                .finish(result.as_ref().map(|_| ()).map_err(String::as_str));
             image.initializing.store(false, Ordering::Release);
         }
         if result.is_err() {
@@ -1615,6 +1694,7 @@ fn link<S: MachSpec + 'static>(
                     refs: AtomicUsize::new(usize::from(index == 0)),
                     unloading: AtomicBool::new(false),
                     initializing: AtomicBool::new(initialize),
+                    initialization: Initialization::new(initialize),
                     init_started: AtomicU64::new(0),
                     initialized: AtomicU64::new(0),
                     announced: AtomicBool::new(false),
@@ -1662,10 +1742,12 @@ fn link<S: MachSpec + 'static>(
             // Runtime binding repairs may have changed the slot after machish
             // recorded its provider. Retain the final address's owner as well.
             .into_iter()
-            .chain(new.iter().chain(images.iter()).copied().find(|other| {
-                !other.unloading.load(Ordering::Acquire)
-                    && region_of(other, binding.resolved).is_some()
-            }));
+            .chain(
+                new.iter()
+                    .chain(images.iter())
+                    .copied()
+                    .find(|other| other.reusable() && region_of(other, binding.resolved).is_some()),
+            );
             for target in target {
                 if !std::ptr::eq(target, *image)
                     && !bound.iter().any(|other| std::ptr::eq(*other, target))
@@ -1763,12 +1845,42 @@ fn reuse(images: &[&'static Image], path: &str, global: bool) -> Option<&'static
     let image = images
         .iter()
         .copied()
-        .find(|image| !image.unloading.load(Ordering::Acquire) && image.file_matches(path))?;
+        .find(|image| image.reusable() && image.file_matches(path))?;
     image.refs.fetch_add(1, Ordering::Relaxed);
     if global {
         image.global.store(true, Ordering::Release);
     }
     Some(image)
+}
+
+/// `reuse` reserved a normal reference under IMAGES. It protects the
+/// mapping while waiting; on failure it must not turn into an open handle.
+fn wait_open(image: &'static Image) -> Result<u64, String> {
+    match image
+        .initialization
+        .wait()
+        .and_then(|()| wait_dependencies(&[image]))
+    {
+        Ok(()) => Ok(image.handle),
+        Err(reason) => {
+            let _ = release(image);
+            Err(reason)
+        }
+    }
+}
+
+fn wait_dependencies(new: &[&'static Image]) -> Result<(), String> {
+    let local: BTreeSet<_> = new.iter().map(|image| identity(image)).collect();
+    let mut seen = BTreeSet::new();
+    let mut pending: Vec<_> = new.iter().flat_map(|image| image.dependencies()).collect();
+    while let Some(image) = pending.pop() {
+        if local.contains(&identity(image)) || !seen.insert(identity(image)) {
+            continue;
+        }
+        image.initialization.wait()?;
+        pending.extend(image.dependencies());
+    }
+    Ok(())
 }
 
 /// The dynamic images this image needs, including itself, for ahead-of-time builds.
@@ -2429,7 +2541,7 @@ impl Scope {
         }
         let resolved = resolve_path(install_name);
         if let Some(image) = find(|image| {
-            (!image.unloading.load(Ordering::Acquire)
+            (image.reusable()
                 && resolved.as_ref().map_or_else(
                     || {
                         image.install_name.as_deref() == Some(install_name)
@@ -3115,7 +3227,7 @@ fn loaded_handle(path: &str, keep_alive: bool) -> Option<u64> {
         // transition. A returned header must not be concurrently unmapped.
         let images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
         images.iter().find_map(|i| {
-            if i.unloading.load(Ordering::Acquire) {
+            if !i.reusable() {
                 return None;
             }
             if !i.file_matches(&resolved) {
@@ -4497,6 +4609,68 @@ pub fn library_of(name: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn foreign_openers_wait_for_initializer_and_owner_can_reenter() {
+        use std::{sync::mpsc, time::Duration};
+
+        let state = Initialization::new(true);
+        // Calling from the initializing thread must not block.
+        assert_eq!(state.wait(), Ok(()));
+        std::thread::scope(|threads| {
+            let (enter, entered) = mpsc::channel();
+            let (done, finished) = mpsc::channel();
+            let state = &state;
+            threads.spawn(move || {
+                enter.send(()).unwrap();
+                done.send(state.wait()).unwrap();
+            });
+            entered.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(finished.recv_timeout(Duration::from_millis(50)).is_err());
+            state.finish(Ok(()));
+            assert_eq!(
+                finished.recv_timeout(Duration::from_secs(2)).unwrap(),
+                Ok(())
+            );
+        });
+        // A later failure in the same link cannot undo a completed dependency.
+        state.finish(Err("later initializer failed"));
+        assert_eq!(state.wait(), Ok(()));
+        assert!(!state.failed());
+    }
+
+    #[test]
+    fn failed_initializer_wakes_every_waiter_with_the_failure() {
+        use std::{sync::mpsc, time::Duration};
+
+        let state = Initialization::new(true);
+        std::thread::scope(|threads| {
+            let (enter, entered) = mpsc::channel();
+            let (done, finished) = mpsc::channel();
+            for _ in 0..2 {
+                let state = &state;
+                let enter = enter.clone();
+                let done = done.clone();
+                threads.spawn(move || {
+                    enter.send(()).unwrap();
+                    done.send(state.wait()).unwrap();
+                });
+            }
+            for _ in 0..2 {
+                entered.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            assert!(finished.recv_timeout(Duration::from_millis(50)).is_err());
+            state.finish(Err("initializer failed"));
+            for _ in 0..2 {
+                assert_eq!(
+                    finished.recv_timeout(Duration::from_secs(2)).unwrap(),
+                    Err("initializer failed".into())
+                );
+            }
+        });
+        assert!(state.failed());
+        assert_eq!(state.wait(), Err("initializer failed".into()));
+    }
+
     use super::*;
     use crate::abi::{Classification, Lookup};
 
