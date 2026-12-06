@@ -373,10 +373,11 @@ use local::*;
 
 /// `CFDictionaryRef SCDynamicStoreCopyProxies(SCDynamicStoreRef)`
 ///
-/// NULL, which is what Apple's returns when there is no proxy configuration to
-/// report - and there is none here.
+/// FIXME (ACCURACY): no host proxy configuration is imported. Return Apple's
+/// owned empty dictionary for an unavailable global proxy configuration.
 pub unsafe extern "C" fn SCDynamicStoreCopyProxies(_store: CFTypeRef) -> CFTypeRef {
-    std::ptr::null()
+    let policy = crate::callbacks::Policy::from_type_callbacks();
+    crate::collections::new_dictionary(&[], policy, policy, false)
 }
 
 /// An `SCDynamicStoreRef`.
@@ -765,6 +766,10 @@ const KEY_STRINGS: &[(&str, &str)] = &[
         "_kSCPropNetProxiesProxyAutoConfigURLString",
         "ProxyAutoConfigURLString",
     ),
+    (
+        "_kSCPropNetProxiesProxyAutoDiscoveryEnable",
+        "ProxyAutoDiscoveryEnable",
+    ),
     ("_kSCPropNetProxiesSOCKSEnable", "SOCKSEnable"),
     ("_kSCPropNetProxiesSOCKSPort", "SOCKSPort"),
     ("_kSCPropNetProxiesSOCKSProxy", "SOCKSProxy"),
@@ -835,6 +840,45 @@ mod tests {
             assert!(
                 SCNetworkReachabilityCreateWithName(std::ptr::null(), std::ptr::null()).is_null()
             );
+        }
+    }
+
+    #[test]
+    fn an_unconfigured_proxy_store_can_be_queried_with_imported_keys() {
+        let cached = data_symbols();
+        let lookup = |symbols: &[(String, u64)], name: &str| {
+            symbols
+                .iter()
+                .find(|(symbol, _)| symbol == name)
+                .expect("exported key")
+                .1
+        };
+        let again = data_symbols();
+        // SAFETY: null selects the global proxy store, and Copy returns owned dictionaries.
+        unsafe {
+            let proxies = SCDynamicStoreCopyProxies(std::ptr::null());
+            assert_eq!(
+                crate::api::CFGetTypeID(proxies),
+                crate::api::CFDictionaryGetTypeID()
+            );
+            assert_eq!(crate::api::CFDictionaryGetCount(proxies), 0);
+            for (name, value) in [
+                (
+                    "_kSCPropNetProxiesProxyAutoDiscoveryEnable",
+                    "ProxyAutoDiscoveryEnable",
+                ),
+                (
+                    "_kSCPropNetProxiesExcludeSimpleHostnames",
+                    "ExcludeSimpleHostnames",
+                ),
+            ] {
+                let address = lookup(&cached, name);
+                assert_eq!(address, lookup(&again, name));
+                let key = *(address as *const CFTypeRef);
+                assert_eq!(text_of(key).as_deref(), Some(value.as_bytes()));
+                assert!(crate::api::CFDictionaryGetValue(proxies, key).is_null());
+            }
+            crate::api::CFRelease(proxies);
         }
     }
 
