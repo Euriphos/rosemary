@@ -236,6 +236,28 @@ const BOOL: T = U8;
 pub static SIGNATURES: &[FunctionAbi] = &[
     cbsig!([3], "mergesort", I32, P, U64, U64, P),
     cbsig!([3], "mergesort_b", I32, P, U64, U64, P),
+    sig!("dns_configuration_copy", P),
+    sig!("dns_configuration_free", V, P),
+    sig!("dns_configuration_notify_key", P),
+    sig!("notify_register_check", U32, P, P),
+    sig!("notify_register_plain", U32, P, P),
+    sig!("notify_register_signal", U32, P, I32, P),
+    sig!("notify_register_file_descriptor", U32, P, P, I32, P),
+    sig!("notify_register_mach_port", U32, P, P, I32, P),
+    cbsig!([3], "notify_register_dispatch", U32, P, P, P, P),
+    sig!("notify_check", U32, I32, P),
+    sig!("notify_peek", U32, I32, P),
+    sig!("notify_get_state", U32, I32, P),
+    sig!("notify_set_state", U32, I32, U64),
+    sig!("notify_post", U32, P),
+    sig!("notify_simple_post", U32, P),
+    sig!("notify_cancel", U32, I32),
+    sig!("notify_suspend", U32, I32),
+    sig!("notify_resume", U32, I32),
+    sig!("notify_is_valid_token", BOOL, I32),
+    sig!("notify_monitor_file", U32, I32, P, I32),
+    sig!("notify_get_event", U32, I32, P, P, P),
+    sig!("notify_set_options", V, U32),
     // The Steam bridge's one entry point, which the generated
     // `steamclient.dylib` calls for every Steamworks call the guest makes. See
     // [`crate::steam`].
@@ -4658,6 +4680,11 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("frexpf", F32, F32, P),
     sig!("res_9_init", I32),
     sig!("res_9_close", V),
+    sig!("res_9_ninit", I32, P),
+    sig!("res_9_nclose", V, P),
+    sig!("res_9_ndestroy", V, P),
+    sig!("res_9_getservers", I32, P, P, I32),
+    sig!("res_9_setservers", V, P, P, I32),
     // libxpc, which `darwin::xpc` implements. The block-taking calls go
     // through `shims::block`.
     sig!("xpc_retain", P, P),
@@ -4874,6 +4901,7 @@ pub static REFUSED: &[(&str, &str)] = &[
     ("NSWindowDidResignMainNotification", DATA),
     ("NSWindowWillCloseNotification", DATA),
     ("_DefaultRuneLocale", DATA),
+    ("_res", DATA),
     ("_NSConcreteGlobalBlock", DATA),
     ("_NSConcreteMallocBlock", DATA),
     ("_NSConcreteStackBlock", DATA),
@@ -4937,6 +4965,9 @@ pub static REFUSED: &[(&str, &str)] = &[
     ),
     ("environ", DATA),
     ("getcontext", CONTEXT),
+    ("h_errno", DATA),
+    ("in6addr_any", DATA),
+    ("in6addr_loopback", DATA),
     // Fifteen parameters, seven of them past the eighth: more overflowing
     // 4-byte stack args than the marshaller's narrow-tail patterns cover.
     (
