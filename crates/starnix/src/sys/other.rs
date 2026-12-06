@@ -96,6 +96,10 @@ pub fn cpu_ticks() -> CpuTicks {
     CpuTicks::default()
 }
 
+pub fn processors() -> io::Result<Vec<crate::system::Processor>> {
+    Err(unsupported())
+}
+
 pub fn physical_cores() -> Option<u32> {
     None
 }
