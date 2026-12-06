@@ -2735,13 +2735,16 @@ fn loaded_handle(path: &str, keep_alive: bool) -> Option<u64> {
 /// without one names nothing, as under dyld.
 fn lookup_in_image(header: u64, mangled: &str) -> Option<u64> {
     let name = mangled.strip_prefix('_')?;
-    // `lookup` treats an unknown handle as a global search, which would let the
-    // executable's header answer with any image's symbol.
-    if header != 0 && header == MAIN_HEADER.load(Ordering::Acquire) {
-        let main = main_exports()?;
-        return main.linked.exports.get(mangled)?.address(main.slide);
+    // NSLookupSymbolInImage is not a dlsym handle search: modern dyld's
+    // exported-symbol lookup receives no dependent-image resolver here.
+    // In particular, an aliased export has no address in this image.
+    match Scope::of_handle(header) {
+        Some(Scope::Main(main)) => main.linked.exports.get(mangled)?.address(main.slide),
+        Some(Scope::Loaded(image)) => image.exports.get(mangled)?.address(image.slide),
+        Some(Scope::Linked(image, _)) => image.exports()?.get(mangled)?.address(image.slide),
+        // Keep the existing synthetic stand-in and the global NS* searches.
+        _ => lookup(header, name),
     }
-    lookup(header, name)
 }
 
 /// The `dyld_unwind_sections` this runtime fills in for one of its own images.
@@ -3814,9 +3817,8 @@ pub(crate) mod entry {
     pub unsafe extern "C" fn ns_lookup_symbol_in_image(
         image: u64,
         name: *const c_char,
-        options: u32,
+        _options: u32,
     ) -> u64 {
-        const RETURN_ON_ERROR: u32 = 0x4;
         if name.is_null() {
             return 0;
         }
@@ -3828,9 +3830,8 @@ pub(crate) mod entry {
             return addr;
         }
         let message = format!("NSLookupSymbolInImage({image:#x}, {name}): symbol not found");
-        if options & RETURN_ON_ERROR == 0 {
-            halt(&message);
-        }
+        // Modern dyld returns null even without RETURN_ON_ERROR. Bind flags
+        // do not change the image's own exported-symbol lookup.
         if crate::shims::vmmap::tracing() {
             eprintln!("rosemary: {message}");
         }
@@ -4581,6 +4582,37 @@ mod tests {
             Scope::of_handle(config_header),
             Some(Scope::Linked(..))
         ));
+        // This link-only fixture has no active execution backend. Parse the
+        // actual child dylib using the same x86-64 spec that linked it.
+        let carried = fresh_consumer
+            .linked
+            .iter()
+            .find(|l| l.header == config_header)
+            .unwrap();
+        assert!(
+            carried
+                .parsed
+                .set(LinkedExports::parse(
+                    &fs::read(&real_image).unwrap(),
+                    X86_64
+                ))
+                .is_ok()
+        );
+        assert_eq!(
+            lookup_in_image(config_header, "_dns_configuration_copy"),
+            Some(real_dns)
+        );
+        assert!(lookup_in_image(config_header, "_CFStringCreateWithCString").is_none());
+        let absent = c"_no_such_export";
+        for options in 0..8 {
+            // SAFETY: a live header and a NUL-terminated exported-symbol name.
+            assert_eq!(
+                unsafe {
+                    entry::ns_lookup_symbol_in_image(config_header, absent.as_ptr(), options)
+                },
+                0
+            );
+        }
         let described = describe(real_dns).unwrap();
         assert_eq!(described.fbase, config_header);
         // SAFETY: describe returns an interned, nul-terminated pathname.
@@ -4653,6 +4685,9 @@ mod tests {
         assert!(lookup(system | FIRST_ONLY, "dns_configuration_copy").is_some());
         assert!(lookup(explicit, "CFStringCreateWithCString").is_some());
         assert!(lookup(explicit | FIRST_ONLY, "CFStringCreateWithCString").is_none());
+        assert_eq!(lookup_in_image(explicit, "_nwi_state_copy"), Some(symbol));
+        assert!(lookup_in_image(explicit, "_CFStringCreateWithCString").is_none());
+        assert!(lookup_in_image(explicit, "_no_such_export").is_none());
         assert!(lookup(system, "CFStringCreateWithCString").is_none());
         assert!(lookup(system | FIRST_ONLY, "CFStringCreateWithCString").is_none());
         for _ in 0..3 {
