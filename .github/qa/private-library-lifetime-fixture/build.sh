@@ -20,7 +20,7 @@ for graph in linear diamond; do
         shift 2
         "${cc[@]}" -dynamiclib -Wl,-undefined,dynamic_lookup \
             -Wl,-install_name,"@loader_path/lifetime-$name.dylib" \
-            -DSLOT="$slot" node.c "$@" "${system[@]}" -o "$dir/lifetime-$name.dylib"
+            -DSLOT="$slot" node.c "$@" ${system[@]+"${system[@]}"} -o "$dir/lifetime-$name.dylib"
         ln -sfn "lifetime-$name.dylib" "$dir/alias-$name.dylib"
     }
     library leaf 3
@@ -32,5 +32,5 @@ for graph in linear diamond; do
     else
         library root 0 -DLINEAR "$dir/lifetime-middle.dylib"
     fi
-    "${cc[@]}" -Wl,-e,_main -Wl,-export_dynamic guest.c "${system[@]}" -o "$dir/guest"
+    "${cc[@]}" -Wl,-e,_main -Wl,-export_dynamic guest.c ${system[@]+"${system[@]}"} -o "$dir/guest"
 done

@@ -143,5 +143,20 @@ int main(void) {
     mach_port_t adopted_mailbox = take_move(outer);
     mach_port_t adopted_notify = take_move(adopted_mailbox);
     consume_notification(adopted_notify, "reverse-order local transit");
+
+    mach_port_t post_move_monitored = receive_right();
+    mach_port_t post_move_notify = receive_right();
+    mach_port_t post_move_mailbox = receive_right();
+    add_send(post_move_monitored);
+    add_send(post_move_mailbox);
+    mach_port_t previous = MACH_PORT_NULL;
+    check(mach_port_request_notification(space, post_move_monitored, MACH_NOTIFY_NO_SENDERS,
+        1, post_move_notify, MACH_MSG_TYPE_MAKE_SEND_ONCE, &previous), "request notification");
+    assert(previous == MACH_PORT_NULL);
+    send_move(post_move_mailbox, post_move_notify);
+    // Deallocation sends the genuine notification before we adopt its
+    // existing receive right from the outer mailbox.
+    check(mach_port_deallocate(space, post_move_monitored), "drop last send right while notify in transit");
+    consume_notification(take_move(post_move_mailbox), "generated during receive-right transit");
     return 0;
 }
