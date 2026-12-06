@@ -226,11 +226,11 @@ fn observe_implicit_commit() {
     let loop_ = runloop::current();
     let _ = COMMIT_OBSERVER.try_with(|slot| {
         let observer = slot.get_or_init(|| {
-            let observer = runloop::new_passive_observer(
+            let observer = runloop::new_observer(
                 runloop::activity::BEFORE_WAITING | runloop::activity::EXIT,
                 true,
                 COMMIT_OBSERVER_ORDER,
-                commit_observer,
+                Some(commit_observer),
                 0,
             );
             loop_.add_observer(&observer, runloop::COMMON_MODES);
