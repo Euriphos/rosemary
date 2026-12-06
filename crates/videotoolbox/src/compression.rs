@@ -12,6 +12,9 @@ use coremedia::format_description::CMVideoFormatDescriptionRef;
 use coremedia::sample_buffer::CMSampleBufferRef;
 use std::ffi::c_void;
 
+#[cfg(target_os = "macos")]
+mod host;
+
 pub(crate) const KEYS: &[(&str, &str)] = &[
     (
         "_kVTCompressionPropertyKey_AllowFrameReordering",
@@ -53,21 +56,23 @@ pub(crate) const KEYS: &[(&str, &str)] = &[
 type CompressionOutput =
     unsafe extern "C" fn(*mut c_void, *mut c_void, OSStatus, u32, CMSampleBufferRef);
 
-/// The builtin framework has no compression backend. Refuse encoder creation
-/// without manufacturing a session or running a guest callback.
+/// The builtin framework has no compression backend. Apple can supply an
+/// encoder on macOS only when the inputs belong to the host object graph.
 ///
 /// # Safety
-/// `session_out` is either null or points to a writable result slot.
+/// Object arguments are null or valid CF objects. `session_out` is either
+/// null or points to a writable result slot.
+#[allow(unused_variables)] // Host inputs have no reader on non-macOS builds.
 pub unsafe extern "C" fn VTCompressionSessionCreate(
-    _allocator: CFAllocatorRef,
+    allocator: CFAllocatorRef,
     width: i32,
     height: i32,
-    _codec: u32,
-    _encoder_specification: CFDictionaryRef,
-    _image_buffer_attributes: CFDictionaryRef,
-    _compressed_data_allocator: CFAllocatorRef,
-    _callback: Option<CompressionOutput>,
-    _refcon: *mut c_void,
+    codec: u32,
+    encoder_specification: CFDictionaryRef,
+    image_buffer_attributes: CFDictionaryRef,
+    compressed_data_allocator: CFAllocatorRef,
+    callback: Option<CompressionOutput>,
+    refcon: *mut c_void,
     session_out: *mut VTSessionRef,
 ) -> OSStatus {
     if session_out.is_null() || width <= 0 || height <= 0 {
@@ -75,6 +80,32 @@ pub unsafe extern "C" fn VTCompressionSessionCreate(
     }
     // SAFETY: checked for null, otherwise writable by the caller's contract.
     unsafe { session_out.write(std::ptr::null_mut()) };
+    #[cfg(target_os = "macos")]
+    if let Some(create) = unsafe {
+        host::encoder_for([
+            allocator,
+            encoder_specification,
+            image_buffer_attributes,
+            compressed_data_allocator,
+        ])
+    } {
+        // SAFETY: each CF argument is now known to be null or a host object;
+        // the import bridge has already translated the guest callback, if any.
+        return unsafe {
+            create(
+                allocator,
+                width,
+                height,
+                codec,
+                encoder_specification,
+                image_buffer_attributes,
+                compressed_data_allocator,
+                callback,
+                refcon,
+                session_out,
+            )
+        };
+    }
     kVTCouldNotFindVideoEncoderErr
 }
 
