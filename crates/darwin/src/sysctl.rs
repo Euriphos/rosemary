@@ -1734,6 +1734,19 @@ mod tests {
                     }
                 }
                 [CTL_KERN, KERN_MEMORYSTATUS_LEVEL] => {
+                    let mut mib = [0; 2];
+                    let mut len = mib.len();
+                    // SAFETY: the name is terminated and the output buffers are writable.
+                    let rc = unsafe {
+                        sysctlnametomib(
+                            c"kern.memorystatus_level".as_ptr(),
+                            mib.as_mut_ptr(),
+                            &mut len,
+                        )
+                    };
+                    assert_eq!(rc, 0);
+                    assert_eq!(&mib[..len], key.mib);
+
                     for sample in [by_name, by_mib] {
                         let bytes = sample.expect("kern.memorystatus_level is answered");
                         let level = u32::from_ne_bytes(bytes.try_into().unwrap());
