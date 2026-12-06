@@ -559,3 +559,124 @@ fn a_stub_carried_by_another_link_reexports_an_opened_library() {
     assert_eq!(status, Some(0), "stdout: {out} stderr: {err}");
     assert_eq!(out, "value 42\n", "stderr: {err}");
 }
+
+const LIFETIME_LEAF_C: &str = r#"
+#include <stdio.h>
+int lifetime_count;
+__attribute__((constructor)) static void load(void) {
+    lifetime_count++;
+    puts("leaf init");
+}
+__attribute__((destructor)) static void unload(void) { puts("leaf fini"); }
+int lifetime_leaf(void) { return lifetime_count; }
+"#;
+
+const LIFETIME_PARENT_C: &str = r#"
+#include <stdio.h>
+extern int lifetime_leaf(void);
+__attribute__((constructor)) static void load(void) { puts("parent init"); }
+__attribute__((destructor)) static void unload(void) { puts("parent fini"); }
+int lifetime_parent(void) { return lifetime_leaf(); }
+"#;
+
+const LIFETIME_GUEST_C: &str = r#"
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static const struct mach_header *parent_header, *leaf_header;
+static unsigned parent_removed, leaf_removed;
+
+static void removed(const struct mach_header *header, intptr_t slide) {
+    if (header == parent_header) parent_removed++;
+    if (header == leaf_header) leaf_removed++;
+}
+
+static const struct mach_header *listed(const char *leaf) {
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char *path = _dyld_get_image_name(i);
+        const char *base = path ? strrchr(path, '/') : NULL;
+        if (base && strcmp(base+1, leaf) == 0) return _dyld_get_image_header(i);
+    }
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    _dyld_register_func_for_remove_image(removed);
+    if (dlopen(argv[1], RTLD_NOLOAD | RTLD_NOW)) return 2;
+    void *parent = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!parent) return 3;
+    parent_header = listed("lifetime_parent_fixture");
+    leaf_header = listed("lifetime_leaf_fixture");
+    if (!parent_header || !leaf_header || parent_header == leaf_header) return 4;
+    if (dlsym(RTLD_DEFAULT, "lifetime_parent")) return 5;
+    int (*value)(void) = dlsym(parent, "lifetime_parent");
+    if (!value || value() != 1) return 6;
+
+    // Ordinary opening of a dependency creates a root of its own, not a
+    // reference to the image that happened to map it.
+    void *leaf = dlopen(argv[2], RTLD_NOW | RTLD_GLOBAL);
+    if (!leaf || dlsym(RTLD_DEFAULT, "lifetime_leaf") != dlsym(leaf, "lifetime_leaf")) return 7;
+    if (dlclose(parent)) return 8;
+    if (listed("lifetime_parent_fixture") || listed("lifetime_leaf_fixture") != leaf_header)
+        return 9;
+    if (parent_removed != 1 || leaf_removed) return 10;
+    int (*leaf_value)(void) = dlsym(leaf, "lifetime_leaf");
+    if (!leaf_value || leaf_value() != 1) return 11;
+    if (dlclose(leaf)) return 12;
+    if (listed("lifetime_leaf_fixture") || leaf_removed != 1) return 13;
+
+    // Same-path reload runs constructors anew; the data must be fresh even
+    // when the virtual address is reused by the host's allocator.
+    parent = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!parent) return 14;
+    parent_header = listed("lifetime_parent_fixture");
+    leaf_header = listed("lifetime_leaf_fixture");
+    value = dlsym(parent, "lifetime_parent");
+    if (!value || value() != 1 || dlclose(parent)) return 15;
+    if (parent_removed != 2 || leaf_removed != 2) return 16;
+    puts("independent close and reload");
+    return 0;
+}
+"#;
+
+#[test]
+fn independently_opened_dependency_outlives_parent_and_reloads() {
+    let Some(leaf) =
+        common::build_x86_64("lifetime_leaf_fixture", LIFETIME_LEAF_C, &["-dynamiclib"])
+    else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    let Some(parent) = common::build_x86_64(
+        "lifetime_parent_fixture",
+        LIFETIME_PARENT_C,
+        &["-dynamiclib", &leaf],
+    ) else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    let Some(guest) = common::build_x86_64("lifetime_guest_fixture", LIFETIME_GUEST_C, &[]) else {
+        skip!("cannot build x86_64 fixtures")
+    };
+    let expected = concat!(
+        "leaf init\nparent init\nparent fini\nleaf fini\n",
+        "leaf init\nparent init\nparent fini\nleaf fini\n",
+        "independent close and reload\n",
+    );
+    let (status, out, err) = common::run_guest_env(
+        &[
+            ("ROSEMARY_STRICT_IMPORTS", "1"),
+            ("ROSEMARY_NO_PASSTHROUGH", "1"),
+        ],
+        &guest,
+        &[&parent, &leaf],
+    );
+    assert_eq!(status, Some(0), "stdout: {out} stderr: {err}");
+    assert_eq!(out, expected, "stderr: {err}");
+    if cfg!(target_arch = "x86_64") {
+        let (status, out, err) = common::run_guest_with(&["--native"], &guest, &[&parent, &leaf]);
+        assert_eq!(status, Some(0), "stdout: {out} stderr: {err}");
+        assert_eq!(out, expected, "stderr: {err}");
+    }
+}
