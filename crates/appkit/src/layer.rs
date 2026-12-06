@@ -25,10 +25,6 @@ pub struct Layer {
     /// the usual delegate and owns the layer, so a retain would be a cycle.
     delegate: Id,
     bounds: NSRect,
-    /// `-mask`, retained: Core Animation declares the property `strong`, and a
-    /// program that builds a mask layer, hands it over and drops its own
-    /// reference expects the layer it set to still be there.
-    mask: Id,
     opaque: u8,
     needs_display: u8,
     needs_layout: u8,
@@ -110,7 +106,6 @@ unsafe extern "C" fn new_layer(class: Id, _sel: Sel) -> Id {
     layer.view = std::ptr::null_mut();
     layer.delegate = std::ptr::null_mut();
     layer.bounds = NSRect::default();
-    layer.mask = std::ptr::null_mut();
     layer.opaque = 0;
     layer.needs_display = 0;
     layer.needs_layout = 0;
@@ -548,8 +543,6 @@ pub fn add_metal_dealloc_hook(hook: fn(Id)) {
 unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
     crate::coreanimation::forget(receiver);
     objc::arc::destroy_weak(&mut layer_of(receiver).delegate);
-    let mask = std::mem::replace(&mut layer_of(receiver).mask, std::ptr::null_mut());
-    objc::arc::release(mask);
     if objc::class::lookup(c"CAMetalLayer").is_some_and(|metal| {
         // SAFETY: a live layer being deallocated.
         unsafe { objc::object::class_of(receiver) }.is_some_and(|class| {
@@ -588,23 +581,13 @@ unsafe extern "C" fn dealloc(receiver: Id, _sel: Sel) {
 /// AppKit draws such a layer wrongly rather than killing the program, and this
 /// runtime has no drawing to get wrong.
 unsafe extern "C" fn set_mask(receiver: Id, _sel: Sel, mask: Id) {
-    if mask == receiver {
-        return;
-    }
-    let layer = layer_of(receiver);
-    if layer.mask != mask {
-        let old = layer.mask;
-        layer.mask = objc::arc::retain(mask);
-        objc::arc::release(old);
+    if mask.is_null() || is_layer(mask) {
+        crate::coreanimation::set_layer_mask(receiver, mask);
     }
 }
 
 unsafe extern "C" fn mask(receiver: Id, _sel: Sel) -> Id {
-    mask_of(receiver)
-}
-
-pub(crate) fn mask_of(layer: Id) -> Id {
-    layer_of(layer).mask
+    crate::coreanimation::mask_of(receiver)
 }
 
 unsafe extern "C" fn set_device(receiver: Id, _sel: Sel, device: Id) {
@@ -817,6 +800,59 @@ mod tests {
             held,
             "-dealloc gave the mask back"
         );
+    }
+
+    #[test]
+    fn a_mask_moves_between_owners_and_resizes_against_its_attached_parent() {
+        let pool = objc::arc::pool_push();
+        let owner = layer();
+        let previous = layer();
+        let mask_layer = layer();
+        let size = |width, height| NSSize { width, height };
+        let rect = |width, height| NSRect {
+            origin: Default::default(),
+            size: size(width, height),
+        };
+        // SAFETY: every receiver is a live CALayer and each prototype matches
+        // its installed selector, including CGRect's Intel stret return.
+        unsafe {
+            let send: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+            let set_child: unsafe extern "C" fn(Id, Sel, Id) =
+                std::mem::transmute(objc::msg::entry());
+            let set_rect: unsafe extern "C" fn(Id, Sel, NSRect) =
+                std::mem::transmute(objc::msg::entry());
+            let set_mask_bits: unsafe extern "C" fn(Id, Sel, u32) =
+                std::mem::transmute(objc::msg::entry());
+            let frame: unsafe extern "C" fn(Id, Sel) -> NSRect =
+                std::mem::transmute(objc::msg::entry_stret());
+            let resize: unsafe extern "C" fn(Id, Sel, NSSize) =
+                std::mem::transmute(objc::msg::entry());
+            let parent_sel = objc::sel::get("superlayer");
+            let children = objc::sel::get("sublayers");
+            let frame_sel = objc::sel::get("frame");
+            let mask_sel = objc::sel::get("setMask:");
+            let bounds_sel = objc::sel::get("setBounds:");
+            let initial = rect(100.0, 100.0);
+            set_rect(owner, bounds_sel, initial);
+            set_rect(mask_layer, objc::sel::get("setFrame:"), initial);
+            set_mask_bits(mask_layer, objc::sel::get("setAutoresizingMask:"), 0x12);
+            set_child(previous, objc::sel::get("addSublayer:"), mask_layer);
+            set_mask(owner, mask_sel, mask_layer);
+            assert_eq!(send(mask_layer, parent_sel), owner);
+            assert!(send(previous, children).is_null());
+            assert!(send(owner, children).is_null());
+            set_rect(owner, bounds_sel, rect(130.0, 170.0));
+            assert_eq!(frame(mask_layer, frame_sel), rect(130.0, 170.0));
+            set_mask(owner, mask_sel, std::ptr::null_mut());
+            assert!(send(mask_layer, parent_sel).is_null());
+            resize(
+                mask_layer,
+                objc::sel::get("resizeWithOldSuperlayerSize:"),
+                size(130.0, 170.0),
+            );
+            assert_eq!(frame(mask_layer, frame_sel), NSRect::default());
+        }
+        objc::arc::pool_pop(pool);
     }
 
     /// The whole reason the class exists: a scale of zero is what a message to
