@@ -4,6 +4,7 @@ pub mod bootstrap;
 pub mod clock;
 pub mod control;
 pub mod entry;
+pub mod fileport;
 pub mod info;
 pub mod kern;
 pub mod local;
@@ -212,6 +213,8 @@ exports::exports! {
         "mach_msg_receive" => msg::mach_msg_receive,
         "mach_msg_overwrite" => msg::mach_msg_overwrite,
         "mach_msg_destroy" => msg::mach_msg_destroy,
+        "fileport_makeport" => fileport::fileport_makeport,
+        "fileport_makefd" => fileport::fileport_makefd,
         "mig_get_reply_port" => msg::mig_get_reply_port,
         "mig_put_reply_port" => msg::mig_put_reply_port,
         "mig_dealloc_reply_port" => msg::mig_dealloc_reply_port,

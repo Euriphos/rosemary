@@ -3275,6 +3275,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("mach_msg_destroy", V, P),
     sig!("mach_msg_send", I32, P),
     sig!("mach_msg_receive", I32, P),
+    sig!("fileport_makeport", I32, I32, P),
+    sig!("fileport_makefd", I32, U32),
     sig!("mach_port_allocate", I32, U32, U32, P),
     sig!("mach_port_deallocate", I32, U32, U32),
     // `kern_return_t mach_port_extract_right(ipc_space_t, mach_port_name_t,

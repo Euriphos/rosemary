@@ -115,6 +115,11 @@ pub enum Right {
         entry: Arc<super::entry::Entry>,
         refs: u32,
     },
+    /// A send right that keeps one open file description alive.
+    Fileport {
+        fileport: Arc<super::fileport::Fileport>,
+        refs: u32,
+    },
     /// A send right to a task: another guest's, from `task_for_pid`, by its
     /// guest pid. Every question about the task goes to the process server,
     /// and every change to it to the task itself through the server.
@@ -137,7 +142,8 @@ impl Right {
             Right::Send { refs, .. }
             | Right::Task { refs, .. }
             | Right::Thread { refs, .. }
-            | Right::Memory { refs, .. } => *refs,
+            | Right::Memory { refs, .. }
+            | Right::Fileport { refs, .. } => *refs,
             Right::Special => UREFS_MAX,
             _ => 0,
         }
@@ -164,7 +170,8 @@ impl Right {
             Right::Semaphore(_) | Right::Special => type_of(RIGHT_SEND),
             Right::Task { .. }
             | Right::Thread { .. }
-            | Right::Memory { .. } => type_of(RIGHT_SEND),
+            | Right::Memory { .. }
+            | Right::Fileport { .. } => type_of(RIGHT_SEND),
         }
     }
 }
@@ -728,6 +735,30 @@ pub(crate) fn insert_memory(entry: Arc<super::entry::Entry>) -> Result<Name, i32
     })
 }
 
+pub(crate) fn insert_fileport(fileport: Arc<super::fileport::Fileport>) -> Result<Name, i32> {
+    with(|space| {
+        for (&name, right) in &mut space.names {
+            if let Right::Fileport {
+                fileport: existing,
+                refs,
+            } = right
+                && existing.identity == fileport.identity
+            {
+                if !existing.same_capability(&fileport) {
+                    return Err(MACH_RCV_BODY_ERROR);
+                }
+                *refs = refs.saturating_add(1).min(UREFS_MAX);
+                return Ok(name);
+            }
+        }
+        let name = space.fresh_name();
+        space
+            .names
+            .insert(name, Right::Fileport { fileport, refs: 1 });
+        Ok(name)
+    })
+}
+
 /// Add a receive right this process has just acquired.
 pub fn insert_receive(port: Receiver) -> Name {
     with(|space| {
@@ -798,7 +829,8 @@ fn release(space: &mut Space, name: Name) -> i32 {
         | Right::Dead { refs }
         | Right::Task { refs, .. }
         | Right::Thread { refs, .. }
-        | Right::Memory { refs, .. } => {
+        | Right::Memory { refs, .. }
+        | Right::Fileport { refs, .. } => {
             if *refs == UREFS_MAX {
                 return KERN_SUCCESS;
             }
@@ -984,7 +1016,8 @@ pub extern "C" fn mach_port_mod_refs(task: Name, name: Name, right: u32, delta: 
             | Right::Dead { refs }
             | Right::Task { refs, .. }
             | Right::Thread { refs, .. }
-            | Right::Memory { refs, .. } => {
+            | Right::Memory { refs, .. }
+            | Right::Fileport { refs, .. } => {
                 let updated = match modified_refs(*refs, delta) {
                     Ok(refs) => refs,
                     Err(error) => return error,
@@ -1095,7 +1128,8 @@ pub unsafe extern "C" fn mach_port_get_refs(
             | Right::Dead { refs }
             | Right::Memory { refs, .. }
             | Right::Task { refs, .. }
-            | Right::Thread { refs, .. },
+            | Right::Thread { refs, .. }
+            | Right::Fileport { refs, .. },
             true,
         ) => *refs,
         (_, true) => 1,
@@ -1166,6 +1200,7 @@ pub extern "C" fn mach_port_insert_right(
                 | Right::Task { refs, .. }
                 | Right::Thread { refs, .. }
                 | Right::Memory { refs, .. }
+                | Right::Fileport { refs, .. }
                     if disposition != MAKE_SEND =>
                 {
                     if disposition == COPY_SEND {
