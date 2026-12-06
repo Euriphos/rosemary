@@ -1,0 +1,105 @@
+name: Rosemary dynamic loader on Intel macOS
+
+on:
+  push:
+    branches:
+      - qa/loader-lifetimes-host-3a5e9e16
+    paths:
+      - .github/workflows/macos-loader-product-3a5e9e16.yml
+
+permissions:
+  contents: read
+
+jobs:
+  product:
+    runs-on: macos-15-intel
+    timeout-minutes: 65
+    env:
+      PRODUCT_SHA: 3a5e9e16ba1bf4cb30522a3dd930fd2d1b09a25d
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.PRODUCT_SHA }}
+          persist-credentials: false
+      - name: Confirm the product revision and install its build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/product-checks"
+          {
+            git rev-parse HEAD
+            uname -m
+            sw_vers
+          } | tee "$RUNNER_TEMP/product-checks/host.txt"
+          test "$(git rev-parse HEAD)" = "$PRODUCT_SHA"
+          test "$(uname -m)" = x86_64
+          brew install sdl3 pkgconf
+          rustup toolchain install 1.99.0 --profile minimal
+          rustc +1.99.0 --version | tee -a "$RUNNER_TEMP/product-checks/host.txt"
+      - name: Run and count the exact product tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset ROSEMARY_NO_FOREIGN
+
+          results="$RUNNER_TEMP/product-checks"
+          printf 'label\ttest\tresult\n' > "$results/results.tsv"
+          run_test() {
+            local label="$1" test_name="$2"
+            shift 2
+            local log="$results/$label.log"
+            echo "::group::$test_name"
+            if cargo +1.99.0 test --locked "$@" "$test_name" -- --exact --nocapture 2>&1 | tee "$log" &&
+               grep -qx 'running 1 test' "$log" &&
+               grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log" &&
+               ! grep -Eqi '(^|[[:space:]])skipping(: native| [[:alnum:]_:]+:)' "$log"; then
+              printf '%s\t%s\t1 passed\n' "$label" "$test_name" >> "$results/results.tsv"
+              echo '::endgroup::'
+              return 0
+            fi
+            printf '%s\t%s\tfailed or did not run\n' "$label" "$test_name" >> "$results/results.tsv"
+            echo '::endgroup::'
+            return 1
+          }
+
+          status=0
+          run_test graph dependency_report_preserves_unused_weak_reexport_and_selected_existing_images -p machish --test loader || status=1
+          run_test aliases a_filesystem_diamond_coalesces_aliases_without_changing_loader_relative_search -p machish --test loader || status=1
+          run_test cycle a_filesystem_cycle_reaching_the_root_via_alias_maps_it_once -p machish --test loader || status=1
+          run_test retirement cache::tests::retiring_an_image_retracts_its_code_and_dependencies_before_address_reuse -p rosemary --lib || status=1
+          run_test lifecycle-0 dyld::tests::api_lock_is_recursive_and_serializes_other_threads -p rosemary --lib || status=1
+
+          echo '::group::Link the Intel macOS command-line driver'
+          if cargo +1.99.0 build --locked -p rosemary --bin rosemary 2>&1 | tee "$results/cli-link.log" &&
+             test -x target/debug/rosemary &&
+             file target/debug/rosemary | tee "$results/cli-format.txt" | grep -Eq 'Mach-O 64-bit executable x86_64'; then
+            echo '::endgroup::'
+            echo '::group::Provision the hash-pinned Intel MiniDarwin base for guest tests'
+            if ROSEMARY_PREFIX_SETUP=download target/debug/rosemary prefix create "$RUNNER_TEMP/qa-prefix" --arch x86_64 2>&1 | tee "$results/prefix-create.log" &&
+               target/debug/rosemary prefix verify "$RUNNER_TEMP/qa-prefix" 2>&1 | tee "$results/prefix-verify.log"; then
+              echo '::endgroup::'
+              run_test guest-dyld independently_opened_dependency_outlives_parent_and_reloads -p rosemary --test dlsym || status=1
+              run_test guest-aot an_image_a_run_dlopened_is_compiled_and_runs_from_its_cache -p rosemary --test aot || status=1
+            else
+              printf 'guest-tlv-exit\tindependently_opened_dependency_outlives_parent_and_reloads\tMiniDarwin provisioning failed\n' >> "$results/results.tsv"
+              echo '::endgroup::'
+              status=1
+            fi
+          else
+            printf 'guest-tlv-exit\tindependently_opened_dependency_outlives_parent_and_reloads\tCLI did not link\n' >> "$results/results.tsv"
+            echo '::endgroup::'
+            status=1
+          fi
+          cat "$results/results.tsv"
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: macos-loader-product-3a5e9e16
+          path: ${{ runner.temp }}/product-checks
+          if-no-files-found: error
+          retention-days: 7
