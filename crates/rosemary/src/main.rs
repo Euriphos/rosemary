@@ -99,12 +99,14 @@ fn run(
     match startup::run(exec) {
         // Guest exit handlers can re-enter the JIT. Run them, and retire host
         // video, before returning through Rust or entering libc would destroy
-        // this thread's host TLS. Startup already finalized the guest's TLS.
+        // this thread's host TLS.
         Ok(status) => darwin::exit::exit_process(status),
         // A stop is a diagnostic, not a crash.
         Err(e) => {
             eprintln!("rosemary: {path}: {e}");
-            rosemary::tls::darwin_exit(1)
+            // SAFETY: execution failed. Leaving immediately closes host
+            // handles without reentering the guest from exit or TLS handlers.
+            unsafe { libc::_exit(1) }
         }
     }
 }
