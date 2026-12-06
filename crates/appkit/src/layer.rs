@@ -207,10 +207,16 @@ pub(crate) fn set_geometry_of(layer: Id, bounds: NSRect, frame: NSRect) {
 
 /// Set `-bounds`, and ask for display when the layer was told to on a change.
 fn store_bounds(receiver: Id, bounds: NSRect) {
+    let bounds = crate::geometry::standard_rect(bounds);
     let layer = layer_of(receiver);
-    let changed = layer.bounds != bounds;
+    let old = layer.bounds;
+    if old == bounds {
+        return;
+    }
     layer.bounds = bounds;
-    if changed && layer.needs_display_on_bounds_change != 0 {
+    let needs_display = layer.needs_display_on_bounds_change != 0;
+    crate::coreanimation::resize_after_bounds_change(receiver, old.size);
+    if needs_display {
         // SAFETY: a layer of this crate's.
         unsafe { set_needs_display(receiver, objc::sel::get("setNeedsDisplay")) };
     }
@@ -594,7 +600,11 @@ unsafe extern "C" fn set_mask(receiver: Id, _sel: Sel, mask: Id) {
 }
 
 unsafe extern "C" fn mask(receiver: Id, _sel: Sel) -> Id {
-    layer_of(receiver).mask
+    mask_of(receiver)
+}
+
+pub(crate) fn mask_of(layer: Id) -> Id {
+    layer_of(layer).mask
 }
 
 unsafe extern "C" fn set_device(receiver: Id, _sel: Sel, device: Id) {
