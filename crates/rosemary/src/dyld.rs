@@ -1872,9 +1872,8 @@ fn identity(image: &Image) -> usize {
     std::ptr::from_ref(image) as usize
 }
 
-/// Mark an entire unreachable component before calling any guest teardown code.
 /// Previously marked images keep their dependencies live across reentrant closes.
-fn mark_unreachable(images: &[&'static Image]) -> Vec<&'static Image> {
+fn unreachable(images: &[&'static Image]) -> impl Iterator<Item = &'static Image> {
     let mut live = BTreeSet::new();
     let mut pending: Vec<_> = images
         .iter()
@@ -1892,11 +1891,15 @@ fn mark_unreachable(images: &[&'static Image]) -> Vec<&'static Image> {
             pending.extend(image.dependencies());
         }
     }
-    let mut reclaim: Vec<_> = images
+    images
         .iter()
         .copied()
-        .filter(|image| !live.contains(&identity(image)))
-        .collect();
+        .filter(move |image| !live.contains(&identity(image)))
+}
+
+/// Mark an entire unreachable component before calling any guest teardown code.
+fn mark_unreachable(images: &[&'static Image]) -> Vec<&'static Image> {
+    let mut reclaim: Vec<_> = unreachable(images).collect();
     reclaim.sort_by_key(|image| std::cmp::Reverse(image.init_started.load(Ordering::Relaxed)));
     for image in &reclaim {
         image.unloading.store(true, Ordering::Release);
@@ -2306,7 +2309,7 @@ fn native_lookup(handle: u64, name: &str, path: String) -> Option<u64> {
 /// `dlsym(RTLD_DEFAULT, name)`.
 fn global_lookup(name: &str, mangled: &str) -> Option<u64> {
     for image in snapshot() {
-        if !image.global.load(Ordering::Acquire) {
+        if !image.global.load(Ordering::Acquire) || image.failed.load(Ordering::Acquire) {
             continue;
         }
         if let Some(resolved) = resolve_loaded(image, mangled, 0) {
@@ -3108,14 +3111,23 @@ fn register_image_callback(f: u64, objc: bool) {
         notify_existing(image.handle, image.slide);
     }
 
-    let reclaim = {
+    let needs_collection = {
         let images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
         for image in existing {
             image.notices.fetch_sub(1, Ordering::Relaxed);
         }
-        mark_unreachable(&images)
+        unreachable(&images).next().is_some()
     };
-    unload(reclaim);
+    if needs_collection {
+        // A close can leave an image alive solely for a retrospective callback.
+        // Claim and tear it down in normal API order once the callback returns.
+        let _api = lock_api();
+        let reclaim = {
+            let images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+            mark_unreachable(&images)
+        };
+        unload(reclaim);
+    }
 }
 
 fn set_error(message: String) {
@@ -5397,6 +5409,47 @@ mod tests {
         assert!(failed.with_memory(|_| ()).is_none());
         assert!(dependency.with_memory(|_| ()).is_none());
 
+        // A NOLOAD reference taken during initialization can outlive a failure.
+        // Set the failure state directly so the probe never executes bad code.
+        let path = leaf.to_str().unwrap();
+        let (old, _) = link(
+            path,
+            machish::Bytes::map(&leaf).unwrap(),
+            X86_64,
+            Flavor::Intel,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(open_if_loaded(path, true), Some(old.handle));
+        old.failed.store(true, Ordering::Release);
+        old.initializing.store(false, Ordering::Release);
+        close(old.handle).unwrap();
+        assert!(mapped(old));
+        let (healthy, _) = link(
+            path,
+            machish::Bytes::map(&leaf).unwrap(),
+            X86_64,
+            Flavor::Intel,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_ne!(old.handle, healthy.handle);
+        let expected = lookup(healthy.handle, "leaf_probe").unwrap();
+        let found = lookup(RTLD_DEFAULT, "leaf_probe");
+        close(old.handle).unwrap();
+
+        // A retrospective callback can hold the last reference after dlclose.
+        // Its return must leave the image unclaimed while a normal API is active.
+        announce(healthy);
+        let notice_deferred = notice_collection_waits_for_loader_api(healthy);
+        assert_eq!(
+            (found, notice_deferred),
+            (Some(expected), true),
+            "default symbol and whether retrospective collection waited"
+        );
+
         // Both forms of NSAddImage expose a directly queried local image and
         // keep it alive independently of the original ordinary reference.
         for (path, symbol, options) in [(&leaf, "leaf_probe", 0), (&left, "left_probe", 0x4)] {
@@ -5414,6 +5467,50 @@ mod tests {
             release(local_image).unwrap();
             assert!(mapped(local_image));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn notice_collection_waits_for_loader_api(image: &'static Image) -> bool {
+        use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+        use std::time::{Duration, Instant};
+
+        static CALLBACK: OnceLock<(SyncSender<()>, Mutex<Receiver<()>>)> = OnceLock::new();
+        extern "C" fn add_image(_: u64, _: u64) {
+            let (entered, resume) = CALLBACK.get().unwrap();
+            entered.send(()).unwrap();
+            resume.lock().unwrap().recv().unwrap();
+        }
+
+        let (entered, entered_rx) = sync_channel(0);
+        let (resume, resume_rx) = sync_channel(0);
+        assert!(CALLBACK.set((entered, Mutex::new(resume_rx))).is_ok());
+        let observer = std::thread::spawn(|| {
+            entry::dyld_register_func_for_add_image(add_image as *const () as u64);
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let api = lock_api();
+        close(image.handle).unwrap();
+        assert_eq!(image.notices.load(Ordering::Acquire), 1);
+        resume.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let deferred = loop {
+            {
+                let _images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+                if image.notices.load(Ordering::Relaxed) == 0 {
+                    break !image.unloading.load(Ordering::Acquire);
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "retrospective notice was not released"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        drop(api);
+        observer.join().unwrap();
+        assert!(image.with_memory(|_| ()).is_none());
+        deferred
     }
 
     #[test]
