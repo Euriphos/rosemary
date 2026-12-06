@@ -17,6 +17,7 @@ CASES = (
     ("ports", "empty-set"), ("events", "all"), ("other", "touch"), ("extra", "all"),
     ("colors", "light"), ("colors", "dark"), ("colors","catalog-light"), ("colors","catalog-dark"), ("icc","profile"),
     *(("appkit", mode) for mode in ("colors-light", "colors-dark", "workspace", "uti", "order", "nested", "reentrant1", "reentrant2", "implicit-flush", "implicit-commit", "implicit-runloop", "setting-flush", "setting-commit", "setting-runloop","pending","accepted-past","rejected-past","nested-completion","worker-completion")),
+    *(("display",name) for name in ("gray","notifications","proxy","layer","views")),
     ("loops","identity"), ("loops","ordered"), ("loops","thread-perform"),
     ("media","constructor"), ("media","aperture"), ("media","key"),
     *(("media", case) for case in ("encode-unknown","encode-required","encode-optional","encode-default","encode-zero","encode-negative")),
@@ -91,6 +92,7 @@ def main():
                               ("colors", "colors.m", ["-framework", "AppKit", "-framework", "Foundation"]),
                               ("appkit","appkit.m",["-framework","AppKit","-framework","Foundation","-framework","QuartzCore","-framework","CoreServices","-framework","CoreFoundation","-fblocks"]),
                               ("icc","icc.m",["-framework","CoreGraphics","-framework","CoreFoundation"]),
+                              ("display","display.m",["-framework","AppKit","-framework","CoreFoundation","-framework","QuartzCore","-framework","SystemConfiguration"]),
                               ("loops","loops.m",["-framework","Foundation","-framework","CoreFoundation"]),
                               ("bitmap","bitmap.m",["-framework","AppKit","-framework","Carbon","-framework","CoreGraphics"]),
                               ("media","media.m",["-framework","Foundation","-framework","CoreMedia","-framework","CoreFoundation","-framework","CoreVideo","-framework","VideoToolbox"])):

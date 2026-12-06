@@ -42,10 +42,15 @@ int main(int argc, char **argv) {
             @catch (NSException *ex) { printf("named exception=%s\n",text(ex.name)); }
             @try { NSColor *d=[c colorUsingColorSpace:nil]; printf("nil-space=%s same=%d\n",d?object_getClassName(d):"(nil)",c==d); }
             @catch (NSException *ex) { printf("nil-space exception=%s\n",text(ex.name)); }
-            for(NSColor *d in NSColor.controlAlternatingRowBackgroundColors){
-                printf("row=%s type=%ld sameAsControl=%d",object_getClassName(d),(long)d.type,d==NSColor.controlBackgroundColor);
-                if(d.type==NSColorTypeCatalog) printf(" name=%s",text(d.colorNameComponent));
-                puts("");
+            for (int modern=0;modern<=1;modern++) {
+                NSArray *rows=modern ? NSColor.alternatingContentBackgroundColors : NSColor.controlAlternatingRowBackgroundColors;
+                for(NSColor *d in rows){
+                    printf("modern=%d row=%s type=%ld sameAsControl=%d",modern,object_getClassName(d),(long)d.type,d==NSColor.controlBackgroundColor);
+                    if(d.type==NSColorTypeCatalog) printf(" name=%s",text(d.colorNameComponent));
+                    NSColor *rgb=[d colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+                    if(rgb) { CGFloat r,g,b,a; [rgb getRed:&r green:&g blue:&b alpha:&a]; printf(" rgba=%.6f,%.6f,%.6f,%.6f",(double)r,(double)g,(double)b,(double)a); }
+                    puts("");
+                }
             }
             return 0;
         }
