@@ -1,0 +1,39 @@
+name: Native Apple Mach notification transfer oracle
+on:
+  push:
+    branches:
+      - qa/macos-reference-994bbdf9
+    paths:
+      - .github/workflows/macos-mach-notification-transfer-oracle.yml
+      - .github/qa/mach-notification-transfer-oracle/**
+permissions:
+  contents: read
+jobs:
+  apple-oracle:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Observe real kernel no-senders notification identity after receive-right transfer
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/mach-notification-oracle"
+          {
+            git rev-parse HEAD
+            uname -m
+            sw_vers
+            clang --version
+          } | tee "$RUNNER_TEMP/mach-notification-oracle/host.txt"
+          test "$(uname -m)" = x86_64
+          clang -Wall -Wextra -Werror .github/qa/mach-notification-transfer-oracle/oracle.c -o "$RUNNER_TEMP/mach-notification-oracle-bin"
+          "$RUNNER_TEMP/mach-notification-oracle-bin" 2>&1 | tee "$RUNNER_TEMP/mach-notification-oracle/native.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: macos-mach-notification-transfer-oracle
+          path: ${{ runner.temp }}/mach-notification-oracle
+          if-no-files-found: error
+          retention-days: 7
