@@ -1,0 +1,54 @@
+name: Native Intel macOS ordinary fork control
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - qa/native-fork-2edff1e2-sol
+permissions:
+  contents: read
+jobs:
+  native-fork:
+    runs-on: macos-15-intel
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Record host and build exact fixtures against libSystem
+        shell: bash
+        run: |
+          set -euo pipefail
+          results="$RUNNER_TEMP/native-fork"
+          mkdir -p "$results/build" "$results/sources"
+          cp .github/workflows/macos-native-fork-2edff1e2-sol.yml "$results/"
+          {
+            git rev-parse HEAD
+            printf '%s\n' 'Fixture from loader-release-2edff1e2/fork'
+            uname -a
+            sw_vers
+            xcrun clang --version
+            xcrun --show-sdk-version
+          } | tee "$results/host.txt"
+          test "$(uname -m)" = x86_64
+          cd .github/qa/native-fork-2edff1e2
+          cp guest.c hold.c independent.c fixture.sha256 build.sh run.py "$results/sources/"
+          shasum -a 256 -c fixture.sha256 | tee "$results/source-check.log"
+          bash build.sh "$results/build" 2>&1 | tee "$results/build.log"
+          (
+            cd "$results/build"
+            file guest libhold.dylib libindependent.dylib
+            otool -L guest libhold.dylib libindependent.dylib
+            nm -gU guest | grep ' _holding_constructor$'
+            nm -u libhold.dylib | grep ' _holding_constructor$'
+            shasum -a 256 guest libhold.dylib libindependent.dylib
+          ) | tee "$results/binaries.txt"
+          tar -czf "$results/compiled-x86_64-fixtures.tar.gz" -C "$results/build" .
+      - name: Run six trials per fork mode
+        run: python3 .github/qa/native-fork-2edff1e2/run.py "$RUNNER_TEMP/native-fork"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: macos-native-fork-2edff1e2-sol
+          path: ${{ runner.temp }}/native-fork
+          if-no-files-found: error
+          retention-days: 7
