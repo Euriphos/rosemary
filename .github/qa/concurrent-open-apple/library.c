@@ -1,4 +1,6 @@
 #include <assert.h>
+#include <dlfcn.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 
@@ -8,6 +10,16 @@
 
 __attribute__((constructor))
 static void synchronize_constructor(void) {
+    const char *self_path = getenv("RQA_SELF_REOPEN_PATH");
+    if (self_path) {
+        dlerror();
+        void *again = dlopen(self_path, RTLD_NOW | RTLD_LOCAL);
+        const char *err = dlerror();
+        printf("same-thread constructor self-open nonnull=%d error=%s\n",
+               again != NULL, err ? err : "-");
+        if (again)
+            printf("same-thread constructor self-close rc=%d\n", dlclose(again));
+    }
     const char *announce = getenv("RQA_CONSTRUCTOR_ANNOUNCE_FD");
     const char *release = getenv("RQA_CONSTRUCTOR_RELEASE_FD");
     if (announce && release) {

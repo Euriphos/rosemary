@@ -56,7 +56,7 @@ static void close_handle(void *handle, const char *label) {
     }
 }
 
-static int concurrent(const char *path) {
+static int concurrent(const char *path, const char *second_path) {
     int notice[2], release[2];
     assert(pipe(notice) == 0 && pipe(release) == 0);
     char a[32], b[32];
@@ -65,7 +65,7 @@ static int concurrent(const char *path) {
     assert(setenv("RQA_CONSTRUCTOR_ANNOUNCE_FD", a, 1) == 0);
     assert(setenv("RQA_CONSTRUCTOR_RELEASE_FD", b, 1) == 0);
     struct opener first = {.name = "first opener", .path = path};
-    struct opener second = {.name = "second opener", .path = path};
+    struct opener second = {.name = "second opener", .path = second_path};
     pthread_t t1, t2;
     assert(pthread_create(&t1, NULL, open_worker, &first) == 0);
     assert(pthread_create(&t2, NULL, open_worker, &second) == 0);
@@ -111,6 +111,15 @@ static void *open_path(const char *path, const char *label) {
     return handle;
 }
 
+static int self_open(const char *path) {
+    assert(setenv("RQA_SELF_REOPEN_PATH", path, 1) == 0);
+    void *root = open_path(path, "root self-open fixture");
+    inspect(root, "root after self-opening constructor");
+    assert(unsetenv("RQA_SELF_REOPEN_PATH") == 0);
+    close_handle(root, "root self-open fixture");
+    return 0;
+}
+
 static int replacement(const char *path, const char *next) {
     void *first = open_path(path, "before replacement");
     assert(first);
@@ -135,7 +144,11 @@ int main(int argc, char **argv) {
     // Only the fixture's own process; no need to wait indefinitely if setup fails.
     alarm(20);
     if (argc == 3 && !strcmp(argv[1], "concurrent"))
-        return concurrent(argv[2]);
+        return concurrent(argv[2], argv[2]);
+    if (argc == 4 && !strcmp(argv[1], "dependency"))
+        return concurrent(argv[2], argv[3]);
+    if (argc == 3 && !strcmp(argv[1], "self-open"))
+        return self_open(argv[2]);
     if (argc == 4 && !strcmp(argv[1], "replacement"))
         return replacement(argv[2], argv[3]);
     return 2;
