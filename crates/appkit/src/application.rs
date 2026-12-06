@@ -736,8 +736,7 @@ unsafe extern "C" fn terminate(receiver: Id, _sel: Sel, _sender: Id) {
     // SAFETY: a delegate method is `void (id, SEL, NSNotification *)`.
     unsafe { send_if_implemented(delegate, "applicationWillTerminate:", notification) };
     foundation::notification::post(WILL_TERMINATE, receiver, std::ptr::null_mut());
-    darwin::exit::finalize(0);
-    std::process::exit(0);
+    darwin::exit::exit_process(0)
 }
 
 /// Whether `-terminate:` goes ahead, as the delegate's
