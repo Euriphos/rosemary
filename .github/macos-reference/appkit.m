@@ -85,6 +85,23 @@ static int uti(void) {
         printf("parented class=%s tag=%s parent=%s result=%s\n",text(tag),text(v0),text(v1),text((NSString *)id));
         if (id) CFRelease(id);
     }
+    for (NSString *parent in @[@"",@"public.data",@"public.text",@"com.apple.package"]) {
+        CFStringRef id=UTTypeCreatePreferredIdentifierForTag((CFStringRef)tag,CFSTR("WebURLsWithTitlesPboardType"),
+            parent.length ? (CFStringRef)parent : NULL);
+        NSString *idString=(NSString *)id;
+        printf("conformance parent=%s id=%s data=%d item=%d text=%d self=%d upper=%d\n",text(parent),text(idString),
+            !!UTTypeConformsTo(id,CFSTR("public.data")),!!UTTypeConformsTo(id,CFSTR("public.item")),
+            !!UTTypeConformsTo(id,CFSTR("public.text")),!!UTTypeConformsTo(id,id),!!UTTypeConformsTo(id,CFSTR("PUBLIC.DATA")));
+        if(id) CFRelease(id);
+    }
+    for (NSString *t in @[@"WebURLsWithTitlesPboardType",@"",@"Apple PDF pasteboard type",@"NSPDFPboardType",@"Apple URL pasteboard type",@"NSURLPboardType"]) {
+        CFStringRef id=UTTypeCreatePreferredIdentifierForTag((CFStringRef)tag,(CFStringRef)t,CFSTR("public.data"));
+        CFStringRef rev=UTTypeCopyPreferredTagWithClass(id,(CFStringRef)tag);
+        CFStringRef casecls=UTTypeCopyPreferredTagWithClass(id,CFSTR("COM.APPLE.NSPBOARD-TYPE"));
+        CFStringRef caseid=UTTypeCopyPreferredTagWithClass((CFStringRef)[(NSString *)id uppercaseString],(CFStringRef)tag);
+        printf("copy tag=%s id=%s rev=%s upperclass=%s upperid=%s\n",text(t),text((NSString *)id),text((NSString *)rev),text((NSString *)casecls),text((NSString *)caseid));
+        if(rev) CFRelease(rev); if(casecls) CFRelease(casecls); if(caseid) CFRelease(caseid); if(id) CFRelease(id);
+    }
     CFStringRef other=UTTypeCreatePreferredIdentifierForTag(CFSTR("COM.APPLE.NSPBOARD-TYPE"),
         CFSTR("WebURLsWithTitlesPboardType"),CFSTR("public.data"));
     printf("uppercase class=%s\n",text((NSString *)other));

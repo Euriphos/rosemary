@@ -31,8 +31,24 @@ int main(int argc, char **argv) {
         if (![NSColor respondsToSelector:@selector(colorWithCatalogName:colorName:)]) {
             puts("missing colorWithCatalogName:colorName:"); return 3;
         }
-        NSAppearance *appearance = [NSAppearance appearanceNamed:strcmp(argv[1],"dark")==0 ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+        NSAppearance *appearance = [NSAppearance appearanceNamed:strstr(argv[1],"dark")!=NULL ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
         if (appearance) [NSAppearance setCurrentAppearance:appearance];
+        if (strstr(argv[1],"catalog")) {
+            for (NSString *key in @[@"redColor",@"labelColor",@"textBackgroundColor",@"headerTextColor"]) capture(@"System",key);
+            NSColor *c=NSColor.controlTextColor;
+            @try { printf("localized=%s/%s\n",text(c.localizedCatalogNameComponent),text(c.localizedColorNameComponent)); }
+            @catch (NSException *ex) { printf("localized exception=%s\n",text(ex.name)); }
+            @try { NSColor *d=[c colorUsingColorSpaceName:NSNamedColorSpace]; printf("named=%s same=%d\n",d?object_getClassName(d):"(nil)",c==d); }
+            @catch (NSException *ex) { printf("named exception=%s\n",text(ex.name)); }
+            @try { NSColor *d=[c colorUsingColorSpace:nil]; printf("nil-space=%s same=%d\n",d?object_getClassName(d):"(nil)",c==d); }
+            @catch (NSException *ex) { printf("nil-space exception=%s\n",text(ex.name)); }
+            for(NSColor *d in NSColor.controlAlternatingRowBackgroundColors){
+                printf("row=%s type=%ld sameAsControl=%d",object_getClassName(d),(long)d.type,d==NSColor.controlBackgroundColor);
+                if(d.type==NSColorTypeCatalog) printf(" name=%s",text(d.colorNameComponent));
+                puts("");
+            }
+            return 0;
+        }
         capture(@"System",@"controlAccentBlueColor");
         capture(@"System",@"controlTextColor");
         capture(@"System",@"RosemaryNoSuchColor");

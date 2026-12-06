@@ -50,10 +50,10 @@ static int theme(int dark, int large) {
     if(large) { samples(rep,@"center",2,2); samples(rep,@"opposite",4,4); }
     return 0;
 }
-static int padded(void) {
+static int padded(int odd) {
     unsigned char storage[32]={0};
     unsigned char *planes[5]={storage};
-    NSBitmapImageRep *rep=[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:planes pixelsWide:2 pixelsHigh:2 bitsPerSample:8 samplesPerPixel:3 hasAlpha:NO isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bitmapFormat:NSBitmapFormatAlphaFirst bytesPerRow:12 bitsPerPixel:32];
+    NSBitmapImageRep *rep=[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:planes pixelsWide:2 pixelsHigh:2 bitsPerSample:8 samplesPerPixel:3 hasAlpha:NO isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bitmapFormat:NSBitmapFormatAlphaFirst bytesPerRow:12 bitsPerPixel:(odd ? 28 : 32)];
     printf("bitmap=%d\n",rep!=nil);
     if (!rep) return 0;
     memcpy(storage+16,(const unsigned char[]){238,34,56,78},4);
@@ -76,7 +76,10 @@ int main(int argc,char **argv) {
     if(argc!=2) return 64;
     @autoreleasepool {
         if(!strcmp(argv[1],"raw")) return raw();
-        if(!strcmp(argv[1],"padded")) return padded();
+        if(!strcmp(argv[1],"padded") || !strcmp(argv[1],"odd")) {
+            @try { return padded(!strcmp(argv[1],"odd")); }
+            @catch(NSException *ex) { printf("layout exception=%s\n",ex.name.UTF8String); return 0; }
+        }
         if(!strcmp(argv[1],"outside")) return outside();
         return theme(strstr(argv[1],"dark")!=NULL,strstr(argv[1],"large")!=NULL);
     }
