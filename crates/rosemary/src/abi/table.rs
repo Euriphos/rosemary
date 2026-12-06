@@ -1076,6 +1076,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CGColorSpaceCreateWithName", P, P),
     sig!("CGColorSpaceGetName", P, P),
     sig!("CGColorSpaceCopyName", P, P),
+    sig!("CGColorSpaceCopyICCData", P, P),
+    sig!("CGColorSpaceCopyICCProfile", P, P),
     sig!("CGColorSpaceCopyPropertyList", P, P),
     sig!("CGGetActiveDisplayList", I32, U32, P, P),
     //
