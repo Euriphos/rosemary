@@ -14,6 +14,8 @@ struct opener {
     const char *name;
     const char *path;
     int flags;
+    bool close_only;
+    int close_result;
     atomic_bool start;
     atomic_bool attempted;
     atomic_bool finished;
@@ -26,10 +28,18 @@ static void *open_worker(void *argument) {
         usleep(1000);
     atomic_store(&worker->attempted, true);
     dlerror();
-    worker->handle = dlopen(worker->path, worker->flags);
-    const char *err = dlerror();
-    printf("%s returned handle=%p error=%s\n",
-           worker->name, worker->handle, err ? err : "-");
+    if (worker->close_only) {
+        worker->close_result = dlclose(worker->handle);
+        worker->handle = NULL;
+        const char *err = dlerror();
+        printf("%s matched dlclose rc=%d error=%s\n",
+               worker->name, worker->close_result, err ? err : "-");
+    } else {
+        worker->handle = dlopen(worker->path, worker->flags);
+        const char *err = dlerror();
+        printf("%s returned handle=%p error=%s\n",
+               worker->name, worker->handle, err ? err : "-");
+    }
     atomic_store(&worker->finished, true);
     return NULL;
 }
@@ -57,7 +67,14 @@ static void close_handle(void *handle, const char *label) {
     }
 }
 
-static int concurrent(const char *path, const char *second_path, int second_flags) {
+static int concurrent(const char *path, const char *second_path, int second_flags,
+                      bool close_other) {
+    void *held = NULL;
+    if (close_other) {
+        held = dlopen(second_path, RTLD_NOW | RTLD_LOCAL);
+        assert(held);
+        inspect(held, "preheld unrelated image");
+    }
     int notice[2], release[2];
     assert(pipe(notice) == 0 && pipe(release) == 0);
     char a[32], b[32];
@@ -66,8 +83,13 @@ static int concurrent(const char *path, const char *second_path, int second_flag
     assert(setenv("RQA_CONSTRUCTOR_ANNOUNCE_FD", a, 1) == 0);
     assert(setenv("RQA_CONSTRUCTOR_RELEASE_FD", b, 1) == 0);
     struct opener first = {.name = "first opener", .path = path, .flags = RTLD_NOW | RTLD_LOCAL};
-    struct opener second = {.name = "second opener", .path = second_path, .flags = second_flags};
-    printf("second opener flags=%#x same_path=%d\n", second_flags, !strcmp(path, second_path));
+    struct opener second = {
+        .name = close_other ? "unrelated closer" : "second opener",
+        .path = second_path, .flags = second_flags,
+        .close_only = close_other, .handle = held,
+    };
+    printf("second operation=%s flags=%#x same_path=%d\n",
+           close_other ? "matched close" : "open", second_flags, !strcmp(path, second_path));
     pthread_t t1, t2;
     assert(pthread_create(&t1, NULL, open_worker, &first) == 0);
     assert(pthread_create(&t2, NULL, open_worker, &second) == 0);
@@ -85,11 +107,15 @@ static int concurrent(const char *path, const char *second_path, int second_flag
            atomic_load(&first.finished), atomic_load(&second.finished));
     assert(write(release[1], "RR", 2) == 2);
     assert(pthread_join(t1, NULL) == 0 && pthread_join(t2, NULL) == 0);
-    printf("after joins both_nonnull=%d same_handle=%d\n",
-           first.handle != NULL && second.handle != NULL,
-           first.handle != NULL && first.handle == second.handle);
+    if (close_other) {
+        printf("after joins matched close rc=%d\n", second.close_result);
+    } else {
+        printf("after joins both_nonnull=%d same_handle=%d\n",
+               first.handle != NULL && second.handle != NULL,
+               first.handle != NULL && first.handle == second.handle);
+        inspect(second.handle, "second opener after constructor release");
+    }
     inspect(first.handle, "first opener after constructor release");
-    inspect(second.handle, "second opener after constructor release");
     assert(close(notice[1]) == 0);
     int ctor_count = 1;
     while (read(notice[0], &marker, 1) == 1)
@@ -99,7 +125,8 @@ static int concurrent(const char *path, const char *second_path, int second_flag
     assert(unsetenv("RQA_CONSTRUCTOR_RELEASE_FD") == 0);
     assert(close(notice[0]) == 0);
     assert(close(release[0]) == 0 && close(release[1]) == 0);
-    close_handle(second.handle, "second opener");
+    if (!close_other)
+        close_handle(second.handle, "second opener");
     close_handle(first.handle, "first opener");
     return 0;
 }
@@ -146,11 +173,13 @@ int main(int argc, char **argv) {
     // Only the fixture's own process; no need to wait indefinitely if setup fails.
     alarm(20);
     if (argc == 3 && !strcmp(argv[1], "concurrent"))
-        return concurrent(argv[2], argv[2], RTLD_NOW | RTLD_LOCAL);
+        return concurrent(argv[2], argv[2], RTLD_NOW | RTLD_LOCAL, false);
     if (argc == 4 && (!strcmp(argv[1], "dependency") || !strcmp(argv[1], "unrelated")))
-        return concurrent(argv[2], argv[3], RTLD_NOW | RTLD_LOCAL);
+        return concurrent(argv[2], argv[3], RTLD_NOW | RTLD_LOCAL, false);
     if (argc == 3 && !strcmp(argv[1], "noload"))
-        return concurrent(argv[2], argv[2], RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+        return concurrent(argv[2], argv[2], RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD, false);
+    if (argc == 4 && !strcmp(argv[1], "close-unrelated"))
+        return concurrent(argv[2], argv[3], RTLD_NOW | RTLD_LOCAL, true);
     if (argc == 3 && !strcmp(argv[1], "self-open"))
         return self_open(argv[2]);
     if (argc == 4 && !strcmp(argv[1], "replacement"))
