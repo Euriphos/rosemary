@@ -366,17 +366,22 @@ pub fn set_name(name: &std::ffi::CStr) -> io::Result<()> {
         .write_all(name.to_bytes())
 }
 
-pub fn audit() -> Audit {
+pub fn audit_of(pid: i32) -> Audit {
     /// Unset, in both `loginuid` and `sessionid`.
     const UNSET: u32 = u32::MAX;
-    let id = |path: &str| {
+    let id = |name: &str| {
+        let path = format!("/proc/{pid}/{name}");
         let id: u32 = std::fs::read_to_string(path).ok()?.trim().parse().ok()?;
         (id != UNSET).then_some(id)
     };
     Audit {
-        login_uid: id("/proc/self/loginuid"),
-        session: id("/proc/self/sessionid"),
+        login_uid: id("loginuid"),
+        session: id("sessionid"),
     }
+}
+
+pub fn audit() -> Audit {
+    audit_of(crate::process::me())
 }
 
 /// The value of `key` in `/proc/meminfo`, in bytes.
@@ -813,5 +818,11 @@ mod processor_tests {
             observed
         );
         assert_eq!(retained_processor_ticks(never_seen, None), observed);
+    }
+
+    #[test]
+    fn per_process_audit_reads_self_and_refuses_a_missing_pid() {
+        assert_eq!(audit_of(crate::process::me()), audit());
+        assert_eq!(audit_of(i32::MAX), Audit::default());
     }
 }

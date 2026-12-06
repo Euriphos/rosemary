@@ -9,6 +9,7 @@ pub mod atexit;
 /// Not gated: the callback substitution is this runtime's business on either
 /// host, and which implementation the call lands on is decided inside.
 pub mod audiounit;
+pub mod audit;
 pub mod block;
 /// Not gated: which registry the legacy spellings reach is decided inside, the
 /// same way [`audiounit`]'s is.
@@ -171,6 +172,7 @@ fn platform_shim_for(name: &str) -> Option<Shim> {
         .or_else(|| appkit::shim_for(name))
         .or_else(|| coremedia::shim_for(name))
         .or_else(|| cfuuid::shim_for(name))
+        .or_else(|| audit::shim_for(name))
         .or_else(|| macos_shim_for(name))
 }
 
