@@ -14,6 +14,39 @@ static unsigned count;
 @implementation Observer
 -(void)record:(NSString *)letter { if(count+1<sizeof marks) marks[count++]=[letter UTF8String][0]; }
 @end
+static unsigned fires, insideValid;
+@interface Reentrant : NSObject
+-(void)fire:(NSTimer *)timer;
+@end
+@implementation Reentrant
+-(void)fire:(NSTimer *)timer {
+    if(timer.valid) insideValid++;
+    if(++fires==1) [timer fire];
+}
+@end
+static int timer_reentrant(BOOL scheduled,BOOL repeats) {
+    Reentrant *target=[Reentrant new];
+    NSTimer *t=[NSTimer timerWithTimeInterval:0.01 target:target selector:@selector(fire:) userInfo:nil repeats:repeats];
+    if(!t) return 3;
+    if(scheduled){
+        [NSRunLoop.currentRunLoop addTimer:t forMode:NSDefaultRunLoopMode];
+        [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.04]];
+    }else [t fire];
+    printf("fires=%u validInside=%u validAfter=%d\n",fires,insideValid,!!t.valid);
+    [t invalidate]; return 0;
+}
+static void *emptyMode(void *unused) {
+    (void)unused;
+    @autoreleasepool {
+        NSRunLoop *l=NSRunLoop.currentRunLoop;
+        Observer *o=[Observer new]; NSString *mode=@"PrivateProbeMode";
+        BOOL empty=[l runMode:mode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+        [l performSelector:@selector(record:) target:o argument:@"q" order:1 modes:@[mode]];
+        BOOL turn=[l runMode:mode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.04]];
+        printf("empty=%d with-perform=%d marks=%s\n",!!empty,!!turn,marks);
+    }
+    return NULL;
+}
 static void timer(CFRunLoopTimerRef unused,void *context){ (void)unused;(void)context; }
 static void *worker(void *unused) {
     BOOL exercise=unused!=NULL;
@@ -39,6 +72,12 @@ int main(int argc,char **argv) {
     if(argc!=2) return 64;
     @autoreleasepool {
         mainNS=NSRunLoop.mainRunLoop; mainCF=CFRunLoopGetMain();
+        if(!strncmp(argv[1],"timer-",6)) return timer_reentrant(strstr(argv[1],"scheduled")!=NULL,strstr(argv[1],"repeat")!=NULL);
+        if(!strcmp(argv[1],"empty-mode")) {
+            pthread_t t; if(pthread_create(&t,NULL,emptyMode,NULL)) return 4;
+            if(pthread_join(t,NULL)) return 5;
+            return 0;
+        }
         if(!strcmp(argv[1],"identity")) {
             printf("main current=%d cf=%d\n",mainNS==NSRunLoop.currentRunLoop,[mainNS getCFRunLoop]==mainCF);
             pthread_t t; if(pthread_create(&t,NULL,worker,NULL)) return 4;
