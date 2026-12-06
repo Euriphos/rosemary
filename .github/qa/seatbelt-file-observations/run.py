@@ -53,4 +53,18 @@ observed = subprocess.run([resources], stdout=subprocess.PIPE, stderr=subprocess
 (out / 'native-resource-decisions.rc').write_text(str(observed.returncode) + chr(10))
 print(observed.stdout.decode(), flush=True)
 if observed.returncode:sys.exit(1)
+for role in ('parent', 'helper'):
+    name = 'spawn-' + role
+    subprocess.run(['xcrun', 'clang', '-arch', 'x86_64', '-O2', '-std=c17', '-Wall', '-Wextra', '-Werror',
+                    Path(__file__).with_name(name+'.c'), '-o', out/name], check=True)
+with tempfile.TemporaryDirectory(prefix='rosemary-spawn-descriptors-') as tmp:
+    files = Path(tmp)
+    (files/'named').write_bytes(b'A')
+    (files/'other').write_bytes(b'B')
+    result = subprocess.run([out/'spawn-parent',out/'spawn-helper',files/'named',files/'other'],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=16)
+(out/'native-spawn-inheritance.log').write_bytes(result.stdout)
+(out/'native-spawn-inheritance.rc').write_text(str(result.returncode)+chr(10))
+print(result.stdout.decode(),flush=True)
+if result.returncode:sys.exit(1)
 if any(int((out/(name+'.rc')).read_text()) for name in profiles):sys.exit(1)
