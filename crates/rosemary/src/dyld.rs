@@ -23,6 +23,8 @@ use crate::program::{AddrMap, HostProviders, ImportSite};
 pub struct Image {
     /// The path actually opened, after `@`-prefix expansion.
     pub path: String,
+    /// The root image's LC_ID_DYLIB name, independent of its canonical filename.
+    install_name: Option<String>,
     /// What `dlopen` returned. The image's base address, which is unique in this
     /// process by construction and is the one value a crash dump can be read against.
     pub handle: u64,
@@ -62,6 +64,16 @@ pub struct Image {
 }
 
 impl Image {
+    /// Match both the opened file and the root's identity: a symlink's target
+    /// may have a different leaf name from the image's install name.
+    fn answers_to(&self, wanted: &str) -> bool {
+        leaf(&self.path) == wanted
+            || self
+                .install_name
+                .as_deref()
+                .is_some_and(|n| leaf(n) == wanted)
+    }
+
     /// Every mapped segment of the image and the dependencies linked with it.
     fn ranges(&self) -> Vec<Range<u64>> {
         self.report
@@ -414,7 +426,7 @@ impl LoadedImages {
     /// The live image that is, or carried in, a library of leaf name `wanted`.
     fn holding(wanted: &str) -> Option<&'static Image> {
         find(|i| {
-            let held = leaf(&i.path) == wanted || i.linked.iter().any(|l| l.answers_to(wanted));
+            let held = i.answers_to(wanted) || i.linked.iter().any(|l| l.answers_to(wanted));
             (held && !i.unloading.load(Ordering::Acquire)).then_some(i)
         })
     }
@@ -434,7 +446,7 @@ impl LoadedImages {
             if image.unloading.load(Ordering::Acquire) {
                 return None;
             }
-            let is_named = named.is_some_and(|n| n == leaf(&image.path));
+            let is_named = named.is_some_and(|n| image.answers_to(n));
             let own = (named.is_none() || is_named)
                 .then(|| image.exports.get(name))
                 .flatten()
@@ -497,7 +509,7 @@ impl machish::resolve::SymbolProvider for LoadedImages {
     fn stands_for(&self, install_name: &str) -> bool {
         let wanted = leaf(install_name);
         Self::holding(wanted).is_some_and(|image| {
-            leaf(&image.path) == wanted
+            image.answers_to(wanted)
                 || image
                     .linked
                     .iter()
@@ -569,6 +581,10 @@ mod synthetic {
         /// This library's own exports, and nothing it links against.
         pub symbol: Box<dyn Fn(&str) -> Option<u64> + Send + Sync>,
         pub links: Links,
+        /// A stand-in for an optional image the base may provide.
+        pub fallback: bool,
+        /// Optional backing images whose own exports are also published here.
+        pub backing_reexports: &'static [&'static str],
         /// The address a guest is handed, which is this entry's own.
         pub handle: u64,
     }
@@ -596,6 +612,33 @@ mod synthetic {
         symbol: impl Fn(&str) -> Option<u64> + Send + Sync + 'static,
         links: Links,
     ) {
+        register_with_policy(names, symbol, links, false, &[]);
+    }
+
+    pub fn register_fallback(
+        names: &[&str],
+        symbol: impl Fn(&str) -> Option<u64> + Send + Sync + 'static,
+        links: Links,
+    ) {
+        register_with_policy(names, symbol, links, true, &[]);
+    }
+
+    pub fn register_backed(
+        names: &[&str],
+        symbol: impl Fn(&str) -> Option<u64> + Send + Sync + 'static,
+        links: Links,
+        backing_reexports: &'static [&'static str],
+    ) {
+        register_with_policy(names, symbol, links, false, backing_reexports);
+    }
+
+    fn register_with_policy(
+        names: &[&str],
+        symbol: impl Fn(&str) -> Option<u64> + Send + Sync + 'static,
+        links: Links,
+        fallback: bool,
+        backing_reexports: &'static [&'static str],
+    ) {
         let mut libraries = LIBRARIES.lock().unwrap_or_else(|e| e.into_inner());
         if libraries
             .iter()
@@ -607,6 +650,8 @@ mod synthetic {
             names: names.iter().map(|n| n.to_string()).collect(),
             symbol: Box::new(symbol),
             links,
+            fallback,
+            backing_reexports,
             handle: 0,
         }));
         // The handle is the entry's address, filled in now that it has one.
@@ -663,6 +708,8 @@ mod synthetic {
 
 pub use synthetic::Links;
 pub use synthetic::register as register_synthetic;
+pub(crate) use synthetic::register_backed as register_synthetic_backed;
+pub(crate) use synthetic::register_fallback as register_synthetic_fallback;
 
 /// One entry of dyld's image list.
 struct Listed<'a> {
@@ -1051,13 +1098,22 @@ pub fn loaded() -> usize {
 
 /// Load `path` as a guest image, or return the handle it already has.
 pub fn open(path: &str) -> std::result::Result<u64, String> {
-    // A library this runtime *is* has no file, so this has to come before
-    // anything that looks for one. See [`synthetic`].
-    if let Some(library) = synthetic::find(path) {
+    let synthetic = synthetic::find(path);
+    let resolved = match synthetic {
+        Some(library) if library.fallback => resolve_path(path).or_else(|| {
+            // A bare name can stand for a sublibrary inside /usr/lib/system.
+            (path == leaf(path))
+                .then(|| resolve_path(&library.names[0]))
+                .flatten()
+        }),
+        Some(_) => None,
+        None => resolve_path(path),
+    };
+    let Some(resolved) = resolved else {
+        let library = synthetic.ok_or_else(|| format!("no such file: {path}"))?;
         open_reexports(library);
         return Ok(library.handle);
-    }
-    let resolved = resolve_path(path).ok_or_else(|| format!("no such file: {path}"))?;
+    };
 
     if let Some(image) =
         find(|i| (i.path == resolved && !i.unloading.load(Ordering::Acquire)).then_some(i))
@@ -1093,8 +1149,20 @@ pub fn open(path: &str) -> std::result::Result<u64, String> {
 /// A base without one is not an error, as it is not for the loader: its
 /// symbols stay unbound.
 fn open_reexports(library: &synthetic::Library) {
-    for &image in library.links.reexports {
-        if Scope::named(image).is_none()
+    for &image in library
+        .links
+        .reexports
+        .iter()
+        .chain(library.backing_reexports)
+    {
+        let needs_load = match Scope::named(image) {
+            None => true,
+            Some(Scope::Synthetic(synthetic)) if synthetic.fallback => {
+                resolve_path(image).is_some()
+            }
+            _ => false,
+        };
+        if needs_load
             && let Err(why) = open(image)
             && crate::shims::vmmap::tracing()
         {
@@ -1367,6 +1435,7 @@ fn link<S: MachSpec + 'static>(
     // published view without a lock, so one may still hold it.
     let leaked: &'static Image = Box::leak(Box::new(Image {
         path: resolved.to_string(),
+        install_name: object.install_name().map(str::to_owned),
         handle: base,
         report,
         memory: Mutex::new(Some(SharedSpace(memory))),
@@ -2034,25 +2103,30 @@ impl Scope {
         Some(Scope::Linked(linked, program))
     }
 
-    /// The mapped image a load command's install name names, if any. A library
-    /// this runtime is comes first, as it does for [`open`].
+    /// The image a load command names, with the same fallback policy as [`open`].
     fn named(install_name: &'static str) -> Option<Scope> {
-        if let Some(library) = synthetic::find(install_name) {
+        let synthetic = synthetic::find(install_name);
+        if let Some(library) = synthetic.filter(|library| !library.fallback) {
             return Some(Scope::Synthetic(library));
         }
         let wanted = leaf(install_name);
         if let Some(image) = LoadedImages::holding(wanted) {
-            if leaf(&image.path) == wanted {
+            if image.answers_to(wanted) {
                 return Some(Scope::Loaded(image));
             }
             let carried = image.linked.iter().find(|l| l.answers_to(wanted))?;
             return Some(Scope::Linked(carried, &image.linked));
         }
-        let program = PROGRAM_IMAGES.get()?;
-        match program.iter().find(|l| l.answers_to(wanted)) {
-            Some(linked) => Some(Scope::Linked(linked, program)),
-            None => host_loaded(install_name).map(|handle| Scope::Host(handle, install_name)),
+        let program = PROGRAM_IMAGES.get();
+        if let Some(program) = program
+            && let Some(linked) = program.iter().find(|l| l.answers_to(wanted))
+        {
+            return Some(Scope::Linked(linked, program));
         }
+        synthetic.map(Scope::Synthetic).or_else(|| {
+            program?;
+            host_loaded(install_name).map(|handle| Scope::Host(handle, install_name))
+        })
     }
 
     /// What tells two scopes apart, whichever install name reached them.
@@ -2111,6 +2185,24 @@ impl Scope {
             // through a register reaches it by no import site unless one is
             // made here.
             Scope::Synthetic(library) => {
+                // The configuration shim's own symbols are fallbacks for
+                // a real backing image, not overrides. Keep every other
+                // existing own-definition/re-export priority unchanged.
+                let owner = (!library.backing_reexports.is_empty())
+                    .then(|| darwin::library_of(mangled))
+                    .flatten();
+                let backing = |preferred: bool| {
+                    library
+                        .backing_reexports
+                        .iter()
+                        .filter(|&&name| (owner == Some(name)) == preferred)
+                        .filter_map(|name| Scope::named(name))
+                        .filter(|scope| matches!(scope, Scope::Loaded(_) | Scope::Linked(_, _)))
+                        .find_map(|scope| scope.first_only(mangled, depth + 1))
+                };
+                if let Some(addr) = backing(true) {
+                    return Some(addr);
+                }
                 let name = mangled.strip_prefix('_')?;
                 if let Some(addr) = (library.symbol)(name) {
                     return Some(remember_native_symbol(
@@ -2119,7 +2211,13 @@ impl Scope {
                         library.names.first().cloned(),
                     ));
                 }
-                library.links.reexports.to_vec()
+                return library
+                    .links
+                    .reexports
+                    .iter()
+                    .filter_map(|name| Scope::named(name))
+                    .find_map(|scope| scope.first_only(mangled, depth + 1))
+                    .or_else(|| backing(false));
             }
             Scope::Loaded(image) => {
                 if let Some(export) = image.exports.get(mangled) {
@@ -4212,6 +4310,302 @@ mod tests {
     fn an_unknown_handle_finds_nothing() {
         let (kit, _) = probe_libraries();
         assert!(lookup(kit + 0x10, "kit").is_none());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_real_dylib_supplies_scoped_symbols_when_a_synthetic_fallback_is_registered() {
+        use darwin::library::{CORE_FOUNDATION, SYSTEM_CONFIGURATION};
+        use std::{fs, path::Path, process::Command};
+
+        // Resolve DYLD_LIBRARY_PATH and the prefix in a fresh process, so the
+        // fixture never changes the system configuration library in other tests.
+        const PROBE_DIR: &str = "ROSEMARY_CONFIGURATION_LOOKUP_TEST_DIR";
+        let directory = if let Some(directory) = std::env::var_os(PROBE_DIR) {
+            std::path::PathBuf::from(directory)
+        } else {
+            let directory = std::env::temp_dir().join(format!(
+                "rosemary-dyld-configuration-{}",
+                std::process::id()
+            ));
+            fs::create_dir(&directory).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "dyld::tests::a_real_dylib_supplies_scoped_symbols_when_a_synthetic_fallback_is_registered",
+                    "--nocapture",
+                ])
+                .env(PROBE_DIR, &directory)
+                .env("DYLD_LIBRARY_PATH", &directory)
+                .env(darwin::env::ENVIRON_VAR, "DYLD_LIBRARY_PATH")
+                .env_remove("ROSEMARY_GUEST_ENVIRON")
+                .env_remove("DYLD_FALLBACK_LIBRARY_PATH")
+                .env("ROSEMARY_PREFIX", directory.join("prefix"))
+                .output()
+                .unwrap();
+            fs::remove_dir_all(&directory).unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        crate::frameworks::provider();
+        let path = SYSTEM_CONFIGURATION;
+        let name = leaf(path);
+        // Use the same prefix-backed source as program/ordinary dylib links,
+        // including the canonicalized symlink seen by explicit dlopen.
+        let system_directory = prefix::layout::Prefix::at(directory.join("prefix"))
+            .drive()
+            .join("usr/lib/system");
+        fs::create_dir_all(&system_directory).unwrap();
+        let image = system_directory.join(name);
+        let real_image = system_directory.join("libsystem_configuration.1.dylib");
+        let system = open("/usr/lib/libSystem.B.dylib").unwrap();
+        let fallback = synthetic::find(path).unwrap().handle;
+        assert_eq!(open(path).unwrap(), fallback);
+        assert_eq!(open(name).unwrap(), fallback);
+        let shim = lookup(fallback | FIRST_ONLY, "dns_configuration_copy").unwrap();
+        let shim_free = lookup(fallback | FIRST_ONLY, "dns_configuration_free").unwrap();
+        // Guest dlsym may wrap host functions in callable trampolines; the
+        // link report records their underlying host addresses instead.
+        let shim_binding = darwin::own_symbol("_dns_configuration_copy").unwrap();
+        let shim_free_binding = darwin::own_symbol("_dns_configuration_free").unwrap();
+        assert_eq!(lookup(system, "dns_configuration_copy"), Some(shim));
+        assert_eq!(
+            lookup(system | FIRST_ONLY, "dns_configuration_copy"),
+            Some(shim)
+        );
+        assert_eq!(lookup(RTLD_DEFAULT, "dns_configuration_copy"), Some(shim));
+        assert!(lookup(fallback | FIRST_ONLY, "nwi_state_copy").is_none());
+        assert!(lookup(system, "CFStringCreateWithCString").is_none());
+
+        if ["clang", "ld64.lld"]
+            .iter()
+            .any(|tool| Command::new(tool).arg("--version").output().is_err())
+        {
+            eprintln!("Mach-O fixture toolchain unavailable; checked synthetic fallback only");
+            return;
+        }
+        let compile =
+            |source: &Path, output: &Path, install_name: &str, dependency: Option<&Path>| {
+                let mut command = Command::new("clang");
+                command.args([
+                    "-target",
+                    "x86_64-apple-macos11",
+                    "-fuse-ld=lld",
+                    "-nostdlib",
+                    "-shared",
+                    "-Xlinker",
+                    "-install_name",
+                    "-Xlinker",
+                    install_name,
+                ]);
+                if let Some(dependency) = dependency {
+                    command
+                        .args(["-Xlinker", "-needed_library", "-Xlinker"])
+                        .arg(dependency);
+                }
+                let result = command.arg(source).arg("-o").arg(output).output().unwrap();
+                assert!(
+                    result.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            };
+        // Generate a regular two-level consumer linked against the libSystem
+        // install name, not against the optional configuration sublibrary.
+        let umbrella = "/usr/lib/libSystem.B.dylib";
+        let import_stub = directory.join("system-placeholder.dylib");
+        let source = directory.join("system.c");
+        fs::write(&source, "void *dns_configuration_copy(void) { return (void *)11; }\nvoid dns_configuration_free(void *p) {}\n").unwrap();
+        compile(&source, &import_stub, umbrella, None);
+        let consumer = directory.join("consumer.dylib");
+        let source = directory.join("consumer.c");
+        fs::write(&source, "extern void *dns_configuration_copy(void);\nextern void dns_configuration_free(void *);\nvoid *(*copy_config)(void) = dns_configuration_copy;\nvoid (*free_config)(void *) = dns_configuration_free;\n").unwrap();
+        compile(
+            &source,
+            &consumer,
+            consumer.to_str().unwrap(),
+            Some(&import_stub),
+        );
+        let binding = |consumer: &Image, name: &str| {
+            let found = consumer
+                .report
+                .root()
+                .unwrap()
+                .bindings
+                .iter()
+                .find(|item| item.symbol == name)
+                .unwrap();
+            assert_eq!(found.library.as_deref(), Some(umbrella));
+            found.resolved
+        };
+        let absent_consumer = link_without_running(consumer.to_str().unwrap()).unwrap();
+        assert_eq!(
+            binding(absent_consumer, "_dns_configuration_copy"),
+            shim_binding
+        );
+        assert_eq!(
+            binding(absent_consumer, "_dns_configuration_free"),
+            shim_free_binding
+        );
+        release(absent_consumer).unwrap();
+
+        let dependency = directory.join("cf-dependency-placeholder.dylib");
+        let source = directory.join("dependency.c");
+        fs::write(&source, "void CFStringCreateWithCString(void) {}\n").unwrap();
+        compile(&source, &dependency, CORE_FOUNDATION, None);
+        let source = directory.join("configuration.c");
+        fs::write(
+            &source,
+            "int nwi_state_copy(void) { return 73; }\nint nwi_probe_value = 97;\n\
+             void *dns_configuration_copy(void) { return (void *)73; }\n",
+        )
+        .unwrap();
+        compile(&source, &real_image, path, Some(&dependency));
+        std::os::unix::fs::symlink(&real_image, &image).unwrap();
+        assert_eq!(resolve_path(path).as_deref(), real_image.to_str());
+        assert_eq!(
+            open(path),
+            Err("no execution backend is active".to_string())
+        );
+
+        // Before an explicit dlopen, the ordinary loader should fetch the
+        // optional backing as libSystem's re-export and bind to it directly.
+        let fresh_consumer = link_without_running(consumer.to_str().unwrap()).unwrap();
+        let real_dns = binding(fresh_consumer, "_dns_configuration_copy");
+        assert_ne!(real_dns, shim_binding);
+        assert_eq!(
+            binding(fresh_consumer, "_dns_configuration_free"),
+            shim_free_binding
+        );
+        let config_report = fresh_consumer
+            .report
+            .images
+            .iter()
+            .find(|image| image.name == path)
+            .unwrap();
+        assert!(config_report.segments.iter().any(
+            |segment| real_dns >= segment.vmaddr && real_dns < segment.vmaddr + segment.vmsize
+        ));
+        release(fresh_consumer).unwrap();
+
+        let mapped = link_without_running(path).unwrap();
+        let explicit = open(path).unwrap();
+        assert_eq!(explicit, mapped.handle);
+        assert_eq!(open(name).unwrap(), explicit);
+        let symbol = lookup(explicit | FIRST_ONLY, "nwi_state_copy").unwrap();
+        let data = lookup(explicit | FIRST_ONLY, "nwi_probe_value").unwrap();
+        let dns = lookup(explicit | FIRST_ONLY, "dns_configuration_copy").unwrap();
+        assert_ne!(dns, shim);
+        // Retain the shim only for symbols absent from the optional backing.
+        assert_eq!(
+            lookup(system | FIRST_ONLY, "dns_configuration_free"),
+            Some(shim_free)
+        );
+        assert_eq!(
+            lookup(RTLD_DEFAULT, "dns_configuration_free"),
+            Some(shim_free)
+        );
+        assert!(lookup(explicit | FIRST_ONLY, "dns_configuration_free").is_none());
+        for handle in [explicit, system, system | FIRST_ONLY, RTLD_DEFAULT] {
+            assert_eq!(lookup(handle, "nwi_state_copy"), Some(symbol));
+            assert_eq!(lookup(handle, "nwi_probe_value"), Some(data));
+            assert_eq!(lookup(handle, "dns_configuration_copy"), Some(dns));
+        }
+        // A dependent's two-level reference must also recognize the image's
+        // install name, not only the canonical target filename.
+        use machish::{
+            fixups::{LibraryRef, SymbolRef},
+            resolve::SymbolProvider,
+        };
+        let loaded = LoadedImages::default();
+        let reference = SymbolRef {
+            name: "_dns_configuration_copy",
+            library: LibraryRef::InstallName(path),
+            weak_import: false,
+        };
+        assert!(loaded.stands_for(path));
+        assert_eq!(loaded.resolve(&reference).map(|r| r.addr), Some(dns));
+        let later_consumer = link_without_running(consumer.to_str().unwrap()).unwrap();
+        assert_eq!(binding(later_consumer, "_dns_configuration_copy"), dns);
+        assert_eq!(
+            binding(later_consumer, "_dns_configuration_free"),
+            shim_free_binding
+        );
+        release(later_consumer).unwrap();
+        // SAFETY: this is the address of the fixture's mapped int export.
+        assert_eq!(unsafe { (data as *const i32).read_unaligned() }, 97);
+        assert_eq!(
+            Scope::named(path).unwrap().first_only("_nwi_state_copy", 0),
+            Some(symbol)
+        );
+        assert!(lookup(system | FIRST_ONLY, "dns_configuration_copy").is_some());
+        assert!(lookup(explicit, "CFStringCreateWithCString").is_some());
+        assert!(lookup(explicit | FIRST_ONLY, "CFStringCreateWithCString").is_none());
+        assert!(lookup(system, "CFStringCreateWithCString").is_none());
+        assert!(lookup(system | FIRST_ONLY, "CFStringCreateWithCString").is_none());
+        for _ in 0..3 {
+            // No guest backend is active, so the normal dlclose keeps mappings.
+            release(mapped).unwrap();
+        }
+        fs::remove_file(&image).unwrap();
+        assert_eq!(open(path).unwrap(), fallback);
+        assert_eq!(
+            lookup(system | FIRST_ONLY, "dns_configuration_copy"),
+            Some(shim)
+        );
+        assert_eq!(lookup(RTLD_DEFAULT, "dns_configuration_copy"), Some(shim));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn notification_and_resolver_symbols_have_their_own_sublibrary_handles() {
+        use darwin::library::{SYSTEM_CONFIGURATION, SYSTEM_INFO, SYSTEM_NOTIFY};
+        crate::frameworks::provider();
+        let system = open("/usr/lib/libSystem.B.dylib").unwrap();
+        let configuration = synthetic::find(SYSTEM_CONFIGURATION).unwrap();
+        assert!(configuration.fallback);
+        let configuration = configuration.handle;
+        if resolve_path(SYSTEM_CONFIGURATION).is_none() {
+            assert_eq!(open(SYSTEM_CONFIGURATION).unwrap(), configuration);
+        }
+        let notify = open(SYSTEM_NOTIFY).unwrap();
+        let info = open(SYSTEM_INFO).unwrap();
+
+        for name in [
+            "dns_configuration_copy",
+            "dns_configuration_free",
+            "dns_configuration_notify_key",
+        ] {
+            assert!(lookup(configuration | FIRST_ONLY, name).is_some(), "{name}");
+            assert!(lookup(system | FIRST_ONLY, name).is_some(), "{name}");
+            assert!(lookup(notify | FIRST_ONLY, name).is_none());
+        }
+        let cf_name = "CFStringCreateWithCString";
+        assert!(lookup(RTLD_DEFAULT, cf_name).is_some());
+        assert!(lookup(configuration, cf_name).is_some());
+        assert!(lookup(configuration | FIRST_ONLY, cf_name).is_none());
+        assert!(lookup(system, cf_name).is_none());
+        assert!(lookup(notify | FIRST_ONLY, "notify_register_check").is_some());
+        assert!(lookup(configuration | FIRST_ONLY, "notify_register_check").is_none());
+        assert_eq!(
+            lookup(configuration, "notify_register_check"),
+            lookup(notify | FIRST_ONLY, "notify_register_check")
+        );
+        assert!(lookup(info | FIRST_ONLY, "gethostbyname").is_some());
+        assert!(lookup(notify | FIRST_ONLY, "gethostbyname").is_none());
+        for name in ["h_errno", "_res", "in6addr_any", "in6addr_loopback"] {
+            assert_eq!(
+                lookup(info | FIRST_ONLY, name),
+                darwin::own_symbol(&format!("_{name}"))
+            );
+            assert!(lookup(info | FIRST_ONLY, name).is_some(), "{name}");
+            assert!(lookup(notify | FIRST_ONLY, name).is_none());
+        }
     }
 
     #[test]
