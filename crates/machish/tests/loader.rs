@@ -562,3 +562,90 @@ fn dependency_report_preserves_unused_weak_reexport_and_selected_existing_images
     assert_eq!(report.images[3].path, "/middledir/leaf");
     assert_eq!(report.images[4].path, "/otherdir/leaf");
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn the_whole_link_reports_sparse_file_backed_reservations_for_independent_owners() {
+    use machish::memory::MmapSpace;
+    use machish::spec::constants::*;
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("sparse_owners");
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.join("root");
+    let leaf = dir.join("leaf.dylib");
+    let base = 0x160_0000_0000;
+    let root_page = 4096;
+    let mut bytes = bare_image(base, &[(LC_LOAD_DYLIB, "@loader_path/leaf.dylib")]);
+    let mut data =
+        bytes[MACH_HEADER_64_SIZE..MACH_HEADER_64_SIZE + SEGMENT_COMMAND_64_SIZE].to_vec();
+    data[8..14].copy_from_slice(b"__DATA");
+    data[24..32].copy_from_slice(&(base + 4 * root_page).to_le_bytes());
+    data[40..48].copy_from_slice(&root_page.to_le_bytes());
+    data[56..60].copy_from_slice(&3u32.to_le_bytes());
+    data[60..64].copy_from_slice(&3u32.to_le_bytes());
+    let command_size = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+    let commands_end = MACH_HEADER_64_SIZE + command_size as usize;
+    bytes[commands_end..commands_end + SEGMENT_COMMAND_64_SIZE].copy_from_slice(&data);
+    bytes[16..20].copy_from_slice(&3u32.to_le_bytes());
+    bytes[20..24].copy_from_slice(&(command_size + SEGMENT_COMMAND_64_SIZE as u32).to_le_bytes());
+    bytes.resize(2 * root_page as usize, 7);
+    std::fs::write(&root, bytes).unwrap();
+    std::fs::write(&leaf, bare_image(base + 8 * root_page, &[])).unwrap();
+
+    let mut mem = MmapSpace::new().file_backed(true);
+    let report = Loader::new(X86_64)
+        .link_with(
+            machish::Bytes::map(&root).unwrap(),
+            root.to_str().unwrap(),
+            &mut mem,
+            &mut FsDylibSource::new(),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(report.images.len(), 2);
+    let root_runs = &report.images[0].reservations;
+    assert_eq!(
+        root_runs,
+        &[
+            base..base + root_page,
+            base + 4 * root_page..base + 5 * root_page
+        ]
+    );
+    assert_eq!(
+        report.images[1].reservations,
+        vec![base + 8 * root_page..base + 9 * root_page]
+    );
+    let mut owners = mem
+        .partition(report.images.iter().map(|i| i.reservations.as_slice()))
+        .unwrap();
+    assert_eq!(owners[0].region_count(), 2);
+    assert!(mem.is_empty());
+    let mut data_byte = [0];
+    owners[0]
+        .read(base + 4 * root_page, &mut data_byte)
+        .unwrap();
+    assert_eq!(data_byte, [7]);
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    assert_eq!(
+        maps.lines()
+            .filter(|line| line.ends_with(root.to_str().unwrap()))
+            .count(),
+        2
+    );
+    drop(owners.remove(0));
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    assert!(
+        !maps
+            .lines()
+            .any(|line| line.ends_with(root.to_str().unwrap()))
+    );
+    assert!(
+        maps.lines()
+            .any(|line| line.ends_with(leaf.to_str().unwrap()))
+    );
+    let mut magic = [0; 4];
+    owners[0].read(base + 8 * root_page, &mut magic).unwrap();
+    assert_eq!(u32::from_le_bytes(magic), MH_MAGIC_64);
+    drop(owners);
+    std::fs::remove_file(root).unwrap();
+    std::fs::remove_file(leaf).unwrap();
+}
