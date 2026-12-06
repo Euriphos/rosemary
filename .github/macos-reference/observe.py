@@ -21,7 +21,7 @@ CASES = (
     ("keyview","directions"), ("keyview","responders"), ("errorlog","lifecycle"), ("keychain","registration"), ("globals","address"),
     *(("review",case) for case in ("mask","links","implicit-worker","observer-worker")),
     ("loops","identity"), ("loops","ordered"), ("loops","thread-perform"),
-    *(("loops",case) for case in ("timer-manual","timer-scheduled","timer-manual-repeat","empty-mode","exit-pending")),
+    *(("loops",case) for case in ("timer-manual","timer-scheduled","timer-manual-repeat","empty-mode","exit-pending","cf-autorelease","exit-retained")),
     ("media","extension-types"), ("media","rational"), ("media","aliases"), ("media","constructor"), ("media","aperture"), ("media","key"),
     *(("media", case) for case in ("encode-unknown","encode-required","encode-optional","encode-default","encode-zero","encode-negative")),
     *(("bitmap", case) for case in ("raw","theme-light","theme-dark","theme-large-dark","theme-large-light","padded","outside","odd")),

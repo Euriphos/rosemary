@@ -37,6 +37,7 @@ static int timer_reentrant(BOOL scheduled,BOOL repeats) {
 }
 static NSRunLoop *exitingLoop;
 static unsigned destroyed,gotLoop,sameLoop;
+static CFRunLoopRef ownedCF;
 @interface ProbeAtExit : NSObject
 -(void)unused:(id)object;
 @end
@@ -52,6 +53,7 @@ static void *exitWorker(void *unused) {
     (void)unused;
     @autoreleasepool {
         exitingLoop=[NSRunLoop currentRunLoop];
+        if(unused){ [exitingLoop retain]; ownedCF=(CFRunLoopRef)CFRetain([exitingLoop getCFRunLoop]); }
         ProbeAtExit *o=[ProbeAtExit new];
         [exitingLoop performSelector:@selector(unused:) target:o argument:nil order:0 modes:@[@"NeverPumpedMode"]];
         [o release];
@@ -96,6 +98,28 @@ int main(int argc,char **argv) {
     @autoreleasepool {
         mainNS=NSRunLoop.mainRunLoop; mainCF=CFRunLoopGetMain();
         if(!strncmp(argv[1],"timer-",6)) return timer_reentrant(strstr(argv[1],"scheduled")!=NULL,strstr(argv[1],"repeat")!=NULL);
+        if(!strcmp(argv[1],"cf-autorelease")){
+            CFRunLoopRef loop=CFRunLoopGetCurrent();
+            CFIndex base=CFGetRetainCount(loop);
+            CFIndex retained,queued;
+            @autoreleasepool {
+                CFRetain(loop);
+                retained=CFGetRetainCount(loop)-base;
+                CFAutorelease(loop);
+                queued=CFGetRetainCount(loop)-base;
+            }
+            printf("retained=%ld queued=%ld drained=%ld\n",(long)retained,(long)queued,(long)(CFGetRetainCount(loop)-base));
+            return 0;
+        }
+        if(!strcmp(argv[1],"exit-retained")){
+            pthread_t t; if(pthread_create(&t,NULL,exitWorker,(void *)1) || pthread_join(t,NULL))return 5;
+            unsigned joined=destroyed;
+            @autoreleasepool{[exitingLoop release];}
+            unsigned afterNS=destroyed;
+            @autoreleasepool{CFRelease(ownedCF);}
+            printf("at-join=%u after-NS=%u after-CF=%u\n",joined,afterNS,destroyed);
+            return 0;
+        }
         if(!strcmp(argv[1],"exit-pending")) {
             pthread_t t; if(pthread_create(&t,NULL,exitWorker,NULL)) return 4;
             if(pthread_join(t,NULL)) return 5;
