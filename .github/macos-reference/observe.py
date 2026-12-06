@@ -19,7 +19,7 @@ CASES = (
     *(("appkit", mode) for mode in ("colors-light", "colors-dark", "workspace", "uti", "order", "nested", "reentrant1", "reentrant2", "implicit-flush", "implicit-commit", "implicit-runloop", "setting-flush", "setting-commit", "setting-runloop","pending","accepted-past","rejected-past","nested-completion","worker-completion","getter","set-twice","set-nil","inner-drain","setter-in-phase1","setter-in-phase5","phase5-values")),
     *(("display",name) for name in ("gray","notifications","proxy","layer","views")),
     ("keyview","directions"), ("keyview","responders"), ("errorlog","lifecycle"), ("keychain","registration"), ("globals","address"),
-    *(("review",case) for case in ("mask","links","implicit-worker")),
+    *(("review",case) for case in ("mask","links","implicit-worker","observer-worker")),
     ("loops","identity"), ("loops","ordered"), ("loops","thread-perform"),
     *(("loops",case) for case in ("timer-manual","timer-scheduled","timer-manual-repeat","empty-mode","exit-pending")),
     ("media","extension-types"), ("media","rational"), ("media","aliases"), ("media","constructor"), ("media","aperture"), ("media","key"),

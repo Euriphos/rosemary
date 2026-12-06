@@ -43,6 +43,31 @@ static void rewire(void) {
     v[0].nextKeyView=nil;links("clearA",v);
     [v[3] release];v[3]=nil;links("releaseD",v);
 }
+static unsigned observed;
+static void entry(CFRunLoopObserverRef observer,CFRunLoopActivity activity,void *context) {
+    (void)observer;(void)context;
+    if(activity==kCFRunLoopEntry)observed++;
+}
+static void tick(CFRunLoopTimerRef timer,void *context){(void)timer;(void)context;}
+static void *observe_worker(void *arg) {
+    @autoreleasepool {
+        CFRunLoopRef loop=CFRunLoopGetCurrent();
+        CFRunLoopObserverRef observer=CFRunLoopObserverCreate(NULL,kCFRunLoopEntry,true,0,entry,NULL);
+        CFRunLoopAddObserver(loop,observer,kCFRunLoopDefaultMode);
+        int alone=(int)CFRunLoopRunInMode(kCFRunLoopDefaultMode,.025,false);
+        unsigned first=observed;
+        CFRunLoopTimerRef timer=CFRunLoopTimerCreate(NULL,CFAbsoluteTimeGetCurrent()+10,0,0,0,tick,NULL);
+        CFRunLoopAddTimer(loop,timer,kCFRunLoopDefaultMode);
+        int timerMode=(int)CFRunLoopRunInMode(kCFRunLoopDefaultMode,.025,false);
+        unsigned second=observed-first;
+        CFRunLoopTimerInvalidate(timer);
+        int drained=(int)CFRunLoopRunInMode(kCFRunLoopDefaultMode,.025,false);
+        printf("alone=%d entered=%u timer=%d entered=%u drained=%d entered=%u\n",
+               alone,first,timerMode,second,drained,observed-first-second);
+        CFRunLoopObserverInvalidate(observer);CFRelease(timer);CFRelease(observer);
+    }
+    return arg;
+}
 static void *worker(void *opaque) {
     @autoreleasepool {
         int initial=(int)CFRunLoopRunInMode(kCFRunLoopDefaultMode,.035,false);
@@ -59,9 +84,9 @@ int main(int argc,char **argv) {
     @autoreleasepool {
         if(!strcmp(argv[1],"mask"))mask();
         else if(!strcmp(argv[1],"links"))rewire();
-        else if(!strcmp(argv[1],"implicit-worker")) {
+        else if(!strcmp(argv[1],"implicit-worker") || !strcmp(argv[1],"observer-worker")) {
             pthread_t t;
-            if(pthread_create(&t,NULL,worker,NULL) || pthread_join(t,NULL))return 1;
+            if(pthread_create(&t,NULL,!strcmp(argv[1],"implicit-worker") ? worker : observe_worker,NULL) || pthread_join(t,NULL))return 1;
         }else return 64;
     }
     return 0;

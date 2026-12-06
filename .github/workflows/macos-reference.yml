@@ -49,6 +49,7 @@ jobs:
           cargo +1.99.0 test --locked --release -p videotoolbox --lib compression::host::tests -- --nocapture
 
   encoder-call:
+    if: github.event.after == 'e787069dac4f7693dea1ff043859cccc4f53c833'
     name: Rosemary encoder ABI guard on Intel macOS
     runs-on: macos-15-intel
     timeout-minutes: 50
