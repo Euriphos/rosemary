@@ -140,7 +140,8 @@ unsafe extern "C" fn current(_class: Id, _sel: Sel) -> Id {
 }
 
 unsafe extern "C" fn main(_class: Id, _sel: Sel) -> Id {
-    main_object()
+    let loop_ = cf::main_for_guest();
+    *MAIN.get_or_init(|| wrapper(loop_) as usize) as Id
 }
 
 unsafe extern "C" fn dealloc(object: Id, _sel: Sel) {
@@ -417,6 +418,40 @@ pub(crate) fn install() {
 mod tests {
     use super::*;
     use corefoundation::callbacks::Policy;
+
+    #[test]
+    fn the_ns_main_getter_marks_the_loop_where_the_current_wrapper_does_not() {
+        const CHILD: &str = "ROSEMARY_TEST_NS_MAIN_PUBLICATION_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "runloop::tests::the_ns_main_getter_marks_the_loop_where_the_current_wrapper_does_not",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        crate::bootstrap();
+        unsafe {
+            // This is the branch +currentRunLoop uses when on the main thread.
+            let object = main_object();
+            let loop_ = get_cf(object, objc::sel::get("getCFRunLoop"));
+            assert_eq!(api::CFGetRetainCount(loop_), 2);
+            assert_eq!(
+                main(std::ptr::null_mut(), objc::sel::get("mainRunLoop")),
+                object
+            );
+            assert_eq!(api::CFGetRetainCount(loop_), ((1_i64 << 60) - 1) as isize);
+        }
+    }
 
     #[test]
     fn a_retained_cf_run_loop_keeps_pending_observers_after_the_ns_wrapper_releases() {
