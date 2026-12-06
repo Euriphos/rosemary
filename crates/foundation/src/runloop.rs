@@ -30,7 +30,7 @@ impl Drop for Retained {
 }
 
 pub(crate) struct State {
-    pub(crate) cf: Arc<cf::RunLoop>,
+    cf: cf::RetainedRunLoop,
     ordered: Mutex<Ordered>,
     pub(crate) delayed: Mutex<Vec<Weak<Retained>>>,
 }
@@ -80,7 +80,7 @@ impl Drop for WorkerLoop {
 fn wrapper(cf: Arc<cf::RunLoop>) -> Id {
     let class = objc::class::lookup(c"NSRunLoop").expect("registered by runloop::install");
     let state = Arc::new(State {
-        cf,
+        cf: cf::RetainedRunLoop::new(cf),
         ordered: Mutex::new(Ordered::default()),
         delayed: Mutex::new(Vec::new()),
     });
@@ -153,7 +153,7 @@ unsafe extern "C" fn dealloc(object: Id, _sel: Sel) {
 }
 
 unsafe extern "C" fn get_cf(object: Id, _sel: Sel) -> CFTypeRef {
-    state(object).map_or(std::ptr::null(), |state| Arc::as_ptr(&state.cf).cast())
+    state(object).map_or(std::ptr::null(), |state| Arc::as_ptr(state.cf()).cast())
 }
 
 unsafe extern "C" fn current_mode(object: Id, sel: Sel) -> Id {
@@ -176,12 +176,12 @@ fn run_mode(object: Id, mode: &str, limit: Id) -> bool {
     };
     // A reference can be passed across threads to schedule work, not to take
     // over another thread's loop. Foundation must never fire a foreign timer.
-    if !Arc::ptr_eq(&state.cf, &cf::current()) || !state.cf.can_run_mode(mode) {
+    if !Arc::ptr_eq(state.cf(), &cf::current()) || !state.cf().can_run_mode(mode) {
         return false;
     }
     let seconds = (crate::timer::date_of(limit) - crate::timer::now()).max(0.0);
     let pool = objc::arc::pool_push();
-    state.cf.run_in_mode(mode, seconds, true);
+    state.cf().run_in_mode(mode, seconds, true);
     objc::arc::pool_pop(pool);
     // Native Foundation reports whether it entered the mode, even when it
     // finished because its last timer fired during this call.
@@ -210,7 +210,7 @@ unsafe extern "C" fn add_timer(object: Id, _sel: Sel, timer: Id, mode: Id) {
             // wrapper below. It already has its own CF callback lifetime.
             unsafe {
                 api::CFRunLoopAddTimer(
-                    Arc::as_ptr(&state.cf).cast(),
+                    Arc::as_ptr(state.cf()).cast(),
                     timer.cast(),
                     corefoundation::base::interned_name(&mode) as CFTypeRef,
                 );
@@ -242,6 +242,10 @@ struct Ordered {
 }
 
 impl State {
+    pub(crate) fn cf(&self) -> &Arc<cf::RunLoop> {
+        self.cf.as_arc()
+    }
+
     fn take(&self, request: &Perform) -> Option<Pending> {
         let pending = {
             let mut queue = self.ordered.lock().unwrap_or_else(|e| e.into_inner());
@@ -258,7 +262,7 @@ impl State {
     fn detach(&self, pending: &Pending) {
         pending.observer.invalidate();
         for mode in &pending.request.modes {
-            self.cf.remove_observer(&pending.observer, mode);
+            self.cf().remove_observer(&pending.observer, mode);
         }
     }
 
@@ -275,7 +279,7 @@ impl State {
     }
 }
 
-unsafe extern "C" fn deliver(_observer: CFTypeRef, _activity: u32, context: *mut c_void) {
+unsafe extern "C" fn deliver(_observer: CFTypeRef, _activity: u64, context: *mut c_void) {
     // SAFETY: the observer retains this Perform, even if cancellation raced
     // its selection from the loop's observer list.
     let request = unsafe { &*context.cast::<Perform>() };
@@ -341,7 +345,7 @@ unsafe extern "C" fn perform(
         observer: Arc::clone(&observer),
     });
     for mode in &request.modes {
-        state.cf.add_observer(&observer, mode);
+        state.cf().add_observer(&observer, mode);
     }
 }
 
@@ -415,6 +419,58 @@ mod tests {
     use corefoundation::callbacks::Policy;
 
     #[test]
+    fn a_retained_cf_run_loop_keeps_pending_observers_after_the_ns_wrapper_releases() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static DESTROYED: AtomicU8 = AtomicU8::new(0);
+
+        unsafe extern "C" fn target_dealloc(object: Id, _sel: Sel) {
+            DESTROYED.fetch_add(1, Ordering::Release);
+            objc::arc::finalize(object);
+        }
+
+        crate::bootstrap();
+        let (wrapper, loop_) = std::thread::spawn(|| unsafe {
+            let class = corefoundation::base::register(
+                c"RosemaryRetainedLoopOrderedTarget",
+                None,
+                size_of::<usize>(),
+                false,
+            );
+            methods!(class, { "dealloc" => target_dealloc, c"v16@0:8"; });
+            let target = objc::object::create_instance(class, 0);
+            let wrapper = objc::arc::retain(current_object());
+            let loop_ = api::CFRetain(get_cf(wrapper, objc::sel::get("getCFRunLoop")));
+            let mode = crate::string::from_str("NeverDrained");
+            let modes = corefoundation::collections::new_array(
+                &[mode.cast()],
+                Policy::from_type_callbacks(),
+                false,
+            );
+            let sel = objc::sel::get("neverCalled:");
+            perform(
+                wrapper,
+                sel,
+                sel,
+                target,
+                std::ptr::null_mut(),
+                0,
+                modes.cast_mut(),
+            );
+            api::CFRelease(modes);
+            objc::arc::release(mode);
+            objc::arc::release(target);
+            (wrapper as usize, loop_ as usize)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(DESTROYED.load(Ordering::Acquire), 0);
+        objc::arc::release(wrapper as Id);
+        assert_eq!(DESTROYED.load(Ordering::Acquire), 0);
+        unsafe { api::CFRelease(loop_ as CFTypeRef) };
+        assert_eq!(DESTROYED.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
     fn a_released_ordered_target_sees_its_original_run_loop_on_worker_exit() {
         use std::sync::atomic::{AtomicU8, Ordering};
         static OBSERVED: AtomicU8 = AtomicU8::new(0);
@@ -486,12 +542,14 @@ mod tests {
         let parent = current_object() as usize;
         let main = main_object() as usize;
         let (worker, worker_cf) = std::thread::spawn(move || unsafe {
+            assert_eq!(api::CFGetRetainCount(api::CFRunLoopGetCurrent()), 1);
             let object = current_object();
             assert_ne!(object as usize, parent);
             assert_eq!(current_object(), object);
             assert_eq!(main_object() as usize, main);
             let sel = objc::sel::get("getCFRunLoop");
             assert_eq!(get_cf(object, sel), api::CFRunLoopGetCurrent());
+            assert_eq!(api::CFGetRetainCount(get_cf(object, sel)), 2);
             assert_eq!(get_cf(main_object(), sel), api::CFRunLoopGetMain());
             assert_ne!(get_cf(object, sel), get_cf(main_object(), sel));
             assert!(!run_mode(
