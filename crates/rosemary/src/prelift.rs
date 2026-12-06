@@ -157,6 +157,9 @@ fn spawn_workers(queue: &mut Queue, vm: &'static Vm) -> bool {
     if crate::fork::in_child() {
         return false;
     }
+    // Both the host's CPU quota probe and thread startup can write errno.
+    // The guest may be between instructions or making a callback on this thread.
+    let _errno = crate::thread::Errno::now();
     while queue.workers < wanted() {
         let spawned = std::thread::Builder::new()
             .name("rosemary-prelift".into())
