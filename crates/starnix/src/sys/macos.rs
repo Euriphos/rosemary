@@ -2,11 +2,9 @@
 
 pub mod signal;
 
-/// Reads are `mach_vm_read_overwrite` on this task: one call, where the pipe
-/// takes two a page. Writes still go through the pipe, since `mach_vm_write`
-/// wants page-aligned source buffers.
+/// Copies use `mach_vm_read_overwrite` on this task, which checks both maps.
+/// In particular, copy-out does not need a pipe or spare descriptors.
 pub mod memory {
-    pub use crate::memory::piped::write;
 
     pub use crate::memory::named::object;
 
@@ -40,21 +38,29 @@ pub mod memory {
     /// `KERN_SUCCESS`.
     const KERN_SUCCESS: libc::c_int = 0;
 
-    /// Copy all of `out` from `address`, or fail without saying where.
-    fn copy(address: usize, out: &mut [u8]) -> bool {
+    /// Ask the kernel to copy between two ranges of this task.
+    ///
+    /// The caller must be entitled to write the destination; the kernel
+    /// validates the mappings and their protections, not Rust's alias rules.
+    unsafe fn transfer(source: usize, destination: usize, len: usize) -> bool {
         let mut copied = 0;
-        // SAFETY: the kernel checks the source; `out` is ours to fill.
-        // `mach_task_self_` is this task's own send right.
+        // SAFETY: the kernel validates both ranges. `mach_task_self_` is this
+        // task's send right; `copied` is a writable local.
         let rc = unsafe {
             mach_vm_read_overwrite(
                 mach_task_self_,
-                address as u64,
-                out.len() as u64,
-                out.as_mut_ptr() as u64,
+                source as u64,
+                len as u64,
+                destination as u64,
                 &mut copied,
             )
         };
-        rc == KERN_SUCCESS && copied == out.len() as u64
+        rc == KERN_SUCCESS && copied == len as u64
+    }
+
+    fn copy(address: usize, out: &mut [u8]) -> bool {
+        // SAFETY: `out` is ours to fill.
+        unsafe { transfer(address, out.as_mut_ptr() as usize, out.len()) }
     }
 
     pub fn read(address: usize, out: &mut [u8]) -> usize {
@@ -67,6 +73,30 @@ pub mod memory {
         while done < out.len() {
             let n = crate::memory::piped::step(address + done, out.len() - done);
             if !copy(address + done, &mut out[done..done + n]) {
+                break;
+            }
+            done += n;
+        }
+        done
+    }
+
+    /// # Safety
+    ///
+    /// As [`crate::memory::write`].
+    pub unsafe fn write(address: usize, data: &[u8]) -> usize {
+        if address.checked_add(data.len()).is_none() {
+            return 0;
+        }
+        // Bound each transfer to the destination page so a short copy names
+        // the page that stopped it. Never replace a whole destination page
+        // with a VM copy: this is a byte write into the existing mapping.
+        let max = crate::system::page_size() as usize - 1;
+        let mut done = 0;
+        while done < data.len() {
+            let n = crate::memory::piped::step(address + done, data.len() - done).min(max);
+            // SAFETY: `data` covers `n` bytes at `done`; the caller permits
+            // writes and the kernel checks that the destination is writable.
+            if !unsafe { transfer(data[done..].as_ptr() as usize, address + done, n) } {
                 break;
             }
             done += n;
