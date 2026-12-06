@@ -7,7 +7,7 @@ use crate::abi::aggregate::{Aggregate, Leaf, Shape};
 use crate::abi::{ArgType as T, Callbacks, GuestMemory, Result};
 use crate::thunk::ThunkSignature;
 
-use super::coregraphics::CgPoint;
+use super::coregraphics::{CgPoint, CgRect};
 use super::host::builtin_or_host;
 use crate::shims::bind;
 
@@ -130,6 +130,25 @@ fn presentation_time_stamp(
     let f = unsafe { entry::<extern "C" fn(u64) -> CmTime>(symbol)? };
     let time = f(ctx.rsi);
     return_time(symbol, ctx, mem, time)
+}
+
+/// `CGRect CMVideoFormatDescriptionGetCleanAperture(CMVideoFormatDescriptionRef, Boolean)`.
+/// SysV returns this 32-byte value through `rdi`, shifting the two real arguments.
+fn clean_aperture(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+) -> Result<()> {
+    let buffer = ctx.rdi;
+    if buffer == 0 {
+        return Err(super::bad_pointer(symbol, 0));
+    }
+    // SAFETY: the public C signature; the compiler handles AAPCS64's HFA return.
+    let f = unsafe { entry::<extern "C" fn(u64, u8) -> CgRect>(symbol)? };
+    let rect = f(ctx.rsi, ctx.rdx as u8);
+    mem.write_bytes(buffer, &rect.to_le_bytes(), symbol)?;
+    ctx.rax = buffer;
+    Ok(())
 }
 
 /// `OSStatus VTCompressionSessionCompleteFrames(VTCompressionSessionRef session,
@@ -311,6 +330,9 @@ pub fn shim_for(name: &str) -> Option<Shim> {
     Some(match name {
         "CMTimeMake" => bind!("CMTimeMake" => time_make),
         "CMTimeGetSeconds" => bind!("CMTimeGetSeconds" => time_get_seconds),
+        "CMVideoFormatDescriptionGetCleanAperture" => {
+            bind!("CMVideoFormatDescriptionGetCleanAperture" => clean_aperture)
+        }
         "CMSampleBufferGetPresentationTimeStamp" => {
             bind!("CMSampleBufferGetPresentationTimeStamp" => presentation_time_stamp)
         }
