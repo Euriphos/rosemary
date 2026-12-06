@@ -11,7 +11,7 @@ use std::ffi::c_void;
 use corefoundation::base::CFTypeRef;
 use foundation::geometry::{NSPoint, NSRect, NSSize};
 
-use crate::aqua;
+use crate::{aqua, cgcontext as cg};
 
 type OSStatus = i32;
 
@@ -280,12 +280,28 @@ pub unsafe extern "C" fn HIThemeDrawHeader(
 /// ...)`
 pub unsafe extern "C" fn HIThemeDrawMenuBackground(
     bounds: *const NSRect,
-    _info: *const c_void,
+    info: *const c_void,
     context: CFTypeRef,
     orientation: u32,
 ) -> OSStatus {
+    // SAFETY: the nullable HIThemeMenuDrawInfo starts with a version and a
+    // two-byte menu type, even in the original packed Carbon layout.
+    let version = unsafe { field::<u32>(info, 0) };
+    let menu_type = unsafe { field::<u16>(info, 4) };
     if let Some((p, r)) = painter(bounds, context, orientation) {
-        aqua::menu_background(&p, r);
+        if version == Some(0) && menu_type == Some(1) {
+            // Legacy popup menus use the Carbon theme renderer, not the
+            // thread's AppKit appearance. The default renderer produces the
+            // same neutral surface under Aqua and DarkAqua.
+            let gray = 246.0 / 255.0;
+            // SAFETY: the painter holds a live, oriented Graphics context.
+            unsafe {
+                cg::CGContextSetRGBFillColor(context, gray, gray, gray, 1.0);
+                cg::CGContextFillRect(context, r);
+            }
+        } else {
+            aqua::menu_background(&p, r);
+        }
     }
     NO_ERR
 }
@@ -664,6 +680,58 @@ exports::exports! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_legacy_popup_surface_does_not_follow_the_appkit_appearance() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        // SAFETY: typed messages match NSAppearance's installed class methods.
+        unsafe {
+            use objc::{object::Id, sel::Sel};
+            let appearance = objc::class::ptr(objc::class::lookup(c"NSAppearance").unwrap()) as Id;
+            let named: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let set: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
+            let setter = objc::sel::get("setCurrentAppearance:");
+            let mut menu = [0u8; 38];
+            menu[4] = 1; // popup menu, version 0
+            for appearance_name in [crate::appearance::AQUA, crate::appearance::DARK_AQUA] {
+                let selected = named(
+                    appearance,
+                    objc::sel::get("appearanceNamed:"),
+                    foundation::notification::name_object(appearance_name) as Id,
+                );
+                assert!(!selected.is_null());
+                set(appearance, setter, selected);
+                for size in [1, 5] {
+                    let mut pixels = vec![0u8; size * size * 4];
+                    let context = cg::CGBitmapContextCreate(
+                        pixels.as_mut_ptr().cast(),
+                        size,
+                        size,
+                        8,
+                        size * 4,
+                        std::ptr::null(),
+                        1,
+                    );
+                    assert!(!context.is_null());
+                    let rect = aqua::rect(0.0, 0.0, size as f64, size as f64);
+                    assert_eq!(
+                        HIThemeDrawMenuBackground(&rect, menu.as_ptr().cast(), context, 1),
+                        NO_ERR
+                    );
+                    assert!(
+                        pixels
+                            .chunks_exact(4)
+                            .all(|pixel| pixel == [246, 246, 246, 255])
+                    );
+                    cg::CGContextRelease(context);
+                }
+            }
+            set(appearance, setter, std::ptr::null_mut());
+        }
+        objc::arc::pool_pop(pool);
+    }
 
     #[test]
     fn a_known_metric_answers_and_an_unknown_one_writes_zero() {
