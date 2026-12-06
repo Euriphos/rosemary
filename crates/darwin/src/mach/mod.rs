@@ -121,6 +121,7 @@ exports::exports! {
         "host_statistics" => info::host_statistics,
         "host_statistics64" => info::host_statistics64,
         "host_info" => info::host_info,
+        "host_processor_info" => info::host_processor_info,
         "host_get_clock_service" => clock::host_get_clock_service,
         "clock_get_time" => clock::clock_get_time,
         "clock_sleep" => clock::clock_sleep,
