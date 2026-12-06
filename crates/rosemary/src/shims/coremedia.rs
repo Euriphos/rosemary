@@ -211,7 +211,8 @@ fn encode_frame(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemo
     #[cfg(target_os = "macos")]
     let copy = if builtin && !host_encoder_argument(ctx.rsi) {
         // SAFETY: the guest buffer argument is null or an object whose first word is readable.
-        let Some(copy) = (unsafe { corevideo::pixel_buffer::host_copy(ctx.rsi as *const c_void) }) else {
+        let Some(copy) = (unsafe { corevideo::pixel_buffer::host_copy(ctx.rsi as *const c_void) })
+        else {
             super::set_int_return(ctx, videotoolbox::constants::kVTParameterErr);
             return Ok(());
         };
