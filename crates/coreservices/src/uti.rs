@@ -10,7 +10,7 @@ use std::ffi::c_void;
 
 use corefoundation::base::CFTypeRef;
 
-mod pasteboard;
+pub(crate) mod pasteboard;
 
 pub(crate) use corefoundation::uti::{FILENAME_EXTENSION, MIME_TYPE, identifier_for, tag_for};
 pub(crate) const NSPBOARD_TYPE: &str = "com.apple.nspboard-type";
@@ -194,6 +194,71 @@ mod tests {
             assert!(UTTypeCopyPreferredTagWithClass(std::ptr::null(), class).is_null());
             corefoundation::api::CFRelease(parent);
         }
+    }
+
+    #[test]
+    fn dynamic_pasteboard_conformance_follows_only_encoded_parents() {
+        let class = make(NSPBOARD_TYPE);
+        let tag = make("WebURLsWithTitlesPboardType");
+        let data = make("public.data");
+        let item = make("PUBLIC.ITEM");
+        let text = make("public.text");
+        let url = make("public.url");
+        // SAFETY: all non-null arguments are live owned CFStrings, and the Create results are owned.
+        unsafe {
+            let parented = UTTypeCreatePreferredIdentifierForTag(class, tag, data);
+            let standalone = UTTypeCreatePreferredIdentifierForTag(class, tag, std::ptr::null());
+            let alias = UTTypeCreatePreferredIdentifierForTag(class, tag, url);
+            assert_eq!(
+                read(standalone).as_deref(),
+                Some("dyn.agu8zs3pcnzme2641rf4guzdmsv0gn64uqm10c6xenv61a3k")
+            );
+            assert_eq!(UTTypeConformsTo(parented, data), 1);
+            assert_eq!(UTTypeConformsTo(parented, item), 1);
+            assert_eq!(UTTypeConformsTo(parented, text), 0);
+            assert_eq!(UTTypeConformsTo(standalone, data), 0);
+            assert_eq!(UTTypeConformsTo(standalone, item), 0);
+            assert_eq!(UTTypeConformsTo(alias, url), 1);
+            assert_eq!(UTTypeConformsTo(alias, data), 1);
+            for object in [
+                class, tag, data, item, text, url, parented, standalone, alias,
+            ] {
+                corefoundation::api::CFRelease(object);
+            }
+        }
+    }
+
+    #[test]
+    fn pasteboard_copy_preserves_native_identifier_and_tag_class_case_rules() {
+        let class = make(NSPBOARD_TYPE);
+        let upper_class = make("COM.APPLE.NSPBOARD-TYPE");
+        let dynamic = pasteboard::identifier("WebURLsWithTitlesPboardType", Some("public.data"));
+        let upper = make(&dynamic.to_ascii_uppercase());
+        let identifier = make(&dynamic);
+        let empty = make(&pasteboard::identifier("", Some("public.data")));
+        let pdf = make("COM.ADOBE.PDF");
+        // SAFETY: all arguments are live owned CFStrings; Copy returns an owned string.
+        unsafe {
+            assert!(UTTypeCopyPreferredTagWithClass(identifier, upper_class).is_null());
+            assert!(UTTypeCopyPreferredTagWithClass(upper, class).is_null());
+            assert!(UTTypeCopyPreferredTagWithClass(empty, class).is_null());
+            let tag = UTTypeCopyPreferredTagWithClass(pdf, class);
+            assert_eq!(read(tag).as_deref(), Some("Apple PDF pasteboard type"));
+            for object in [class, upper_class, identifier, upper, empty, pdf, tag] {
+                corefoundation::api::CFRelease(object);
+            }
+        }
+        assert_eq!(
+            pasteboard::identifier("Apple PDF pasteboard type", Some("public.data")),
+            "com.adobe.pdf"
+        );
+        assert!(
+            pasteboard::identifier("NSPDFPboardType", Some("public.data")).starts_with("dyn.a")
+        );
+        assert!(
+            pasteboard::identifier("Apple URL pasteboard type", Some("public.data"))
+                .starts_with("dyn.a")
+        );
     }
 
     #[test]
