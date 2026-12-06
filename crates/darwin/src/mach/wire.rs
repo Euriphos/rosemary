@@ -209,16 +209,15 @@ pub struct Moved {
     pub queue: Vec<c_int>,
 }
 
-/// A persistent wakeup for every thread still waiting through an old receive
-/// owner. Unlike the port's message notification, this is never drained: every
-/// waiter must observe that its right moved.
-struct Cancellation {
+/// A persistent wakeup for every thread waiting through an old Mach owner or
+/// port-set membership snapshot. This notification is never drained.
+pub(crate) struct Cancellation {
     read: c_int,
     write: c_int,
 }
 
 impl Cancellation {
-    fn new() -> std::io::Result<Self> {
+    pub(super) fn new() -> std::io::Result<Self> {
         #[cfg(target_os = "linux")]
         {
             // SAFETY: constant eventfd flags; the returned descriptor is owned.
@@ -253,7 +252,7 @@ impl Cancellation {
         }
     }
 
-    fn signal(&self) {
+    pub(super) fn signal(&self) {
         let value = 1u64;
         loop {
             // eventfd requires eight bytes; a pipe accepts the same payload.
@@ -275,6 +274,10 @@ impl Cancellation {
                 _ => return,
             }
         }
+    }
+
+    pub(crate) fn fd(&self) -> c_int {
+        self.read
     }
 }
 
