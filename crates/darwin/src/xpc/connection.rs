@@ -71,7 +71,12 @@ const BITS_LOCAL_SHIFT: u32 = 8;
 const SEND_MSG: i32 = 0x1;
 const RCV_MSG: i32 = 0x2;
 const RCV_LARGE: i32 = 0x4;
-const RCV_TRAILER_AUDIT: i32 = 3 << 24;
+// This transport only authenticates per-message credentials on Linux.
+const RCV_TRAILER_AUDIT: i32 = if cfg!(target_os = "linux") {
+    3 << 24
+} else {
+    0
+};
 /// Where `audit_token_t` starts in `mach_msg_audit_trailer_t`.
 const AUDIT_AT: usize = 20;
 const AUDIT_TRAILER: usize = 52;
@@ -1033,9 +1038,16 @@ fn parse(buffer: &[u8]) -> Option<(Name, Incoming)> {
         }
     }
     let payload = buffer.get(at..size)?.to_vec();
-    let mut audit = [0u32; 8];
-    for (i, slot) in audit.iter_mut().enumerate() {
-        *slot = word(size + AUDIT_AT + i * 4)?;
+    let mut audit = [u32::MAX; 8];
+    audit[5] = 0;
+    if RCV_TRAILER_AUDIT != 0 {
+        let trailer = size.next_multiple_of(size_of::<u32>());
+        if word(trailer)? != 0 || word(trailer + size_of::<u32>())? != AUDIT_TRAILER as u32 {
+            return None;
+        }
+        for (i, slot) in audit.iter_mut().enumerate() {
+            *slot = word(trailer + AUDIT_AT + i * size_of::<u32>())?;
+        }
     }
     Some((
         arrived_on,
@@ -1393,6 +1405,25 @@ mod tests {
     use super::*;
     use crate::xpc::collection::*;
     use std::sync::atomic::AtomicU32;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_message_with_padding_reads_the_audit_token_after_the_aligned_header() {
+        const SIZE: usize = HEADER + 3;
+        const TRAILER: usize = SIZE.next_multiple_of(size_of::<u32>());
+        let mut bytes = [0u8; TRAILER + AUDIT_TRAILER];
+        bytes[4..8].copy_from_slice(&(SIZE as u32).to_le_bytes());
+        bytes[HEADER..SIZE].copy_from_slice(b"xpc");
+        bytes[TRAILER + 4..TRAILER + 8].copy_from_slice(&(AUDIT_TRAILER as u32).to_le_bytes());
+        let audit = [1000u32, 1001, 1002, 1003, 1004, 3777, 42, 17];
+        for (i, word) in audit.iter().enumerate() {
+            let at = TRAILER + AUDIT_AT + i * size_of::<u32>();
+            bytes[at..at + size_of::<u32>()].copy_from_slice(&word.to_le_bytes());
+        }
+        let (_, incoming) = parse(&bytes).unwrap();
+        assert_eq!(incoming.payload, b"xpc");
+        assert_eq!(incoming.audit, audit);
+    }
 
     /// A block literal whose `invoke` is a host function, as a guest's would
     /// be once its pointers are thunks. Global, so copying it is free.
