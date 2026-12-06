@@ -574,6 +574,10 @@ pub fn cpu_ticks() -> CpuTicks {
     }
 }
 
+pub fn processors() -> std::io::Result<Vec<crate::system::Processor>> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 pub fn physical_cores() -> Option<u32> {
     sysctl::by_name::<c_int>(c"hw.physicalcpu")
         .filter(|&cores| cores > 0)
