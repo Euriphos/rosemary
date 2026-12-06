@@ -202,7 +202,7 @@ pub unsafe extern "C" fn NSOffsetRect(rect: NSRect, dx: CGFloat, dy: CGFloat) ->
 }
 
 /// [`standardized`] as a rectangle again.
-fn standard_rect(rect: NSRect) -> NSRect {
+pub(crate) fn standard_rect(rect: NSRect) -> NSRect {
     let (x, y, width, height) = standardized(rect);
     NSRect {
         origin: NSPoint { x, y },
