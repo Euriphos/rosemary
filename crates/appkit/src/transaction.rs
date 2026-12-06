@@ -17,7 +17,8 @@ use crate::define::class_methods;
 const DEFAULT_DURATION: f64 = 0.25;
 
 /// QuartzCore's commit order differs from the values of CATransactionPhase.
-const COMMIT_PHASES: [usize; 6] = [4, 0, 3, 1, 2, 5];
+const POST_COMMIT_PHASE: usize = 5;
+const COMMIT_PHASES: [usize; 6] = [4, 0, 3, 1, 2, POST_COMMIT_PHASE];
 const COMMIT_OBSERVER_ORDER: i32 = 2_000_000;
 
 /// An owned `void (^)(void)` block.
@@ -78,7 +79,8 @@ struct Transaction {
     implicit: bool,
     disable_actions: Option<bool>,
     duration: Option<f64>,
-    completion: Option<Callback>,
+    /// Unset inherits; an explicitly nil block masks the enclosing level.
+    completion: Option<Option<Callback>>,
 }
 
 #[derive(Default)]
@@ -148,7 +150,7 @@ fn commit_innermost() {
         return;
     };
     if let Some(done) = nested {
-        if let Some(callback) = done.completion {
+        if let Some(callback) = done.completion.flatten() {
             callback.complete_on_main();
         }
         if STATE.with(|state| state.borrow().flush_pending) {
@@ -159,10 +161,16 @@ fn commit_innermost() {
     if !outermost {
         return;
     }
+    let mut committed = Vec::new();
     for (position, phase) in COMMIT_PHASES.into_iter().enumerate() {
         let callbacks = STATE.with(|state| {
             let mut state = state.borrow_mut();
             state.active_phase = Some(position);
+            if phase == POST_COMMIT_PHASE {
+                // The submitted settings are no longer visible to these
+                // handlers. Their setters get a transient level of their own.
+                committed = std::mem::take(&mut state.stack);
+            }
             std::mem::take(&mut state.handlers[phase])
         });
         // QuartzCore prepends new handlers to its list for the phase.
@@ -170,16 +178,19 @@ fn commit_innermost() {
             callback.call();
         }
     }
-    let done = STATE.with(|state| {
+    let transient = STATE.with(|state| {
         let mut state = state.borrow_mut();
         state.active_phase = None;
         state.flush_pending = false;
-        state.stack.remove(0)
+        std::mem::take(&mut state.stack)
     });
-    // Intel QuartzCore defers completions until the main loop, even when the
-    // committed transaction had no animations to wait for.
-    if let Some(callback) = done.completion {
-        callback.complete_on_main();
+    // A post-commit setter cannot change what was submitted or schedule a new
+    // completion; drop its block outside the state borrow.
+    drop(transient);
+    for level in committed.into_iter().rev() {
+        if let Some(callback) = level.completion.flatten() {
+            callback.complete_on_main();
+        }
     }
 }
 
@@ -304,12 +315,33 @@ unsafe extern "C" fn set_animation_duration(_class: Id, _sel: Sel, duration: f64
     let _ = with_current(|t| t.duration = Some(duration));
 }
 
-/// `+setCompletionBlock:` replaces the transaction's block; nil clears it.
+fn completion_value() -> Option<Id> {
+    lookup(
+        |t| {
+            t.completion
+                .as_ref()
+                .map(|block| Some(block.as_ref().map_or(std::ptr::null_mut(), |block| block.0)))
+        },
+        None,
+    )
+}
+
+/// The borrowed block, or nil, from the innermost level specifying a value.
+unsafe extern "C" fn completion_block(_class: Id, _sel: Sel) -> Id {
+    completion_value().unwrap_or(std::ptr::null_mut())
+}
+
+/// Replacing or clearing a continuation releases this level's claim to it.
+/// Without any animations retaining it, that queues its block immediately.
 unsafe extern "C" fn set_completion_block(_class: Id, _sel: Sel, block: Id) {
+    if completion_value() == Some(block) {
+        return;
+    }
     let mut block = Callback::copy(block);
-    drop(with_current(|t| {
-        std::mem::replace(&mut t.completion, block.take())
-    }));
+    let previous = with_current(|t| t.completion.replace(block.take()));
+    if let Some(previous) = previous.flatten().flatten() {
+        previous.complete_on_main();
+    }
 }
 
 pub(crate) fn install() {
@@ -323,6 +355,7 @@ pub(crate) fn install() {
         "animationDuration" => animation_duration, c"d16@0:8";
         "setAnimationDuration:" => set_animation_duration, c"v24@0:8d16";
         "addCommitHandler:forPhase:" => add_commit_handler, c"c28@0:8@?16i24";
+        "completionBlock" => completion_block, c"@?16@0:8";
         "setCompletionBlock:" => set_completion_block, c"v24@0:8@?16";
     });
 }
@@ -516,6 +549,13 @@ mod tests {
         assert!(trace.calls().is_empty());
         assert_eq!(trace.copies(), 1);
         assert_eq!(trace.disposals(), 0);
+        // A later explicit transaction consumes the still-pending handler.
+        unsafe {
+            begin(nil, sel);
+            commit(nil, sel);
+        }
+        assert_eq!(trace.calls(), b"R");
+        assert_eq!(trace.disposals(), 1);
     }
 
     #[test]
@@ -546,6 +586,130 @@ mod tests {
         assert_eq!(trace.calls(), b"XCY");
         unsafe { flush(nil, sel) };
         assert_eq!(trace.calls(), b"XCY");
+        unsafe {
+            begin(nil, sel);
+            commit(nil, sel);
+        }
+        assert_eq!(trace.calls(), b"XCYBA");
+        assert_eq!(trace.disposals(), 5);
+    }
+
+    #[test]
+    fn a_completion_getter_inherits_until_the_nested_level_explicitly_clears_it() {
+        crate::bootstrap();
+        let trace = Arc::new(Trace::default());
+        let nil = std::ptr::null_mut();
+        let sel = objc::sel::get("completionBlock");
+        let class = objc::class::ptr(objc::class::lookup(c"CATransaction").unwrap()) as Id;
+        let send: unsafe extern "C" fn(Id, Sel) -> Id =
+            unsafe { std::mem::transmute(objc::msg::entry()) };
+        let installed = || unsafe { darwin::call_as_darwin!(send(class, sel)) };
+        assert!(installed().is_null());
+        unsafe { begin(nil, sel) };
+        let mut outer = Literal::new(&trace, b'A', record);
+        unsafe { set_completion_block(nil, sel, outer.id()) };
+        let saved = installed();
+        assert!(!saved.is_null());
+        unsafe { begin(nil, sel) };
+        assert_eq!(installed(), saved);
+        unsafe { set_completion_block(nil, sel, nil) };
+        assert!(installed().is_null());
+        unsafe { commit(nil, sel) };
+        assert_eq!(installed(), saved);
+        assert!(trace.calls().is_empty());
+        unsafe { commit(nil, sel) };
+        assert!(darwin::dispatch::queue::drain_main());
+        assert_eq!(trace.calls(), b"A");
+    }
+
+    #[test]
+    fn replacement_and_nil_queue_the_old_completion_before_commit() {
+        crate::bootstrap();
+        let trace = Arc::new(Trace::default());
+        let nil = std::ptr::null_mut();
+        let sel = objc::sel::get("setCompletionBlock:");
+        unsafe { begin(nil, sel) };
+        let mut first = Literal::new(&trace, b'A', record);
+        let mut second = Literal::new(&trace, b'B', record);
+        unsafe {
+            set_completion_block(nil, sel, first.id());
+            // Setting the identical block does not enqueue it early.
+            set_completion_block(nil, sel, completion_block(nil, sel));
+            set_completion_block(nil, sel, second.id());
+        }
+        assert!(trace.calls().is_empty());
+        assert!(darwin::dispatch::queue::drain_main());
+        assert_eq!(trace.calls(), b"A");
+        unsafe { set_completion_block(nil, sel, nil) };
+        assert!(darwin::dispatch::queue::drain_main());
+        assert_eq!(trace.calls(), b"AB");
+        unsafe { commit(nil, sel) };
+        assert!(!darwin::dispatch::queue::drain_main());
+        assert_eq!(trace.disposals(), 2);
+    }
+
+    #[test]
+    fn a_nested_completion_with_no_animations_can_run_before_outer_commit() {
+        crate::bootstrap();
+        let trace = Arc::new(Trace::default());
+        let nil = std::ptr::null_mut();
+        let sel = objc::sel::get("commit");
+        unsafe { begin(nil, sel) };
+        assert_eq!(add(&trace, 1, b'H', record), 1);
+        unsafe { begin(nil, sel) };
+        let mut inner = Literal::new(&trace, b'I', record);
+        unsafe {
+            set_completion_block(nil, sel, inner.id());
+            commit(nil, sel);
+        }
+        assert!(darwin::dispatch::queue::drain_main());
+        assert_eq!(trace.calls(), b"I");
+        unsafe { commit(nil, sel) };
+        assert_eq!(trace.calls(), b"IH");
+    }
+
+    #[test]
+    fn post_commit_setters_are_visible_only_inside_the_handler() {
+        unsafe extern "C" fn during_post_commit(block: Id) {
+            let trace = unsafe { &(*block.cast::<Literal>()).trace };
+            let nil = std::ptr::null_mut();
+            let sel = objc::sel::get("completionBlock");
+            let mut late = Literal::new(trace, b'B', record);
+            unsafe {
+                assert!(completion_block(nil, sel).is_null());
+                assert_eq!(disable_actions(nil, sel), 0);
+                set_completion_block(nil, sel, late.id());
+                set_disable_actions(nil, sel, 1);
+                assert!(!completion_block(nil, sel).is_null());
+                assert_eq!(disable_actions(nil, sel), 1);
+                record(block);
+            }
+        }
+        crate::bootstrap();
+        let trace = Arc::new(Trace::default());
+        let nil = std::ptr::null_mut();
+        let sel = objc::sel::get("completionBlock");
+        let mut completion = Literal::new(&trace, b'A', record);
+        unsafe {
+            begin(nil, sel);
+            set_completion_block(nil, sel, completion.id());
+        }
+        assert_eq!(
+            add(&trace, POST_COMMIT_PHASE as i32, b'H', during_post_commit),
+            1
+        );
+        unsafe { commit(nil, sel) };
+        assert_eq!(trace.calls(), b"H");
+        assert_eq!(unsafe { disable_actions(nil, sel) }, 0);
+        assert!(darwin::dispatch::queue::drain_main());
+        assert_eq!(trace.calls(), b"HA");
+        unsafe {
+            begin(nil, sel);
+            commit(nil, sel);
+        }
+        assert!(!darwin::dispatch::queue::drain_main());
+        assert_eq!(trace.calls(), b"HA");
+        assert_eq!(trace.disposals(), 3);
     }
 
     #[test]
