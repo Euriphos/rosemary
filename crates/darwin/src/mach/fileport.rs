@@ -53,11 +53,13 @@ impl Fileport {
             }
         }
 
-        // FIXME (ACCURACY): older hosts cannot distinguish separate opens of one inode.
+        // Equal metadata is not identity of an open description. A remote
+        // macOS fileport has no host comparison oracle even for regular files;
+        // POSIX shm can report identical zero device/inode/type fields.
+        // Only a local receipt or Linux's F_DUPFD_QUERY proves equality.
         match (self.metadata, other.metadata) {
-            (Some(a), Some(b)) if cfg!(target_os = "macos") && a == b && a.ino == 0 => None,
-            (Some(a), Some(b)) => Some(a == b),
-            _ => Some(false),
+            (Some(a), Some(b)) if a != b => Some(false),
+            _ => None,
         }
     }
 }
@@ -296,11 +298,17 @@ mod tests {
         let different_file = regular_file();
         let different_flags = duplicate(first.as_raw_fd()).unwrap();
         let identity = super::super::wire::fresh_address();
-        let original = space::insert_fileport(adopt(identity, first, 0).unwrap()).unwrap();
-        assert_eq!(
-            space::insert_fileport(adopt(identity, identical, 0).unwrap()),
-            Ok(original)
-        );
+        let first = adopt(identity, first, 0).unwrap();
+        let original = space::insert_fileport(first.clone()).unwrap();
+        assert_eq!(space::insert_fileport(first.clone()), Ok(original));
+        let duplicate = adopt(identity, identical, 0).unwrap();
+        let comparison = first.same_capability(&duplicate);
+        assert_ne!(comparison, Some(false));
+        let copied = space::insert_fileport(duplicate).unwrap();
+        assert_eq!(copied == original, comparison == Some(true));
+        if copied != original {
+            space::destroy(copied);
+        }
         assert_eq!(
             space::insert_fileport(adopt(identity, different_file, 0).unwrap()),
             Err(MACH_RCV_BODY_ERROR),

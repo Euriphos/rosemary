@@ -34,6 +34,7 @@ pub struct Datagram {
     pub(super) local_notification: bool,
     // Receiver-owned state for any locally moved rights. Never deserialized.
     local_receive_rights: QueuedReceiveRights,
+    local_fileports: LocalFileports,
 }
 
 impl Drop for Datagram {
@@ -57,6 +58,7 @@ impl Datagram {
             sequence: self.sequence,
             local_notification: self.local_notification,
             local_receive_rights: self.local_receive_rights.clone(),
+            local_fileports: self.local_fileports.clone(),
         };
         for &fd in &self.fds {
             // SAFETY: F_DUPFD_CLOEXEC creates a new descriptor owned by copy.
@@ -75,6 +77,17 @@ impl Datagram {
             .iter()
             .position(|(fd, _)| *fd == index)?;
         Some(self.local_receive_rights.swap_remove(at).1)
+    }
+
+    pub(super) fn take_local_fileport(
+        &mut self,
+        index: usize,
+    ) -> Option<Arc<super::fileport::Fileport>> {
+        let at = self
+            .local_fileports
+            .iter()
+            .position(|(fd, _)| *fd == index)?;
+        Some(self.local_fileports.swap_remove(at).1)
     }
 
     /// Take the descriptor at `index`, leaving nothing behind for [`Drop`].
@@ -339,7 +352,8 @@ impl Moved {
 /// refers to the complete packet (with an unpredictable correlation value).
 /// For a genuine notification it attests kernel origin. For a carried receive
 /// right it also keeps that right's local receipts alive while it is in flight.
-/// Neither kind of receipt is serialized; a remote recipient cannot adopt one.
+/// For a carried fileport it retains the particular capability through delivery.
+/// Receipts are never serialized; a remote recipient cannot adopt one.
 pub(super) struct LocalProvenance {
     owner_pid: i32,
     pending: Mutex<HashMap<Vec<u8>, LocalReceipt>>,
@@ -349,6 +363,7 @@ pub(super) struct LocalProvenance {
 
 /// Each entry is identified by the carried receive right's descriptor index.
 pub(super) type LocalReceiveRights = Vec<(usize, Arc<ReceiveTransferState>)>;
+pub(super) type LocalFileports = Vec<(usize, Arc<super::fileport::Fileport>)>;
 
 /// The pending sender and any local copyout receipt share this transfer.
 pub(super) struct ReceiveTransferState {
@@ -548,7 +563,10 @@ impl TransitIndex {
 
 enum LocalReceipt {
     Notification,
-    ReceiveRights(QueuedReceiveRights),
+    Rights {
+        receive: QueuedReceiveRights,
+        fileports: LocalFileports,
+    },
 }
 
 impl Default for LocalProvenance {
@@ -622,20 +640,27 @@ impl LocalProvenance {
         }
     }
 
-    pub(super) fn register_local_receive_rights(
+    pub(super) fn register_local_rights(
         &self,
         destination: Address,
         packet: &[u8],
         rights: LocalReceiveRights,
+        fileports: LocalFileports,
     ) -> bool {
         if !self.belongs_to(crate::process::host_self()) {
             return false;
         }
-        let Some(rights) = transit_index(true).and_then(|index| index.queue(destination, rights))
-        else {
-            return false;
+        let receive = if rights.is_empty() {
+            Vec::new()
+        } else {
+            let Some(queued) =
+                transit_index(true).and_then(|index| index.queue(destination, rights))
+            else {
+                return false;
+            };
+            queued
         };
-        self.register(packet, LocalReceipt::ReceiveRights(rights))
+        self.register(packet, LocalReceipt::Rights { receive, fileports })
     }
 
     pub(super) fn cancel(&self, packet: &[u8]) {
@@ -647,7 +672,10 @@ impl LocalProvenance {
                     .store(!pending.is_empty(), Ordering::Release);
                 removed
             };
-            if let Some(LocalReceipt::ReceiveRights(rights)) = removed {
+            if let Some(LocalReceipt::Rights {
+                receive: rights, ..
+            }) = removed
+            {
                 for (_, right) in rights {
                     if right.discard() {
                         right.provenance().retire();
@@ -695,7 +723,10 @@ impl LocalProvenance {
             std::mem::take(&mut *pending)
         };
         for receipt in removed.into_values() {
-            if let LocalReceipt::ReceiveRights(rights) = receipt {
+            if let LocalReceipt::Rights {
+                receive: rights, ..
+            } = receipt
+            {
                 for (_, right) in rights {
                     if right.discard() {
                         carried.push(Arc::clone(right.provenance()));
@@ -1010,7 +1041,10 @@ impl Receiver {
         }
         match self.local_provenance.receipt(&packet.bytes, retain) {
             Some(LocalReceipt::Notification) => packet.local_notification = true,
-            Some(LocalReceipt::ReceiveRights(rights)) => packet.local_receive_rights = rights,
+            Some(LocalReceipt::Rights { receive, fileports }) => {
+                packet.local_receive_rights = receive;
+                packet.local_fileports = fileports;
+            }
             None => {}
         }
     }
@@ -1863,6 +1897,7 @@ fn receive_from_with_flags(fd: c_int, extra_flags: c_int) -> std::io::Result<Opt
         sequence: 0,
         local_notification: false,
         local_receive_rights: Vec::new(),
+        local_fileports: Vec::new(),
     }))
 }
 
@@ -2036,10 +2071,11 @@ mod tests {
         let source = fresh_address();
         // Synthetic local registry key only; no datagram is sent.
         let packet = b"local move receipt";
-        assert!(destination.register_local_receive_rights(
+        assert!(destination.register_local_rights(
             fresh_address(),
             packet,
             vec![(0, Arc::new(ReceiveTransferState::new(source, 0, carried)))],
+            Vec::new(),
         ));
         assert!(destination.receipt(packet, true).is_none());
         assert!(in_transit_provenance(source).is_some());
