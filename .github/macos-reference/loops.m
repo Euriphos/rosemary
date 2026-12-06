@@ -35,6 +35,29 @@ static int timer_reentrant(BOOL scheduled,BOOL repeats) {
     printf("fires=%u validInside=%u validAfter=%d\n",fires,insideValid,!!t.valid);
     [t invalidate]; return 0;
 }
+static NSRunLoop *exitingLoop;
+static unsigned destroyed,gotLoop,sameLoop;
+@interface ProbeAtExit : NSObject
+-(void)unused:(id)object;
+@end
+@implementation ProbeAtExit
+-(void)unused:(id)object { (void)object; }
+-(void)dealloc {
+    NSRunLoop *other=[NSRunLoop currentRunLoop];
+    destroyed++;gotLoop=(other!=nil);sameLoop=(other==exitingLoop);
+    [super dealloc];
+}
+@end
+static void *exitWorker(void *unused) {
+    (void)unused;
+    @autoreleasepool {
+        exitingLoop=[NSRunLoop currentRunLoop];
+        ProbeAtExit *o=[ProbeAtExit new];
+        [exitingLoop performSelector:@selector(unused:) target:o argument:nil order:0 modes:@[@"NeverPumpedMode"]];
+        [o release];
+    }
+    return NULL;
+}
 static void *emptyMode(void *unused) {
     (void)unused;
     @autoreleasepool {
@@ -73,6 +96,12 @@ int main(int argc,char **argv) {
     @autoreleasepool {
         mainNS=NSRunLoop.mainRunLoop; mainCF=CFRunLoopGetMain();
         if(!strncmp(argv[1],"timer-",6)) return timer_reentrant(strstr(argv[1],"scheduled")!=NULL,strstr(argv[1],"repeat")!=NULL);
+        if(!strcmp(argv[1],"exit-pending")) {
+            pthread_t t; if(pthread_create(&t,NULL,exitWorker,NULL)) return 4;
+            if(pthread_join(t,NULL)) return 5;
+            printf("destroyed=%u loop=%u same=%u\n",destroyed,gotLoop,sameLoop);
+            return 0;
+        }
         if(!strcmp(argv[1],"empty-mode")) {
             pthread_t t; if(pthread_create(&t,NULL,emptyMode,NULL)) return 4;
             if(pthread_join(t,NULL)) return 5;
