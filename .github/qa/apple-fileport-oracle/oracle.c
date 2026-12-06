@@ -48,6 +48,16 @@ int main(void) {
     int regular = mkstemp(tmp);
     assert(regular >= 0 && unlink(tmp) == 0);
     probe("regular-file", regular);
+    errno = 0;
+    int bad_rc = fileport_makeport(-1, NULL);
+    int bad_errno = errno;
+    printf("invalid-fd-null-out makeport_rc=%d errno=%d (%s)\n",
+        bad_rc, bad_errno, strerror(bad_errno));
+    errno = 0;
+    int null_rc = fileport_makeport(regular, NULL);
+    int null_errno = errno;
+    printf("valid-regular-null-out makeport_rc=%d errno=%d (%s)\n",
+        null_rc, null_errno, strerror(null_errno));
     assert(close(regular) == 0);
     int pipes[2];
     assert(pipe(pipes) == 0);
