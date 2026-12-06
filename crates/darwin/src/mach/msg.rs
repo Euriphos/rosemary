@@ -635,7 +635,7 @@ pub fn deliver_no_senders(destination: wire::Address, count: u32) {
     };
 }
 
-/// Put the descriptors a right travels with beside `fds`, and say where they are.
+/// Attach the required descriptors for a right.
 ///
 /// A send right carries a fresh claim on its port rather than the sender's own,
 /// so the right counts as a sender while the message is in flight and after the
@@ -675,13 +675,6 @@ fn attach(
                 if moved.senders >= 0 {
                     fds.push(moved.senders);
                 }
-                // As many of the port's claims as fit; the rest are closed once
-                // the send is done, and the port is then no longer complete.
-                let room = wire::MAX_FDS.saturating_sub(fds.len());
-                let carried = moved.claims.len().min(room);
-                fds.extend(&moved.claims[..carried]);
-                reference.claims = carried as u16;
-                reference.complete = moved.complete && carried == moved.claims.len();
             }
         }
         refkind::SEND if reference.disposition as u32 != MOVE_SEND_ONCE => {
@@ -693,6 +686,49 @@ fn attach(
         }
         _ => {}
     }
+}
+
+/// Place carried sender claims directly after their receive right's required
+/// descriptors. Claims may use only the room left after all required descriptors.
+fn attach_receive_claims<'a>(
+    mandatory: Vec<std::ffi::c_int>,
+    references: impl Iterator<Item = &'a mut Reference>,
+    pending: &[Pending],
+    mut room: usize,
+) -> Vec<std::ffi::c_int> {
+    let mut moved = pending.iter().filter_map(|held| match held {
+        Pending::Receive { moved, .. } => Some(moved),
+        _ => None,
+    });
+    if moved.clone().all(|moved| moved.claims.is_empty()) {
+        return mandatory;
+    }
+
+    // OOL array entries are stored separately from body descriptors. Their
+    // original fd indices recover the order in which the rights were exported.
+    let mut references: Vec<_> = references
+        .filter(|reference| reference.fd_index >= 0)
+        .collect();
+    references.sort_unstable_by_key(|reference| reference.fd_index);
+    let mut fds = Vec::with_capacity(mandatory.len());
+    for reference in references {
+        let start = reference.fd_index as usize;
+        reference.fd_index = fds.len() as i16;
+        if reference.kind == refkind::RECEIVE {
+            let moved = moved.next().expect("exported receive right");
+            debug_assert_eq!(mandatory[start], moved.fd);
+            let end = start + 1 + moved.queue.len() + usize::from(reference.listener);
+            fds.extend_from_slice(&mandatory[start..end]);
+            let carried = moved.claims.len().min(room);
+            fds.extend_from_slice(&moved.claims[..carried]);
+            reference.claims = carried as u16;
+            reference.complete = moved.complete && carried == moved.claims.len();
+            room -= carried;
+        } else {
+            fds.push(mandatory[start]);
+        }
+    }
+    fds
 }
 
 /// Read `len` bytes of the caller's message.
@@ -772,7 +808,7 @@ fn arrives_as(disposition: u32) -> u8 {
 /// # Safety
 ///
 /// `msg` addresses a `mach_msg_header_t` and `send_size` readable bytes in the task.
-unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>) -> i32 {
+unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>, descriptor_limit: usize) -> i32 {
     let size = send_size as usize;
     if !(HEADER..=wire::MAX_MESSAGE).contains(&size) {
         return MACH_SEND_TOO_LARGE;
@@ -986,13 +1022,24 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>) -> i32 {
         envelope::FIXED + (descriptors.len() + array_rights.len()) * REFERENCE + bytes.len()
             - payload_at
             + snapshot.as_ref().map_or(0, |_| trailer::SNAPSHOT_SIZE);
-    if wire_len > wire::MAX_MESSAGE || fds.len() + usize::from(needs_token) > wire::MAX_FDS {
+    let Some(optional_room) = descriptor_limit
+        .checked_sub(fds.len() + usize::from(needs_token))
+        .filter(|_| wire_len <= wire::MAX_MESSAGE)
+    else {
         let mut status = MACH_SEND_TOO_LARGE;
         for held in pending {
             status |= held.return_to_sender(msg, &bytes);
         }
         return status;
-    }
+    };
+    let mut fds = attach_receive_claims(
+        fds,
+        std::iter::once(&mut reply)
+            .chain(&mut descriptors)
+            .chain(&mut array_rights),
+        &pending,
+        optional_room,
+    );
 
     // The unnamed final descriptor acknowledges copyout or discard.
     let token = if needs_token {
@@ -1678,6 +1725,7 @@ pub unsafe extern "C" fn mach_msg(
                 msg,
                 send_size,
                 (option & SEND_TIMEOUT != 0).then_some(timeout),
+                wire::MAX_FDS,
             )
         };
         if sent != MACH_MSG_SUCCESS {
@@ -1766,6 +1814,7 @@ pub unsafe extern "C" fn mach_msg_overwrite(
                 msg.cast(),
                 send_size,
                 (option & SEND_TIMEOUT != 0).then_some(timeout),
+                wire::MAX_FDS,
             )
         };
         if sent != MACH_MSG_SUCCESS {
@@ -2039,6 +2088,78 @@ mod tests {
             )
         };
         name
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn carried_sender_claims_leave_room_for_later_descriptors_and_handoff() {
+        use std::os::fd::AsRawFd;
+
+        let destination = allocate_receive();
+        let carried = allocate_receive();
+        let address = space::address_of(carried).unwrap();
+        let context = 0x1234;
+        // A nonzero context requires a portable queue descriptor on macOS.
+        assert_eq!(
+            space::mach_port_set_context(space::TASK_SELF, carried, context),
+            KERN_SUCCESS
+        );
+        let claims = [wire::claim(address).unwrap(), wire::claim(address).unwrap()];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while super::super::senders::claim_count(address) != claims.len() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sender claims were not accepted"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let source = starnix::memory::object(4096).unwrap();
+        let mut fileport = MACH_PORT_NULL;
+        // SAFETY: the source fd and output pointer are live.
+        assert_eq!(
+            unsafe { super::super::fileport::fileport_makeport(source.as_raw_fd(), &mut fileport) },
+            0
+        );
+
+        let mut body = 2u32.to_le_bytes().to_vec();
+        for (port, disposition) in [(carried, MOVE_RECEIVE), (fileport, COPY_SEND)] {
+            body.extend_from_slice(&port.to_le_bytes());
+            body.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(&[0, 0, disposition as u8, DESCRIPTOR_PORT]);
+        }
+        let mut bytes = message(BITS_COMPLEX, destination, MACH_PORT_NULL, 7, &body);
+        // Four slots for the receive transport (including its keeper token on
+        // macOS), plus one for the subsequent fileport.
+        const MANDATORY: usize = 5;
+        let size = bytes.len() as u32;
+        // SAFETY: the send buffer contains the full message.
+        let status = unsafe { send(bytes.as_mut_ptr(), size, Some(1000), MANDATORY - 1) };
+        assert_eq!(status, MACH_SEND_TOO_LARGE);
+        assert_eq!(space::receiver(carried).unwrap().context(), context);
+        assert_eq!(super::super::senders::claim_count(address), claims.len());
+        assert!(take(destination, 0).is_none());
+        // SAFETY: the failed send restored all of the original sender's rights.
+        let status = unsafe { send(bytes.as_mut_ptr(), size, Some(1000), MANDATORY + 1) };
+        assert_eq!(status, MACH_MSG_SUCCESS);
+
+        let received = take(destination, 1000).expect("message with both rights");
+        let carried = word(&received, HEADER + BODY);
+        let received_fileport = word(&received, HEADER + BODY + DESCRIPTOR);
+        assert_eq!(space::address_of(carried), Some(address));
+        assert_eq!(space::receiver(carried).unwrap().context(), 0);
+        assert_eq!(super::super::senders::claim_count(address), 1);
+        let fd = super::super::fileport::fileport_makefd(received_fileport);
+        assert!(fd >= 0);
+        // SAFETY: fileport_makefd returned a new descriptor.
+        unsafe { libc::close(fd) };
+        for name in [fileport, received_fileport] {
+            assert_eq!(
+                space::mach_port_deallocate(space::TASK_SELF, name),
+                KERN_SUCCESS
+            );
+        }
+        space::destroy(carried);
+        space::destroy(destination);
     }
 
     #[test]
