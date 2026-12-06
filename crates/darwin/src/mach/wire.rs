@@ -1,3 +1,8 @@
+// The Linux admission primitives have independent tests before the packet
+// transport starts using them.
+#[cfg(all(test, target_os = "linux"))]
+mod queue;
+
 use std::ffi::c_int;
 use std::sync::Mutex;
 
@@ -425,15 +430,16 @@ impl Deadline {
         Deadline((timeout_ms >= 0).then(|| std::time::Instant::now() + duration))
     }
 
+    fn remaining(&self) -> Option<std::time::Duration> {
+        self.0
+            .map(|at| at.saturating_duration_since(std::time::Instant::now()))
+    }
+
     /// What is left, in the form `poll` takes.
     pub fn remaining_ms(&self) -> i32 {
-        match self.0 {
-            None => -1,
-            Some(at) => at
-                .saturating_duration_since(std::time::Instant::now())
-                .as_millis()
-                .min(i32::MAX as u128) as i32,
-        }
+        self.remaining().map_or(-1, |remaining| {
+            remaining.as_millis().min(i32::MAX as u128) as i32
+        })
     }
 }
 
