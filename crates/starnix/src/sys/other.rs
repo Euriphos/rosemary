@@ -84,6 +84,10 @@ pub fn audit() -> Audit {
     Audit::default()
 }
 
+pub fn audit_of(_pid: i32) -> Audit {
+    Audit::default()
+}
+
 pub fn set_name(_name: &std::ffi::CStr) -> io::Result<()> {
     Err(unsupported())
 }
