@@ -222,15 +222,28 @@ unsafe fn retain_route(name: &std::ffi::CStr, object: CFTypeRef) -> RetainRoute 
     if !unsafe { crate::foreign::is(object) } {
         return RetainRoute::Local;
     }
+    // A handle of this tree's that has no Objective-C isa.
+    if crate::base::is_opaque(object) {
+        return RetainRoute::Opaque;
+    }
+    let f = foreign_retain_entry(name, object);
+    // SAFETY: every entry point forwarded here is `void (*)(CFTypeRef)` in the
+    // one respect that matters - one pointer argument - and a return value the
+    // caller does not read.
+    unsafe {
+        let f: unsafe extern "C" fn(CFTypeRef) -> CFTypeRef = std::mem::transmute(f);
+        f(object);
+    }
+    RetainRoute::Forwarded
+}
+
+#[cfg(target_os = "macos")]
+fn foreign_retain_entry(name: &std::ffi::CStr, object: CFTypeRef) -> *mut c_void {
     if std::env::var_os("ROSEMARY_TRACE_FOREIGN_CF").is_some() {
         eprintln!(
             "rosemary: foreign CoreFoundation {}({object:p})",
             name.to_string_lossy()
         );
-    }
-    // A handle of this tree's that has no Objective-C isa.
-    if crate::base::is_opaque(object) {
-        return RetainRoute::Opaque;
     }
     if !crate::foreign::forwarding() {
         objc::fail!(
@@ -246,14 +259,7 @@ unsafe fn retain_route(name: &std::ffi::CStr, object: CFTypeRef) -> RetainRoute 
             name.to_string_lossy()
         );
     };
-    // SAFETY: every entry point forwarded here is `void (*)(CFTypeRef)` in the
-    // one respect that matters - one pointer argument - and a return value the
-    // caller does not read.
-    unsafe {
-        let f: unsafe extern "C" fn(CFTypeRef) -> CFTypeRef = std::mem::transmute(f);
-        f(object);
-    }
-    RetainRoute::Forwarded
+    f
 }
 
 /// Off Darwin every object the guest holds is this runtime's, so there is
@@ -293,7 +299,10 @@ pub unsafe extern "C" fn CFRelease(object: CFTypeRef) {
 pub unsafe extern "C" fn CFAutorelease(object: CFTypeRef) -> CFTypeRef {
     match unsafe { retain_route(c"CFAutorelease", object) } {
         RetainRoute::Local => objc::arc::autorelease(object as Id) as CFTypeRef,
-        RetainRoute::Opaque => object,
+        RetainRoute::Opaque => {
+            unsafe { runloop::cf_autorelease(object) };
+            object
+        }
         #[cfg(target_os = "macos")]
         RetainRoute::Forwarded => object,
     }
@@ -310,6 +319,15 @@ pub unsafe extern "C" fn CFMakeCollectable(object: CFTypeRef) -> CFTypeRef {
 pub unsafe extern "C" fn CFGetRetainCount(object: CFTypeRef) -> CFIndex {
     if crate::base::is_opaque(object) {
         return unsafe { runloop::cf_retain_count(object) }.unwrap_or(1);
+    }
+    #[cfg(target_os = "macos")]
+    if unsafe { crate::foreign::is(object) } {
+        let entry = foreign_retain_entry(c"CFGetRetainCount", object);
+        // SAFETY: the foreign CFGetRetainCount takes one Core Foundation
+        // reference and returns a signed CFIndex, not a local ARC count.
+        let count: unsafe extern "C" fn(CFTypeRef) -> CFIndex =
+            unsafe { std::mem::transmute(entry) };
+        return unsafe { count(object) };
     }
     objc::arc::retain_count(object as Id) as CFIndex
 }
@@ -3509,7 +3527,7 @@ pub unsafe extern "C" fn CFRunLoopSourceCreate(
 /// `context` is null or a live `CFRunLoopObserverContext`.
 pub unsafe extern "C" fn CFRunLoopObserverCreate(
     _allocator: CFAllocatorRef,
-    activities: u32,
+    activities: u64,
     repeats: Boolean,
     order: CFIndex,
     callback: Option<runloop::ObserverCallback>,
@@ -3523,7 +3541,7 @@ pub unsafe extern "C" fn CFRunLoopObserverCreate(
     leak(runloop::new_observer(
         activities,
         repeats != 0,
-        order as i32,
+        order,
         callback,
         info,
     ))
@@ -3534,7 +3552,7 @@ pub unsafe extern "C" fn CFRunLoopObserverCreate(
 /// void (^)(CFRunLoopObserverRef, CFRunLoopActivity))`
 pub unsafe extern "C" fn CFRunLoopObserverCreateWithHandler(
     _allocator: CFAllocatorRef,
-    activities: u32,
+    activities: u64,
     repeats: Boolean,
     order: CFIndex,
     block: CFTypeRef,
@@ -3543,7 +3561,7 @@ pub unsafe extern "C" fn CFRunLoopObserverCreateWithHandler(
     leak(runloop::new_observer_owning(
         activities,
         repeats != 0,
-        order as i32,
+        order,
         (block != 0).then_some(observer_handler as runloop::ObserverCallback),
         block,
         runloop::OwnedBlock::new(block),
@@ -3551,7 +3569,7 @@ pub unsafe extern "C" fn CFRunLoopObserverCreateWithHandler(
 }
 
 /// Run the block a `...WithHandler` observer was made with, which is its `info`.
-unsafe extern "C" fn observer_handler(observer: CFTypeRef, activity: u32, block: *mut c_void) {
+unsafe extern "C" fn observer_handler(observer: CFTypeRef, activity: u64, block: *mut c_void) {
     let block = block as objc::object::Id;
     // SAFETY: a `void (^)(CFRunLoopObserverRef, CFRunLoopActivity)` the observer
     // owns, whose `invoke` takes the block and then the block's arguments.
