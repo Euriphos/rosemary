@@ -1851,6 +1851,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // The out-parameter is a `CFTypeRef *` the framework writes a retained object
     // into, and the retain count being manipulated is the host object's own.
     sig!("SecItemAdd", I32, P, P),
+    cbsig!([0], "SecKeychainAddCallback", I32, P, U32, P),
+    cbsig!([0], "SecKeychainRemoveCallback", I32, P),
     sig!("SecItemCopyMatching", I32, P, P),
     sig!("SecItemDelete", I32, P),
     sig!("SecItemUpdate", I32, P, P),
