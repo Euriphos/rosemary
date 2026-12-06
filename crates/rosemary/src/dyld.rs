@@ -1624,7 +1624,9 @@ fn link<S: MachSpec + 'static>(
                     announced: AtomicBool::new(false),
                     objc_announced: AtomicBool::new(false),
                     notices: AtomicUsize::new(0),
-                    global: AtomicBool::new(false),
+                    // A dependency newly loaded by this link is visible even
+                    // when the ordinary handle's root was requested locally.
+                    global: AtomicBool::new(index != 0 || global),
                     scopes: OnceLock::new(),
                     bound: OnceLock::new(),
                 })) as &'static Image
@@ -1679,9 +1681,6 @@ fn link<S: MachSpec + 'static>(
         let _ = image.bound.set(bound);
     }
     let root = new[0];
-    if global {
-        make_global(root);
-    }
     for image in &new {
         for &(base, len) in &image.regions {
             REGION_LO.fetch_min(base, Ordering::Relaxed);
@@ -1771,7 +1770,7 @@ fn reuse(images: &[&'static Image], path: &str, global: bool) -> Option<&'static
         .find(|image| !image.unloading.load(Ordering::Acquire) && image.file_matches(path))?;
     image.refs.fetch_add(1, Ordering::Relaxed);
     if global {
-        make_global(image);
+        image.global.store(true, Ordering::Release);
     }
     Some(image)
 }
@@ -1788,26 +1787,6 @@ pub(crate) fn linked_images(root: &'static Image) -> Vec<&'static Image> {
         }
     }
     linked
-}
-
-fn make_global(root: &'static Image) {
-    let mut pending = vec![root];
-    while let Some(image) = pending.pop() {
-        if image.global.swap(true, Ordering::Relaxed) {
-            continue;
-        }
-        pending.extend(
-            image
-                .scopes
-                .get()
-                .into_iter()
-                .flatten()
-                .filter_map(|scope| match scope {
-                    Some(Scope::Loaded(image)) => Some(*image),
-                    _ => None,
-                }),
-        );
-    }
 }
 
 /// `dlclose(handle)`.
@@ -3146,7 +3125,10 @@ fn loaded_handle(path: &str, keep_alive: bool) -> Option<u64> {
                 return None;
             }
             if keep_alive {
+                // NSAddImage exposes and permanently retains the addressed
+                // image, even if its ordinary handle was RTLD_LOCAL.
                 i.pinned.store(true, Ordering::Release);
+                i.global.store(true, Ordering::Release);
             }
             Some(i.handle)
         })
@@ -5205,7 +5187,33 @@ mod tests {
         let hardlink = dir.join("hardlink.dylib");
         fs::hard_link(&leaf, &hardlink).unwrap();
 
-        let first = link_without_running(left.to_str().unwrap()).unwrap();
+        let local = |file: &Path| {
+            link(
+                file.to_str().unwrap(),
+                machish::Bytes::map(file).unwrap(),
+                X86_64,
+                Flavor::Intel,
+                false,
+                false,
+            )
+            .unwrap()
+            .0
+        };
+        let explicit = local(&leaf);
+        assert!(lookup(RTLD_DEFAULT, "leaf_probe").is_none());
+        let parent = link_without_running(left.to_str().unwrap()).unwrap();
+        assert!(lookup(RTLD_DEFAULT, "left_probe").is_some());
+        assert!(lookup(RTLD_DEFAULT, "leaf_probe").is_none());
+        assert_eq!(
+            lookup(parent.handle, "leaf_probe"),
+            lookup(explicit.handle, "leaf_probe")
+        );
+        release(explicit).unwrap();
+        release(parent).unwrap();
+
+        let first = local(&left);
+        assert!(lookup(RTLD_DEFAULT, "left_probe").is_none());
+        assert!(lookup(RTLD_DEFAULT, "leaf_probe").is_some());
         let second = link_without_running(right.to_str().unwrap()).unwrap();
         let shared = linked_images(first)
             .into_iter()
@@ -5267,6 +5275,24 @@ mod tests {
         release(second).unwrap();
         assert!(!mapped(second) && !mapped(shared));
         assert!(Scope::of_handle(shared.handle).is_none());
+
+        // Both forms of NSAddImage expose a directly queried local image and
+        // keep it alive independently of the original ordinary reference.
+        for (path, symbol, options) in [(&leaf, "leaf_probe", 0), (&left, "left_probe", 0x4)] {
+            let local_image = local(path);
+            let name = CString::new(path.to_str().unwrap()).unwrap();
+            assert!(lookup(RTLD_DEFAULT, symbol).is_none());
+            // SAFETY: name is NUL-terminated, and the image is live.
+            assert_eq!(
+                unsafe { entry::ns_add_image(name.as_ptr(), options) },
+                local_image.handle
+            );
+            let value = lookup(local_image.handle, symbol);
+            assert!(value.is_some());
+            assert_eq!(lookup(RTLD_DEFAULT, symbol), value);
+            release(local_image).unwrap();
+            assert!(mapped(local_image));
+        }
     }
 
     #[test]
