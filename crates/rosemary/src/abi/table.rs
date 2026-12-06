@@ -2229,7 +2229,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("lchflags", I32, P, U32),
     sig!("fchflags", I32, I32, U32),
     sig!("closelog", V),
-    sig!("confstr", U64, I32, P, U64),
+    rsig!("confstr", U64, I32, P, U64),
     sig!("crc32", U64, U64, P, U32),
     sig!("creat", I32, P, U32),
     sig!("ctime_r", P, P, P),
