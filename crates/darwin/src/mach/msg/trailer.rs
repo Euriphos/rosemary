@@ -13,7 +13,6 @@ const KERNEL: u32 = 1;
 pub(super) struct Snapshot {
     security: [u32; 2],
     audit: AuditToken,
-    origin: u32,
 }
 
 impl Snapshot {
@@ -22,22 +21,20 @@ impl Snapshot {
         Some(Self {
             security: [audit.values[1], audit.values[2]],
             audit,
-            origin: USER,
         })
     }
 
-    pub(super) fn kernel() -> Self {
+    fn kernel() -> Self {
         Self {
             security: [0, 1],
             audit: AuditToken::default(),
-            origin: KERNEL,
         }
     }
 
     pub(super) fn append(self, bytes: &mut Vec<u8>) {
         bytes.extend_from_slice(&SNAPSHOT_MAGIC.to_le_bytes());
         bytes.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
-        bytes.extend_from_slice(&self.origin.to_le_bytes());
+        bytes.extend_from_slice(&USER.to_le_bytes());
         for word in self.security.into_iter().chain(self.audit.values) {
             bytes.extend_from_slice(&word.to_le_bytes());
         }
@@ -47,7 +44,13 @@ impl Snapshot {
         bytes: &[u8],
         end: usize,
         peer: Option<PeerCredentials>,
+        local_notification: bool,
     ) -> Result<Option<Self>, i32> {
+        // Kernel identity is synthesized exclusively from receiver-side
+        // notification provenance. It is never read from the datagram.
+        if local_notification {
+            return Ok(Some(Self::kernel()));
+        }
         let tail = &bytes[end..];
         if tail.len() < 8 || tail[..8] != SNAPSHOT_MAGIC.to_le_bytes() {
             return Ok(None);
@@ -59,22 +62,31 @@ impl Snapshot {
         if !matches!(origin, USER | KERNEL) {
             return Err(MACH_RCV_BODY_ERROR);
         }
+        if origin == KERNEL {
+            // Legacy wire metadata did not establish notification provenance.
+            // Preserve body-only receive, but never supply a privileged token.
+            return Ok(None);
+        }
         let snapshot = Self {
             security: [word(tail, 16), word(tail, 20)],
             audit: AuditToken {
                 values: std::array::from_fn(|i| word(tail, 24 + 4 * i)),
             },
-            origin,
         };
-        if origin == USER {
-            let Some(peer) = peer else {
-                return Ok(None);
-            };
-            if snapshot.audit.values[5] != crate::process::guest_pid(peer.pid) as u32 {
-                return Err(MACH_RCV_BODY_ERROR);
-            }
+        // A USER message without a positive host/stated PID has no usable
+        // identity; it cannot report the kernel's reserved PID zero.
+        let Some(peer) = peer.filter(|peer| peer.pid > 0) else {
+            return Ok(None);
+        };
+        let pid = crate::process::guest_pid(peer.pid);
+        if pid <= 0 || snapshot.audit.values[5] != pid as u32 {
+            return Err(MACH_RCV_BODY_ERROR);
         }
-        // Other fields describe HLE task state, not host-kernel attestation.
+        // Only Linux authenticates the host PID through SCM_CREDENTIALS.
+        // Portable transports have a stated PID; neither transport authenticates
+        // the virtual credentials/session/generation in a USER snapshot. Those
+        // are same-user HLE task metadata, kept at send time even if the sender
+        // changes credentials or exits before the receive.
         Ok(Some(snapshot))
     }
 }
