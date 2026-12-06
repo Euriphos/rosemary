@@ -1,0 +1,39 @@
+name: Native Apple portable Mach queue socketpair diagnostic
+on:
+  push:
+    branches:
+      - qa/macos-reference-994bbdf9
+    paths:
+      - .github/workflows/macos-portable-mach-queue-oracle.yml
+      - .github/qa/portable-mach-queue-oracle/**
+permissions:
+  contents: read
+jobs:
+  apple-oracle:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Observe recvmsg before and after the portable queue peer closes
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/portable-mach-queue-oracle"
+          {
+            git rev-parse HEAD
+            uname -m
+            sw_vers
+            clang --version
+          } | tee "$RUNNER_TEMP/portable-mach-queue-oracle/host.txt"
+          test "$(uname -m)" = x86_64
+          clang -Wall -Wextra -Werror .github/qa/portable-mach-queue-oracle/oracle.c -o "$RUNNER_TEMP/portable-mach-queue-oracle-bin"
+          "$RUNNER_TEMP/portable-mach-queue-oracle-bin" 2>&1 | tee "$RUNNER_TEMP/portable-mach-queue-oracle/native.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: macos-portable-mach-queue-oracle
+          path: ${{ runner.temp }}/portable-mach-queue-oracle
+          if-no-files-found: error
+          retention-days: 7
