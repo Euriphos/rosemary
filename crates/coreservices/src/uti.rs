@@ -10,7 +10,10 @@ use std::ffi::c_void;
 
 use corefoundation::base::CFTypeRef;
 
+mod pasteboard;
+
 pub(crate) use corefoundation::uti::{FILENAME_EXTENSION, MIME_TYPE, identifier_for, tag_for};
+pub(crate) const NSPBOARD_TYPE: &str = "com.apple.nspboard-type";
 
 fn read(string: *const c_void) -> Option<String> {
     // SAFETY: a CoreFoundation string or null, by the callers' contracts.
@@ -25,15 +28,21 @@ fn make(text: &str) -> *const c_void {
 /// `CFStringRef UTTypeCreatePreferredIdentifierForTag(CFStringRef inTagClass,
 /// CFStringRef inTag, CFStringRef inConformingToUTI)`
 ///
-/// The conformance hint is not consulted: each tag in the table names one type.
+/// The legacy pasteboard class preserves tag spelling and the conformance hint.
 pub unsafe extern "C" fn UTTypeCreatePreferredIdentifierForTag(
     tag_class: *const c_void,
     tag: *const c_void,
-    _conforming_to: *const c_void,
+    conforming_to: *const c_void,
 ) -> *const c_void {
     let (Some(class), Some(tag)) = (read(tag_class), read(tag)) else {
         return std::ptr::null();
     };
+    if class.eq_ignore_ascii_case(NSPBOARD_TYPE) {
+        return make(&pasteboard::identifier(
+            &tag,
+            read(conforming_to).as_deref(),
+        ));
+    }
     match identifier_for(&class, &tag) {
         Some(id) => make(&id),
         None => std::ptr::null(),
@@ -49,7 +58,12 @@ pub unsafe extern "C" fn UTTypeCopyPreferredTagWithClass(
     let (Some(id), Some(class)) = (read(identifier), read(tag_class)) else {
         return std::ptr::null();
     };
-    match tag_for(&id, &class) {
+    let tag = if class == NSPBOARD_TYPE {
+        pasteboard::preferred_tag(&id)
+    } else {
+        tag_for(&id, &class)
+    };
+    match tag {
         Some(tag) => make(&tag),
         None => std::ptr::null(),
     }
@@ -130,5 +144,71 @@ exports::exports! {
         "UTTypeCopyDescription" => UTTypeCopyDescription,
         "UTTypeCreatePreferredIdentifierForTag" => UTTypeCreatePreferredIdentifierForTag,
         "UTTypeCopyPreferredTagWithClass" => UTTypeCopyPreferredTagWithClass,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_pasteboard_tag_crosses_the_c_api_and_round_trips() {
+        let name = "_kUTTagClassNSPboardType";
+        let cell = crate::data_symbols()
+            .into_iter()
+            .find_map(|(symbol, cell)| (symbol == name).then_some(cell))
+            .expect("CoreServices pasteboard tag class global");
+        assert_eq!(crate::data_symbols(), vec![(name.into(), cell)]);
+        // SAFETY: this is the owned cell for a CFStringRef data symbol.
+        let class = unsafe { *(cell as *const CFTypeRef) };
+        assert_eq!(read(class).as_deref(), Some(NSPBOARD_TYPE));
+        let parent = make("public.data");
+        for (tag, id) in [
+            (
+                "WebURLsWithTitlesPboardType",
+                "dyn.ah62d4rv4gu8zs3pcnzme2641rf4guzdmsv0gn64uqm10c6xenv61a3k",
+            ),
+            (
+                "a:b=c,d\\e\0f",
+                "dyn.ah62d4rv4gu80c1b4qmsd4246fvwf21dfpuagq",
+            ),
+            ("Grüße日本語", "dyn.ah62d4rv4gu8ys60d1xb383tgw8w8rhfq7czm6"),
+        ] {
+            let tag_object = make(tag);
+            // SAFETY: all arguments are live CFStrings; Create and Copy return owned strings.
+            unsafe {
+                let identifier = UTTypeCreatePreferredIdentifierForTag(class, tag_object, parent);
+                assert_eq!(read(identifier).as_deref(), Some(id));
+                let retrieved = UTTypeCopyPreferredTagWithClass(identifier, class);
+                assert_eq!(read(retrieved).as_deref(), Some(tag));
+                for object in [tag_object, identifier, retrieved] {
+                    corefoundation::api::CFRelease(object);
+                }
+            }
+        }
+        // SAFETY: `parent` is owned by this test, `class` is an immortal exported constant.
+        unsafe {
+            assert!(
+                UTTypeCreatePreferredIdentifierForTag(class, std::ptr::null(), parent).is_null()
+            );
+            assert!(UTTypeCopyPreferredTagWithClass(std::ptr::null(), class).is_null());
+            corefoundation::api::CFRelease(parent);
+        }
+    }
+
+    #[test]
+    fn pasteboard_resolves_coretypes_declarations_and_honors_the_parent() {
+        assert_eq!(
+            pasteboard::identifier("NSStringPboardType", Some("public.data")),
+            "public.utf8-plain-text"
+        );
+        assert!(
+            pasteboard::identifier("NSStringPboardType", Some("public.folder"))
+                .starts_with("dyn.a")
+        );
+        assert_eq!(
+            pasteboard::preferred_tag("public.rtf").as_deref(),
+            Some("NeXT Rich Text Format v1.0 pasteboard type")
+        );
     }
 }
