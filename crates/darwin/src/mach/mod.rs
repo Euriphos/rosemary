@@ -170,6 +170,10 @@ exports::exports! {
             | "thread_swap_exception_ports" => task::task_swap_exception_ports,
 
         "mach_port_allocate" => space::mach_port_allocate,
+        "mach_port_construct" => space::mach_port_construct,
+        "mach_port_destruct" => space::mach_port_destruct,
+        "mach_port_get_context" => space::mach_port_get_context,
+        "mach_port_set_context" => space::mach_port_set_context,
         "mach_port_deallocate" => space::mach_port_deallocate,
         "mach_port_destroy" => space::mach_port_destroy,
         "mach_port_mod_refs" => space::mach_port_mod_refs,
@@ -180,6 +184,7 @@ exports::exports! {
         "mach_port_insert_member" => space::mach_port_insert_member,
         "mach_port_move_member" => space::mach_port_move_member,
         "mach_port_set_attributes" => space::mach_port_set_attributes,
+        "mach_port_get_attributes" => space::mach_port_get_attributes,
         "mach_port_request_notification" => space::mach_port_request_notification,
 
         "vm_region_64" => vm::vm_region_64,
