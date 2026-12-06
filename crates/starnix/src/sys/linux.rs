@@ -14,7 +14,7 @@ use crate::process::{
     Thread, Usage,
 };
 use crate::socket::Peer;
-use crate::system::{CpuTicks, Memory, Swap, page_size};
+use crate::system::{CpuTicks, Memory, Processor, Swap, page_size};
 
 /// `/proc/<pid>/stat` from the state onwards, split on whitespace.
 ///
@@ -418,6 +418,99 @@ pub fn cpu_ticks() -> CpuTicks {
     }
 }
 
+fn processor_ticks(text: &str) -> io::Result<std::collections::BTreeMap<u32, CpuTicks>> {
+    let mut processors = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(slot) = fields.next().and_then(|name| name.strip_prefix("cpu")) else {
+            continue;
+        };
+        if slot.is_empty() {
+            continue;
+        }
+        let slot = slot
+            .parse::<u32>()
+            .map_err(|_| io::ErrorKind::InvalidData)?;
+        let ticks = fields
+            .map(str::parse::<u64>)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| io::ErrorKind::InvalidData)?;
+        if ticks.len() < 4 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        processors.insert(
+            slot,
+            CpuTicks {
+                user: ticks[0],
+                nice: ticks[1],
+                // Interrupt handling is kernel execution, and I/O wait is idle time.
+                system: ticks[2]
+                    .saturating_add(ticks.get(5).copied().unwrap_or(0))
+                    .saturating_add(ticks.get(6).copied().unwrap_or(0)),
+                idle: ticks[3].saturating_add(ticks.get(4).copied().unwrap_or(0)),
+            },
+        );
+    }
+    if processors.is_empty() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(processors)
+}
+
+/// Keep the counters a CPU accumulated before Linux stopped publishing its
+/// row. XNU's processor object retains recount totals while it is offline.
+fn retained_processor_ticks(slot: u32, current: Option<CpuTicks>) -> CpuTicks {
+    static TICKS: std::sync::Mutex<std::collections::BTreeMap<u32, CpuTicks>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let mut retained = TICKS.lock().unwrap_or_else(|error| error.into_inner());
+    match current {
+        Some(ticks) => {
+            retained.insert(slot, ticks);
+            ticks
+        }
+        None => retained.get(&slot).copied().unwrap_or_default(),
+    }
+}
+
+pub fn processors() -> io::Result<Vec<Processor>> {
+    let text = std::fs::read_to_string("/proc/stat")?;
+    let ticks = processor_ticks(&text)?;
+    // SAFETY: sysconf reads the host's scheduler counter frequency.
+    let rate = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let rate = u64::try_from(rate)
+        .ok()
+        .filter(|rate| *rate != 0)
+        .ok_or(io::ErrorKind::Unsupported)?;
+    let cpus = cpus().ok_or(io::ErrorKind::NotFound)?;
+    let mut processors = Vec::new();
+    for cpu in cpus {
+        let Some(slot) = cpu
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("cpu"))
+            .and_then(|slot| slot.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let online = match std::fs::read_to_string(cpu.join("online")) {
+            Ok(value) => value.trim() == "1",
+            Err(error) if error.kind() == io::ErrorKind::NotFound => ticks.contains_key(&slot),
+            Err(error) => return Err(error),
+        };
+        processors.push(Processor {
+            slot,
+            online,
+            ticks: Some(retained_processor_ticks(slot, ticks.get(&slot).copied())),
+            tick_rate: rate,
+        });
+    }
+    processors.sort_by_key(|cpu| cpu.slot);
+    if processors.is_empty() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    Ok(processors)
+}
+
 /// Distinct sibling sets in sysfs: one per core, however many threads it runs.
 pub fn physical_cores() -> Option<u32> {
     let cores: std::collections::BTreeSet<String> = cpus()?
@@ -659,4 +752,66 @@ pub fn enter_total_store_order() -> bool {
     // SAFETY: as above.
     let model = unsafe { libc::prctl(PR_GET_MEM_MODEL, UNUSED, UNUSED, UNUSED, UNUSED) };
     set == 0 && model as libc::c_ulong == PR_SET_MEM_MODEL_TSO
+}
+
+#[cfg(test)]
+mod processor_tests {
+    use super::*;
+
+    #[test]
+    fn per_cpu_rows_keep_slots_and_account_for_kernel_and_idle_states() {
+        let rows = processor_ticks(
+            "cpu 100 2 8 30\ncpu14 100 3 10 40 7 2 1 0 60 2\ncpu2 1 2 3 4\nctxt 500\n",
+        )
+        .unwrap();
+        assert_eq!(rows.keys().copied().collect::<Vec<_>>(), vec![2, 14]);
+        assert_eq!(
+            rows[&14],
+            CpuTicks {
+                user: 100,
+                nice: 3,
+                system: 13,
+                idle: 47
+            }
+        );
+        assert_eq!(
+            rows[&2],
+            CpuTicks {
+                user: 1,
+                nice: 2,
+                system: 3,
+                idle: 4
+            }
+        );
+    }
+
+    #[test]
+    fn missing_or_incomplete_cpu_measurements_are_errors() {
+        for text in ["cpu 1 2 3 4\n", "cpu0 1 2\n", "cpu0 1 x 3 4\n"] {
+            assert_eq!(
+                processor_ticks(text).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn an_offline_cpu_keeps_its_last_counters_or_starts_at_zero() {
+        let never_seen = u32::MAX;
+        assert_eq!(
+            retained_processor_ticks(never_seen, None),
+            CpuTicks::default()
+        );
+        let observed = CpuTicks {
+            user: 11,
+            nice: 12,
+            system: 13,
+            idle: 14,
+        };
+        assert_eq!(
+            retained_processor_ticks(never_seen, Some(observed)),
+            observed
+        );
+        assert_eq!(retained_processor_ticks(never_seen, None), observed);
+    }
 }
