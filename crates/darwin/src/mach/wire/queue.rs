@@ -1184,7 +1184,7 @@ mod tests {
         let listener = packet.take_fd(1).unwrap();
         let parts = (2..6).map(|i| packet.take_fd(i).unwrap()).collect();
         let adopted =
-            unsafe { Port::adopt(fd, listener, Vec::new(), true, address, parts) }.unwrap();
+            unsafe { Port::adopt(fd, listener, Vec::new(), true, address, parts, None) }.unwrap();
         assert_eq!(adopted.queue_limit().unwrap(), 3);
         assert_eq!(take(&adopted), 1);
         assert_eq!(take(&adopted), 2);

@@ -274,7 +274,15 @@ impl Reference {
                     let complete = self.complete && claims.len() == self.claims as usize;
                     // SAFETY: owned receive-transport descriptors carried by this reference.
                     match unsafe {
-                        Receiver::adopt(fd, senders, claims, complete, self.address, queue_parts)
+                        Receiver::adopt(
+                            fd,
+                            senders,
+                            claims,
+                            complete,
+                            self.address,
+                            queue_parts,
+                            message.take_local_receive_state(base),
+                        )
                     } {
                         Ok(receiver) => space::insert_receive(receiver),
                         Err(_) => MACH_PORT_DEAD,
@@ -351,6 +359,7 @@ impl Pending {
                         moved.complete,
                         address,
                         moved.queue,
+                        Some(moved.local_provenance),
                     )
                 } {
                     space::restore_receive(transfer, receiver);
@@ -799,7 +808,7 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>) -> i32 {
     let local_disposition = (bits >> BITS_LOCAL_SHIFT) & BITS_PORTS_MASK;
     let mut fds = Vec::new();
     let mut claims = Vec::new();
-    let reply = match export(local_name, local_disposition) {
+    let mut reply = match export(local_name, local_disposition) {
         Ok((mut reference, held)) => {
             attach(&mut reference, held.as_ref(), &mut fds, &mut claims);
             pending.extend(held);
@@ -970,6 +979,49 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>) -> i32 {
         }
         fds.push(token.far());
     }
+
+    // Preserve local queue state only for a genuinely local destination.
+    // Correlate it with the complete outer packet and individual descriptor
+    // indices. The two otherwise unused RECEIVE words carry no authority:
+    // they just make this packet distinct from any other transfer.
+    let mut local_rights = Vec::new();
+    for reference in std::iter::once(&reply)
+        .chain(&descriptors)
+        .chain(&array_rights)
+    {
+        if reference.kind != refkind::RECEIVE {
+            continue;
+        }
+        if let Some(state) = pending.iter().find_map(|held| match held {
+            Pending::Receive { moved, address, .. } if *address == reference.address => {
+                moved.pending_local_provenance()
+            }
+            _ => None,
+        }) {
+            local_rights.push((reference.fd_index as usize, state));
+        }
+    }
+    let local_destination = (!local_rights.is_empty())
+        .then(|| space::receiver_at(destination))
+        .flatten()
+        .filter(|_| {
+            let mut nonce = [0u8; 16];
+            if getrandom::fill(&mut nonce).is_err() {
+                return false;
+            }
+            let marker = std::iter::once(&mut reply)
+                .chain(&mut descriptors)
+                .chain(&mut array_rights)
+                .find(|reference| {
+                    reference.kind == refkind::RECEIVE
+                        && reference.fd_index as usize == local_rights[0].0
+                })
+                .expect("registered receive descriptor");
+            marker.offset = u64::from_le_bytes(nonce[..8].try_into().unwrap());
+            marker.size = u64::from_le_bytes(nonce[8..].try_into().unwrap());
+            true
+        });
+
     let mut wire_bytes = encode(
         bits,
         id,
@@ -981,6 +1033,9 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>) -> i32 {
     if let Some(snapshot) = trailer::Snapshot::sender() {
         snapshot.append(&mut wire_bytes);
     }
+
+    let local_destination = local_destination
+        .filter(|port| port.register_local_receive_rights(&wire_bytes, local_rights));
 
     let sent = if wire_bytes.len() > wire::MAX_MESSAGE {
         Err(std::io::Error::from_raw_os_error(libc::EMSGSIZE))
@@ -1005,6 +1060,9 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>) -> i32 {
             MACH_MSG_SUCCESS
         }
         Err(error) => {
+            if let Some(port) = local_destination {
+                port.cancel_local_receipt(&wire_bytes);
+            }
             let mut status = send_failure(error.raw_os_error().unwrap_or(libc::ECONNREFUSED));
             for held in pending {
                 status |= held.return_to_sender(msg, &bytes);
