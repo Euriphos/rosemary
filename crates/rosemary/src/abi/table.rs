@@ -638,6 +638,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFGetTypeID", U64, P),
     sig!("CFGetRetainCount", I64, P),
     sig!("CFAutorelease", P, P),
+    sig!("CFDataCreateMutable", P, P, I64),
     sig!("CFHTTPAuthenticationCopyMethod", P, P),
     sig!("CFHTTPAuthenticationCopyRealm", P, P),
     sig!("CFHTTPAuthenticationCreateFromResponse", P, P, P),
