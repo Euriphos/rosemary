@@ -176,7 +176,7 @@ fn run_mode(object: Id, mode: &str, limit: Id) -> bool {
     };
     // A reference can be passed across threads to schedule work, not to take
     // over another thread's loop. Foundation must never fire a foreign timer.
-    if !Arc::ptr_eq(&state.cf, &cf::current()) || !state.cf.can_run_foundation_mode(mode) {
+    if !Arc::ptr_eq(&state.cf, &cf::current()) || !state.cf.can_run_mode(mode) {
         return false;
     }
     let seconds = (crate::timer::date_of(limit) - crate::timer::now()).max(0.0);
