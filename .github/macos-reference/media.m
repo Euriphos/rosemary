@@ -22,7 +22,18 @@ static void aperture(NSDictionary *aperture, const char *label) {
 int main(int argc, char **argv) {
     if (argc!=2) return 64;
     @autoreleasepool {
-        if (!strcmp(argv[1],"aperture")) {
+        if (!strcmp(argv[1],"constructor")) {
+            for (int i=0;i<6;i++) {
+                OSType codec=i==0?0:i==5?'zzzz':kCMVideoCodecType_H264;
+                int32_t w=i==1 ? 0 : i==2 ? -1 : 640, h=i==3 ? 0 : i==4 ? -1 : 480;
+                CMVideoFormatDescriptionRef desc=(CMVideoFormatDescriptionRef)(uintptr_t)1;
+                OSStatus status=CMVideoFormatDescriptionCreate(NULL,codec,w,h,NULL,&desc);
+                printf("case=%d create=%d out=%s\n",i,(int)status,desc==(void *)(uintptr_t)1 ? "unchanged":desc?"object":"nil");
+                if (!status && desc && desc!=(void *)(uintptr_t)1) CFRelease(desc);
+            }
+            OSStatus status=CMVideoFormatDescriptionCreate(NULL,kCMVideoCodecType_H264,640,480,NULL,NULL);
+            printf("null output create=%d\n",(int)status);
+        } else if (!strcmp(argv[1],"aperture")) {
             aperture(nil,"no extension");
             aperture(@{@"Width":@600,@"Height":@440,@"HorizontalOffset":@3,@"VerticalOffset":@7},"integer");
             aperture(@{@"Width":@630.5,@"Height":@470,@"HorizontalOffset":@(-1.25),@"VerticalOffset":@2.5},"fractional");

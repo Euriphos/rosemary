@@ -16,7 +16,7 @@ static unsigned count;
 @end
 static void timer(CFRunLoopTimerRef unused,void *context){ (void)unused;(void)context; }
 static void *worker(void *unused) {
-    (void)unused;
+    BOOL exercise=unused!=NULL;
     @autoreleasepool {
         NSRunLoop *local=NSRunLoop.currentRunLoop;
         printf("own=%d stable=%d mainStable=%d mainCF=%d localCF=%d distinctCF=%d\n", local!=mainNS, local==NSRunLoop.currentRunLoop,
@@ -24,6 +24,14 @@ static void *worker(void *unused) {
         // Pumping another thread's NSRunLoop must not consume main-thread sources.
         BOOL peer=[mainNS runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
         printf("peer=%d\n",!!peer);
+        if(exercise) {
+            Observer *observer=(Observer *)unused;
+            [local performSelector:@selector(record:) target:observer argument:@"w" order:1 modes:@[NSDefaultRunLoopMode]];
+            CFRunLoopTimerRef source=CFRunLoopTimerCreate(NULL,CFAbsoluteTimeGetCurrent()+0.01,0,0,0,timer,NULL);
+            CFRunLoopAddTimer(CFRunLoopGetCurrent(),source,kCFRunLoopDefaultMode);
+            [local runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.03]];
+            CFRunLoopTimerInvalidate(source); CFRelease(source);
+        }
     }
     return NULL;
 }
@@ -35,6 +43,18 @@ int main(int argc,char **argv) {
             printf("main current=%d cf=%d\n",mainNS==NSRunLoop.currentRunLoop,[mainNS getCFRunLoop]==mainCF);
             pthread_t t; if(pthread_create(&t,NULL,worker,NULL)) return 4;
             if(pthread_join(t,NULL)) return 5;
+        } else if (!strcmp(argv[1],"thread-perform")) {
+            Observer *observer=[Observer new]; NSArray *modes=@[NSDefaultRunLoopMode];
+            if(![mainNS respondsToSelector:@selector(performSelector:target:argument:order:modes:)]) return 3;
+            [mainNS performSelector:@selector(record:) target:observer argument:@"m" order:1 modes:modes];
+            CFRunLoopTimerRef source=CFRunLoopTimerCreate(NULL,CFAbsoluteTimeGetCurrent()+0.2,0,0,0,timer,NULL);
+            CFRunLoopAddTimer(mainCF,source,kCFRunLoopDefaultMode);
+            pthread_t t; if(pthread_create(&t,NULL,worker,observer)) return 4;
+            if(pthread_join(t,NULL)) return 5;
+            printf("after worker=%s\n",marks);
+            [mainNS runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+            printf("after main=%s\n",marks);
+            CFRunLoopTimerInvalidate(source); CFRelease(source);
         } else {
             Observer *observer=[Observer new]; NSArray *modes=@[NSDefaultRunLoopMode];
             printf("schedule=%d cancel=%d cancelAll=%d\n",[mainNS respondsToSelector:@selector(performSelector:target:argument:order:modes:)],[mainNS respondsToSelector:@selector(cancelPerformSelector:target:argument:)],[mainNS respondsToSelector:@selector(cancelPerformSelectorsWithTarget:)]);

@@ -16,9 +16,9 @@ CASES = (
     ("ports", "moved-context"),
     ("ports", "empty-set"), ("events", "all"), ("other", "touch"), ("extra", "all"),
     ("colors", "light"), ("colors", "dark"),
-    *(("appkit", mode) for mode in ("colors-light", "colors-dark", "workspace", "uti", "order", "nested", "reentrant1", "reentrant2", "implicit-flush", "implicit-commit", "implicit-runloop", "setting-flush", "setting-commit", "setting-runloop","pending","accepted-past","rejected-past","nested-completion")),
-    ("loops","identity"), ("loops","ordered"),
-    ("media","aperture"), ("media","key"),
+    *(("appkit", mode) for mode in ("colors-light", "colors-dark", "workspace", "uti", "order", "nested", "reentrant1", "reentrant2", "implicit-flush", "implicit-commit", "implicit-runloop", "setting-flush", "setting-commit", "setting-runloop","pending","accepted-past","rejected-past","nested-completion","worker-completion")),
+    ("loops","identity"), ("loops","ordered"), ("loops","thread-perform"),
+    ("media","constructor"), ("media","aperture"), ("media","key"),
     *(("media", case) for case in ("encode-unknown","encode-required","encode-optional","encode-default","encode-zero","encode-negative")),
     *(("bitmap", case) for case in ("raw","theme-light","theme-dark","theme-large-dark","theme-large-light","padded","outside")),
 )

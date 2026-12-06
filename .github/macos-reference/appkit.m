@@ -5,6 +5,7 @@
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <stdio.h>
+#include <pthread.h>
 #include <string.h>
 
 @interface CATransaction (Probe)
@@ -110,11 +111,29 @@ static void runloop(void) {
     CFRunLoopTimerInvalidate(timer);
     CFRelease(timer);
 }
+static void *completionWorker(void *unused) {
+    (void)unused;
+    @autoreleasepool {
+        [CATransaction begin];
+        [CATransaction setCompletionBlock:^{ mark([NSThread isMainThread]?'M':'W'); }];
+        [CATransaction commit];
+        runloop();
+    }
+    return NULL;
+}
 static int transaction(const char *mode) {
     if (![CATransaction respondsToSelector:@selector(addCommitHandler:forPhase:)]) { puts("missing addCommitHandler:forPhase:"); return 3; }
     clear();
-    if (!strcmp(mode,"pending") || !strcmp(mode,"accepted-past") || !strcmp(mode,"rejected-past")) {
-        if (!strcmp(mode,"pending")) {
+    if (!strcmp(mode,"worker-completion")) {
+        pthread_t thread; if (pthread_create(&thread,NULL,completionWorker,NULL)) return 4;
+        if(pthread_join(thread,NULL)) return 5;
+        report("worker done"); runloop(); report("main tick");
+    } else if (!strcmp(mode,"pending") || !strcmp(mode,"accepted-past") || !strcmp(mode,"rejected-past")) {
+        if (!strcmp(mode,"worker-completion")) {
+        pthread_t thread; if (pthread_create(&thread,NULL,completionWorker,NULL)) return 4;
+        if(pthread_join(thread,NULL)) return 5;
+        report("worker done"); runloop(); report("main tick");
+    } else if (!strcmp(mode,"pending")) {
             add('x',1); [CATransaction flush]; runloop();
         } else {
             int ph=!strcmp(mode,"accepted-past")?2:1;
