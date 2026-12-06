@@ -326,13 +326,28 @@ impl machish::resolve::SymbolProvider for ProgramImages {
     }
 
     fn loaded_image(&self, request: &DylibRequest<'_>, selected_path: Option<&str>) -> Option<u64> {
-        requested_paths(request, selected_path).find_map(|path| {
-            PROGRAM_IMAGES
-                .get()?
-                .iter()
-                .find(|image| image.is_file(&path))
-                .map(|image| image.header)
-        })
+        let images = PROGRAM_IMAGES.get()?;
+        requested_paths(request, selected_path)
+            .find_map(|path| {
+                images
+                    .iter()
+                    .find(|image| image.is_file(&path))
+                    .map(|image| image.header)
+            })
+            .or_else(|| {
+                // A plugin may name an already resident image by its ID even
+                // if none of its own rpaths reaches that file. A concrete
+                // selected file, however, must not be replaced by an old ID.
+                if selected_path.is_some() {
+                    return None;
+                }
+                unique_header(
+                    images
+                        .iter()
+                        .filter(|image| image.name == request.install_name)
+                        .map(|image| image.header),
+                )
+            })
     }
 
     fn resolve_in_image(
@@ -456,18 +471,39 @@ fn requested_paths<'a>(
     })
 }
 
+/// No basename guessing or arbitrary choice between ambiguous install IDs.
+fn unique_header(mut candidates: impl Iterator<Item = u64>) -> Option<u64> {
+    let header = candidates.next()?;
+    candidates.next().is_none().then_some(header)
+}
+
 impl machish::resolve::SymbolProvider for LoadedImages {
     fn provides(&self, _install_name: &str) -> bool {
         false
     }
 
     fn loaded_image(&self, request: &DylibRequest<'_>, selected_path: Option<&str>) -> Option<u64> {
-        requested_paths(request, selected_path).find_map(|path| {
-            find(|image| {
-                (!image.unloading.load(Ordering::Acquire) && image.file_matches(&path))
-                    .then_some(image.handle)
+        requested_paths(request, selected_path)
+            .find_map(|path| {
+                find(|image| {
+                    (!image.unloading.load(Ordering::Acquire) && image.file_matches(&path))
+                        .then_some(image.handle)
+                })
             })
-        })
+            .or_else(|| {
+                if selected_path.is_some() {
+                    return None;
+                }
+                unique_header(
+                    snapshot()
+                        .into_iter()
+                        .filter(|image| {
+                            !image.unloading.load(Ordering::Acquire)
+                                && image.install_name.as_deref() == Some(request.install_name)
+                        })
+                        .map(|image| image.handle),
+                )
+            })
     }
 
     fn resolve_in_image(
@@ -1384,7 +1420,7 @@ fn link<S: MachSpec + 'static>(
     let mut memory = MmapSpace::new().file_backed(spec.natively_executable());
     // Vendored libc++ ahead of the filesystem; see [`crate::cxxlib`].
     let mut source = RecordingSource {
-        inner: crate::cxxlib::source(flavor),
+        inner: GuestSearchPaths(crate::cxxlib::source(flavor)),
         files: BTreeMap::new(),
     };
     let hosts = HostProviders::new();
@@ -1847,8 +1883,10 @@ fn unload(mut reclaim: Vec<&'static Image>) {
             if crate::shims::vmmap::tracing() {
                 eprintln!("rosemary: dlclose: unloading {}", image.path);
             }
+            // A constructor or load callback may register an exit handler,
+            // then fail before this image's initialization completes.
+            darwin::exit::finalize_ranges(&image.ranges());
             if image.initialized.load(Ordering::Acquire) != 0 {
-                darwin::exit::finalize_ranges(&image.ranges());
                 run_terminators(image);
             }
             if image.announced.load(Ordering::Acquire) {
@@ -5175,8 +5213,19 @@ mod tests {
             }
             true
         };
+        // A constructor can register an exit handler before a later constructor
+        // fails. No image initialization was completed in this link-only test.
+        static FINALIZED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn finalized(_: *mut libc::c_void) {
+            FINALIZED.fetch_add(1, Ordering::Relaxed);
+        }
+        darwin::exit::register(finalized, std::ptr::null_mut(), first.handle, first.handle);
+        assert_eq!(first.initialized.load(Ordering::Acquire), 0);
         assert!(mapped(first) && mapped(second) && mapped(shared));
         release(first).unwrap();
+        assert_eq!(FINALIZED.load(Ordering::Acquire), 1);
+        darwin::exit::finalize(first.handle);
+        assert_eq!(FINALIZED.load(Ordering::Acquire), 1);
         assert!(!mapped(first) && mapped(second) && mapped(shared));
         assert!(Scope::of_handle(first.handle).is_none());
         release(shared).unwrap();
@@ -5184,6 +5233,104 @@ mod tests {
         release(second).unwrap();
         assert!(!mapped(second) && !mapped(shared));
         assert!(Scope::of_handle(shared.handle).is_none());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_existing_install_name_is_used_only_without_a_concrete_selected_file() {
+        use std::{fs, path::Path, process::Command};
+
+        if ["clang", "ld64.lld"]
+            .iter()
+            .any(|tool| Command::new(tool).arg("--version").output().is_err())
+        {
+            eprintln!("Mach-O fixture toolchain unavailable");
+            return;
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("rosemary-dyld-install-id-{}", std::process::id()));
+        fs::create_dir_all(dir.join("first")).unwrap();
+        fs::create_dir_all(dir.join("second")).unwrap();
+
+        let compile = |file: &Path, source: &str, options: &[&str]| {
+            let c = file.with_extension("c");
+            fs::write(&c, source).unwrap();
+            let output = Command::new("clang")
+                .args([
+                    "-target",
+                    "x86_64-apple-macos11",
+                    "-fuse-ld=lld",
+                    "-nostdlib",
+                    "-shared",
+                ])
+                .args(options)
+                .arg(c)
+                .arg("-o")
+                .arg(file)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+
+        let name = "@rpath/rosemary-install-id-probe.dylib";
+        let first = dir.join("first/rosemary-install-id-probe.dylib");
+        let second = dir.join("second/rosemary-install-id-probe.dylib");
+        let options = ["-Xlinker", "-install_name", "-Xlinker", name];
+        compile(&first, "int install_id_probe = 73;", &options);
+        compile(&second, "int install_id_probe = 97;", &options);
+
+        let client = dir.join("client.dylib");
+        let concrete = dir.join("concrete.dylib");
+        let source = "extern int install_id_probe; int *probe_pointer = &install_id_probe;";
+        compile(&client, source, &[first.to_str().unwrap()]);
+        compile(
+            &concrete,
+            source,
+            &[
+                first.to_str().unwrap(),
+                "-Xlinker",
+                "-rpath",
+                "-Xlinker",
+                dir.join("second").to_str().unwrap(),
+            ],
+        );
+
+        let initial = link_without_running(first.to_str().unwrap()).unwrap();
+        let consumer = link_without_running(client.to_str().unwrap()).unwrap();
+        let concrete = link_without_running(concrete.to_str().unwrap()).unwrap();
+        let imported = |image: &Image| {
+            image
+                .report
+                .root()
+                .unwrap()
+                .bindings
+                .iter()
+                .find(|binding| binding.symbol == "_install_id_probe")
+                .unwrap()
+                .resolved
+        };
+        assert_eq!(
+            imported(consumer),
+            lookup(initial.handle, "install_id_probe").unwrap()
+        );
+        assert_ne!(imported(concrete), imported(consumer));
+        // SAFETY: both addresses belong to loaded, readable int exports.
+        unsafe {
+            assert_eq!(*(imported(consumer) as *const i32), 73);
+            assert_eq!(*(imported(concrete) as *const i32), 97);
+        }
+
+        release(initial).unwrap();
+        assert!(initial.with_memory(|_| ()).is_some());
+        release(consumer).unwrap();
+        assert!(initial.with_memory(|_| ()).is_none());
+        release(concrete).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
