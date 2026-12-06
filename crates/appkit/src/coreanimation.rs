@@ -202,6 +202,7 @@ struct Node {
     /// Retained.
     sublayers: Vec<usize>,
     superlayer: usize,
+    autoresizing_mask: u32,
     masks_to_bounds: bool,
     hidden: bool,
     opacity: f64,
@@ -249,6 +250,7 @@ impl Default for Node {
             background_object: 0,
             sublayers: Vec::new(),
             superlayer: 0,
+            autoresizing_mask: 0,
             masks_to_bounds: false,
             hidden: false,
             opacity: 1.0,
@@ -906,6 +908,130 @@ unsafe extern "C" fn sublayers(receiver: Id, _sel: Sel) -> Id {
 
 unsafe extern "C" fn superlayer(receiver: Id, _sel: Sel) -> Id {
     read_node(receiver, |node| node.map_or(0, |node| node.superlayer)) as Id
+}
+
+unsafe extern "C" fn autoresizing_mask(receiver: Id, _sel: Sel) -> u32 {
+    read_node(receiver, |node| {
+        node.map_or(0, |node| node.autoresizing_mask)
+    })
+}
+
+unsafe extern "C" fn set_autoresizing_mask(receiver: Id, _sel: Sel, mask: u32) {
+    with_node(receiver, |node| node.autoresizing_mask = mask);
+}
+
+unsafe extern "C" fn size(receiver: Id, _sel: Sel) -> NSSize {
+    crate::layer::bounds_of(receiver).size
+}
+
+/// A bounds change dispatches the same public override as Core Animation.
+pub(crate) fn resize_after_bounds_change(receiver: Id, old: NSSize) {
+    // SAFETY: a live layer and `void (id, SEL, CGSize)`, its registered ABI.
+    unsafe {
+        let send: unsafe extern "C" fn(Id, Sel, NSSize) = std::mem::transmute(objc::msg::entry());
+        darwin::call_as_darwin!(send(
+            receiver,
+            objc::sel::get("resizeSublayersWithOldSize:"),
+            old
+        ));
+    }
+}
+
+unsafe extern "C" fn resize_sublayers(receiver: Id, _sel: Sel, old: NSSize) {
+    let children = read_node(receiver, |node| {
+        node.map_or_else(Vec::new, |node| {
+            node.sublayers
+                .iter()
+                .rev()
+                .map(|&child| objc::arc::retain(child as Id))
+                .collect::<Vec<_>>()
+        })
+    });
+    let selector = objc::sel::get("resizeWithOldSuperlayerSize:");
+    // SAFETY: retained layers receive a size by value. Call outside the node
+    // lock: a subclass is allowed to change the layer hierarchy in its method.
+    unsafe {
+        let send: unsafe extern "C" fn(Id, Sel, NSSize) = std::mem::transmute(objc::msg::entry());
+        for child in children {
+            darwin::call_as_darwin!(send(child, selector, old));
+            objc::arc::release(child);
+        }
+        let mask = objc::arc::retain(crate::layer::mask_of(receiver));
+        if !mask.is_null() {
+            darwin::call_as_darwin!(send(mask, selector, old));
+            objc::arc::release(mask);
+        }
+    }
+}
+
+unsafe extern "C" fn resize_with_old_superlayer_size(receiver: Id, _sel: Sel, old: NSSize) {
+    // SAFETY: these are the public CALayer accessors and the CGRect getter
+    // uses stret on Intel. Honor overrides rather than reading a stale frame.
+    unsafe {
+        let get_mask: unsafe extern "C" fn(Id, Sel) -> u32 =
+            std::mem::transmute(objc::msg::entry());
+        let mask = darwin::call_as_darwin!(get_mask(receiver, objc::sel::get("autoresizingMask")));
+        if mask == 0 {
+            return;
+        }
+        let get_parent: unsafe extern "C" fn(Id, Sel) -> Id =
+            std::mem::transmute(objc::msg::entry());
+        let parent = darwin::call_as_darwin!(get_parent(receiver, objc::sel::get("superlayer")));
+        let get_size: unsafe extern "C" fn(Id, Sel) -> NSSize =
+            std::mem::transmute(objc::msg::entry());
+        let new = darwin::call_as_darwin!(get_size(parent, objc::sel::get("size")));
+        let get_frame: unsafe extern "C" fn(Id, Sel) -> NSRect =
+            std::mem::transmute(objc::msg::entry_stret());
+        let frame = darwin::call_as_darwin!(get_frame(receiver, objc::sel::get("frame")));
+        let frame = resized_frame(frame, old, new, mask);
+        let set_frame: unsafe extern "C" fn(Id, Sel, NSRect) =
+            std::mem::transmute(objc::msg::entry());
+        darwin::call_as_darwin!(set_frame(receiver, objc::sel::get("setFrame:"), frame));
+    }
+}
+
+/// QuartzCore's three components per axis are the near margin, the extent
+/// and the far margin. The share of the delta is from its native table; e.g.
+/// choosing a margin and the extent gives the margin two thirds, not half.
+fn resized_frame(frame: NSRect, old: NSSize, new: NSSize, mask: u32) -> NSRect {
+    fn axis(origin: f64, length: f64, old: f64, new: f64, mask: u32) -> (f64, f64) {
+        const SHARE: [f64; 8] = [0.0, 1.0, 1.0, 2.0 / 3.0, 1.0, 0.5, 2.0 / 3.0, 1.0 / 3.0];
+        let mut near = origin;
+        let mut far = origin + length;
+        if mask != 0 {
+            let delta = (new - old) * SHARE[mask as usize];
+            if mask & 1 != 0 {
+                near += delta;
+            }
+            let mut margin = old - far;
+            if mask & 4 != 0 {
+                margin += delta;
+            }
+            far = new - margin;
+        }
+        (near, far - near)
+    }
+    let (x, width) = axis(
+        frame.origin.x,
+        frame.size.width,
+        old.width,
+        new.width,
+        mask & 7,
+    );
+    let (y, height) = axis(
+        frame.origin.y,
+        frame.size.height,
+        old.height,
+        new.height,
+        (mask >> 3) & 7,
+    );
+    // A nonzero mask is rounded even when all its bits are unknown.
+    unsafe {
+        crate::geometry::CGRectIntegral(NSRect {
+            origin: NSPoint { x, y },
+            size: NSSize { width, height },
+        })
+    }
 }
 
 /// Take `layer` out of its superlayer's list, releasing the list's reference.
@@ -3895,6 +4021,11 @@ pub(crate) fn install() {
         "backgroundColor" => background_color, c"^{CGColor=}16@0:8";
         "setBackgroundColor:" => set_background_color, c"v24@0:8^{CGColor=}16";
         "sublayers" => sublayers, c"@16@0:8";
+        "autoresizingMask" => autoresizing_mask, c"I16@0:8";
+        "setAutoresizingMask:" => set_autoresizing_mask, c"v20@0:8I16";
+        "size" => size, c"{CGSize=dd}16@0:8";
+        "resizeSublayersWithOldSize:" => resize_sublayers, c"v32@0:8{CGSize=dd}16";
+        "resizeWithOldSuperlayerSize:" => resize_with_old_superlayer_size, c"v32@0:8{CGSize=dd}16";
         "superlayer" => superlayer, c"@16@0:8";
         "addSublayer:" => add_sublayer, c"v24@0:8@16";
         "setSublayers:" => set_sublayers, c"v24@0:8@16";
@@ -4131,6 +4262,38 @@ mod tests {
             origin: NSPoint { x, y },
             size: NSSize { width, height },
         }
+    }
+
+    #[test]
+    fn resizing_layer_bounds_applies_springs_and_integral_rounding_recursively() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let class = objc::class::ptr(objc::class::lookup(c"CALayer").unwrap()) as Id;
+        let root: Id = send(class, "layer", ());
+        let child: Id = send(class, "layer", ());
+        let nested: Id = send(class, "layer", ());
+        assert_eq!(send::<(), u32>(child, "autoresizingMask", ()), 0);
+        send::<NSRect, ()>(root, "setBounds:", rect(0., 0., 100., 100.));
+        send::<NSRect, ()>(child, "setFrame:", rect(10., 20., 30., 40.));
+        send::<NSRect, ()>(nested, "setFrame:", rect(1., 1., 5., 6.));
+        send::<Id, ()>(root, "addSublayer:", child);
+        send::<Id, ()>(child, "addSublayer:", nested);
+        send::<u32, ()>(child, "setAutoresizingMask:", 0x1b);
+        send::<u32, ()>(nested, "setAutoresizingMask:", 0x12);
+        send::<NSRect, ()>(root, "setBounds:", rect(0., 0., 130., 170.));
+        let frame = |layer| unsafe { frame(layer, objc::sel::get("frame")) };
+        assert_eq!(frame(child), rect(30., 66., 40., 64.));
+        assert_eq!(frame(nested), rect(1., 1., 15., 30.));
+        send::<u32, ()>(child, "setAutoresizingMask:", 0);
+        let fractional = rect(-2.25, 3.75, 4.5, 9.125);
+        send::<NSRect, ()>(child, "setFrame:", fractional);
+        send::<NSRect, ()>(root, "setBounds:", rect(1., 0., 130., 170.));
+        assert_eq!(frame(child), fractional);
+        send::<u32, ()>(child, "setAutoresizingMask:", 0x8000_0000);
+        assert_eq!(send::<(), u32>(child, "autoresizingMask", ()), 0x8000_0000);
+        send::<NSRect, ()>(root, "setBounds:", rect(2., 0., 130., 170.));
+        assert_eq!(frame(child), rect(-3., 3., 6., 10.));
+        objc::arc::pool_pop(pool);
     }
 
     fn red_columns(store: &Store) -> Vec<usize> {
