@@ -865,6 +865,14 @@ pub(crate) fn insert_fileport(fileport: Arc<super::fileport::Fileport>) -> Resul
 
 /// Add a receive right this process has just acquired.
 pub fn insert_receive(port: Receiver) -> Name {
+    insert_receive_from_message(port, None)
+}
+
+/// Install the new receive name and retire its weak transit entry together.
+pub(super) fn insert_receive_from_message(
+    port: Receiver,
+    transit: Option<Arc<wire::InTransit>>,
+) -> Name {
     with(|space| {
         let existing = space.names.iter().find_map(|(name, right)| match right {
             Right::Send { address, .. } if *address == port.address() => Some(*name),
@@ -877,6 +885,9 @@ pub fn insert_receive(port: Receiver) -> Name {
             receive.claim = claim;
         }
         space.names.insert(name, Right::Receive(receive));
+        if let Some(transit) = transit {
+            transit.retire();
+        }
         name
     })
 }

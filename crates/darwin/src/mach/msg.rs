@@ -6,7 +6,7 @@ use super::kern::*;
 use super::space::{self, MACH_PORT_DEAD, MACH_PORT_NULL, Name};
 use super::wire::{self, Datagram, MAX_RIGHTS, Receiver};
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod audit_tests;
 #[cfg(test)]
 mod memory_tests;
@@ -271,8 +271,9 @@ impl Reference {
                         .filter_map(|i| message.take_fd(claims_at + i))
                         .collect();
                     let complete = self.complete && claims.len() == self.claims as usize;
+                    let transit = message.take_local_receive_state(base);
                     // SAFETY: owned receive-transport descriptors carried by this reference.
-                    match unsafe {
+                    let adopted = unsafe {
                         Receiver::adopt(
                             fd,
                             senders,
@@ -280,10 +281,13 @@ impl Reference {
                             complete,
                             self.address,
                             queue_parts,
-                            message.take_local_receive_state(base),
+                            transit
+                                .as_ref()
+                                .map(|right| std::sync::Arc::clone(&right.provenance)),
                         )
-                    } {
-                        Ok(receiver) => space::insert_receive(receiver),
+                    };
+                    match adopted {
+                        Ok(receiver) => space::insert_receive_from_message(receiver, transit),
                         Err(_) => MACH_PORT_DEAD,
                     }
                 }
@@ -975,10 +979,23 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>) -> i32 {
         }
     }
 
-    // Preserve local queue state only for a genuinely local destination.
-    // Correlate it with the complete outer packet and individual descriptor
-    // indices. The two otherwise unused RECEIVE words carry no authority:
-    // they just make this packet distinct from any other transfer.
+    let snapshot = trailer::Snapshot::sender();
+    let wire_len =
+        envelope::FIXED + (descriptors.len() + array_rights.len()) * REFERENCE + bytes.len()
+            - payload_at
+            + snapshot.as_ref().map_or(0, |_| trailer::SNAPSHOT_SIZE);
+    if wire_len > wire::MAX_MESSAGE || fds.len() > wire::MAX_FDS {
+        let mut status = MACH_SEND_TOO_LARGE;
+        for held in pending {
+            status |= held.return_to_sender(msg, &bytes);
+        }
+        return status;
+    }
+
+    // Only the exact queued local packet owns carried receive-side state.
+    // Include empty rights too: they can receive a local move while in transit.
+    // The unused RECEIVE words are only an unpredictable correlation value,
+    // never authority, and are not needed for a remote destination.
     let mut local_rights = Vec::new();
     for reference in std::iter::once(&reply)
         .chain(&descriptors)
@@ -989,15 +1006,19 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>) -> i32 {
         }
         if let Some(state) = pending.iter().find_map(|held| match held {
             Pending::Receive { moved, address, .. } if *address == reference.address => {
-                moved.pending_local_provenance()
+                Some(std::sync::Arc::clone(&moved.local_provenance))
             }
             _ => None,
         }) {
-            local_rights.push((reference.fd_index as usize, state));
+            local_rights.push((reference.fd_index as usize, reference.address, state));
         }
     }
     let local_destination = (!local_rights.is_empty())
-        .then(|| space::receiver_at(destination))
+        .then(|| {
+            wire::in_transit_provenance(destination).or_else(|| {
+                space::receiver_at(destination).and_then(|port| port.local_provenance())
+            })
+        })
         .flatten()
         .filter(|_| {
             let mut nonce = [0u8; 16];
@@ -1025,18 +1046,13 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>) -> i32 {
         &array_rights,
         &bytes[payload_at..],
     );
-    if let Some(snapshot) = trailer::Snapshot::sender() {
+    if let Some(snapshot) = snapshot {
         snapshot.append(&mut wire_bytes);
     }
-
     let local_destination = local_destination
-        .filter(|port| port.register_local_receive_rights(&wire_bytes, local_rights));
+        .filter(|port| port.register_local_receive_rights(destination, &wire_bytes, local_rights));
 
-    let sent = if wire_bytes.len() > wire::MAX_MESSAGE {
-        Err(std::io::Error::from_raw_os_error(libc::EMSGSIZE))
-    } else {
-        wire::send_with_options(destination, &wire_bytes, &fds, timeout, once)
-    };
+    let sent = wire::send_with_options(destination, &wire_bytes, &fds, timeout, once);
     match sent {
         Ok(()) => {
             for held in pending {
@@ -1049,7 +1065,7 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>) -> i32 {
         }
         Err(error) => {
             if let Some(port) = local_destination {
-                port.cancel_local_receipt(&wire_bytes);
+                port.cancel(&wire_bytes);
             }
             let mut status = send_failure(error.raw_os_error().unwrap_or(libc::ECONNREFUSED));
             for held in pending {
