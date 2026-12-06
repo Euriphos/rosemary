@@ -272,6 +272,7 @@ pub(crate) fn named_color(name: &str) -> Option<Id> {
 }
 
 const SYSTEM_CATALOG: &str = "System";
+const NAMED_COLOR_SPACE: &str = "NSNamedColorSpace";
 
 struct SystemColor {
     selector: &'static str,
@@ -299,14 +300,19 @@ impl SystemColor {
     }
 }
 
-// AppKit's sRGB output for the System roles used by the Electron palette,
-// measured on the default blue accent under Aqua and DarkAqua. Other system
+// AppKit's sRGB output for the supported System roles, measured on the
+// default blue accent under Aqua and DarkAqua. Other system
 // accent preferences and high-contrast variants are not modeled here.
-static SYSTEM_COLORS: [SystemColor; 23] = [
+static SYSTEM_COLORS: [SystemColor; 28] = [
     SystemColor::new(
         "alternateSelectedControlColor",
         [0, 100, 225, 255],
         [0, 89, 209, 255],
+    ),
+    SystemColor::new(
+        "alternatingContentBackgroundColor",
+        [244, 245, 245, 255],
+        [255, 255, 255, 12],
     ),
     SystemColor::new(
         "controlAccentBlueColor",
@@ -314,6 +320,11 @@ static SYSTEM_COLORS: [SystemColor; 23] = [
         [0, 122, 255, 255],
     ),
     SystemColor::new("controlAccentColor", [0, 122, 255, 255], [0, 122, 255, 255]),
+    SystemColor::new(
+        "controlAlternatingRowColor",
+        [244, 245, 245, 255],
+        [255, 255, 255, 12],
+    ),
     SystemColor::new(
         "controlBackgroundColor",
         [255, 255, 255, 255],
@@ -338,12 +349,14 @@ static SYSTEM_COLORS: [SystemColor; 23] = [
         [255, 255, 255, 63],
     ),
     SystemColor::new("headerColor", [170, 170, 170, 255], [255, 255, 255, 255]),
+    SystemColor::new("headerTextColor", [0, 0, 0, 216], [255, 255, 255, 255]),
     SystemColor::new("highlightColor", [255, 255, 255, 255], [180, 180, 180, 255]),
     SystemColor::new(
         "keyboardFocusIndicatorColor",
         [0, 103, 244, 127],
         [26, 169, 255, 127],
     ),
+    SystemColor::new("labelColor", [0, 0, 0, 216], [255, 255, 255, 216]),
     SystemColor::new("scrollBarColor", [170, 170, 170, 255], [170, 170, 170, 255]),
     SystemColor::new(
         "secondarySelectedControlColor",
@@ -362,6 +375,11 @@ static SYSTEM_COLORS: [SystemColor; 23] = [
     ),
     SystemColor::new("selectedTextColor", [0, 0, 0, 255], [255, 255, 255, 255]),
     SystemColor::new("shadowColor", [0, 0, 0, 255], [0, 0, 0, 255]),
+    SystemColor::new(
+        "textBackgroundColor",
+        [255, 255, 255, 255],
+        [30, 30, 30, 255],
+    ),
     SystemColor::new("textColor", [0, 0, 0, 255], [255, 255, 255, 255]),
     SystemColor::new(
         "windowBackgroundColor",
@@ -449,13 +467,16 @@ unsafe extern "C" fn system_catalog_name(receiver: Id, sel: Sel) -> Id {
     // SAFETY: a registered selector is a NUL-terminated interned name.
     let name = match unsafe { std::ffi::CStr::from_ptr(sel) }.to_bytes() {
         b"catalogNameComponent" => SYSTEM_CATALOG,
-        b"colorNameComponent" => {
+        // The built-in System list's display name, independent of the key
+        // used to find it. Absent translated key labels, use the color key.
+        b"localizedCatalogNameComponent" => "Developer",
+        b"colorNameComponent" | b"localizedColorNameComponent" => {
             let Some(definition) = (unsafe { system_color_definition(receiver) }) else {
                 return std::ptr::null_mut();
             };
             definition.selector
         }
-        _ => "NSNamedColorSpace",
+        _ => NAMED_COLOR_SPACE,
     };
     foundation::notification::name_object(name) as Id
 }
@@ -474,9 +495,10 @@ unsafe extern "C" fn system_catalog_resolved(receiver: Id, _sel: Sel) -> Id {
 }
 
 unsafe extern "C" fn system_catalog_using_space(receiver: Id, sel: Sel, space: Id) -> Id {
-    // SAFETY: the color-space parameter is nullable. AppKit currently exposes
-    // one RGB space under the three supported NSColorSpace factories.
-    if space.is_null() || space == unsafe { crate::backing::shared_color_space(receiver, sel) } {
+    // Darwin raises NSInvalidArgumentException for nil. This runtime cannot
+    // unwind a guest NSException from AppKit, but nil is not a conversion.
+    // The supported NSColorSpace factories all return the same RGB space.
+    if space == unsafe { crate::backing::shared_color_space(receiver, sel) } {
         unsafe { system_catalog_resolved(receiver, sel) }
     } else {
         std::ptr::null_mut()
@@ -484,7 +506,11 @@ unsafe extern "C" fn system_catalog_using_space(receiver: Id, sel: Sel, space: I
 }
 
 unsafe extern "C" fn system_catalog_using_name(receiver: Id, sel: Sel, name: Id) -> Id {
-    // SAFETY: the component color and the caller's nullable color space name.
+    // SAFETY: the caller's space name is a nullable NSString. Converting to
+    // the space it is already in must not resolve the named color.
+    if unsafe { foundation::string::bytes(name) } == NAMED_COLOR_SPACE.as_bytes() {
+        return receiver;
+    }
     let resolved = unsafe { system_catalog_resolved(receiver, sel) };
     unsafe { color_using_color_space_name(resolved, sel, name) }
 }
@@ -535,26 +561,25 @@ unsafe extern "C" fn current_control_tint(_class: Id, _sel: Sel) -> usize {
     1
 }
 
-unsafe extern "C" fn alternating_row_colors(_class: Id, _sel: Sel) -> Id {
-    static COLORS: std::sync::Mutex<[usize; 2]> = std::sync::Mutex::new([0; 2]);
-    let dark = crate::appearance::is_dark() as usize;
-    let mut colors = COLORS.lock().unwrap_or_else(|e| e.into_inner());
-    let kept = &mut colors[dark];
-    if *kept != 0 {
-        return *kept as Id;
-    }
-    let even = named_color("controlBackgroundColor").expect("a named color");
-    let odd = named_color("alternatingContentBackgroundColor").expect("a named color");
-    let array = corefoundation::collections::new_array(
-        &[
-            even as corefoundation::base::CFTypeRef,
-            odd as corefoundation::base::CFTypeRef,
-        ],
-        corefoundation::callbacks::Policy::from_type_callbacks(),
-        false,
-    );
-    *kept = array as usize;
-    array as Id
+unsafe extern "C" fn alternating_row_colors(_class: Id, sel: Sel) -> Id {
+    static LEGACY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    static MODERN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    // SAFETY: a registered selector is a NUL-terminated interned name.
+    let (cache, odd) = match unsafe { std::ffi::CStr::from_ptr(sel) }.to_bytes() {
+        b"controlAlternatingRowBackgroundColors" => (&LEGACY, "controlAlternatingRowColor"),
+        _ => (&MODERN, "alternatingContentBackgroundColor"),
+    };
+    // The pair is retained for the process. Its dynamic entries, rather than
+    // the array, follow the current appearance.
+    *cache.get_or_init(|| {
+        let even = system_color("controlBackgroundColor").expect("a System color");
+        let odd = system_color(odd).expect("a System color");
+        corefoundation::collections::new_array(
+            &[even.cast_const().cast(), odd.cast_const().cast()],
+            corefoundation::callbacks::Policy::from_type_callbacks(),
+            false,
+        ) as usize
+    }) as Id
 }
 
 /// `-highlightWithLevel:`
@@ -921,6 +946,8 @@ pub(crate) fn install() {
         "type" => system_catalog_type, c"q16@0:8";
         "catalogNameComponent" => system_catalog_name, c"@16@0:8";
         "colorNameComponent" => system_catalog_name, c"@16@0:8";
+        "localizedCatalogNameComponent" => system_catalog_name, c"@16@0:8";
+        "localizedColorNameComponent" => system_catalog_name, c"@16@0:8";
         "colorSpaceName" => system_catalog_name, c"@16@0:8";
         "resolvedColor" => system_catalog_resolved, c"@16@0:8";
         "colorUsingColorSpace:" => system_catalog_using_space, c"@24@0:8@16";
@@ -964,12 +991,21 @@ mod tests {
             let system = string("System");
             let blue = lookup(system, string("controlAccentBlueColor"));
             let text = lookup(system, string("controlTextColor"));
+            let label = lookup(system, string("labelColor"));
+            let background = lookup(system, string("textBackgroundColor"));
+            let header = lookup(system, string("headerTextColor"));
             assert_eq!(
                 blue,
                 send0(colors, objc::sel::get("controlAccentBlueColor"))
             );
             assert_eq!(text, lookup(system, string("controlTextColor")));
-            for (color, name) in [(blue, "controlAccentBlueColor"), (text, "controlTextColor")] {
+            for (color, name) in [
+                (blue, "controlAccentBlueColor"),
+                (text, "controlTextColor"),
+                (label, "labelColor"),
+                (background, "textBackgroundColor"),
+                (header, "headerTextColor"),
+            ] {
                 assert_eq!(
                     objc::object::class_of(color).unwrap().name_str(),
                     "NSDynamicSystemColor"
@@ -982,13 +1018,34 @@ mod tests {
                 );
                 assert_eq!(
                     send0(color, objc::sel::get("colorSpaceName")),
-                    string("NSNamedColorSpace")
+                    string(NAMED_COLOR_SPACE)
+                );
+                assert_eq!(
+                    send0(color, objc::sel::get("localizedCatalogNameComponent")),
+                    string("Developer")
+                );
+                assert_eq!(
+                    send0(color, objc::sel::get("localizedColorNameComponent")),
+                    string(name)
+                );
+                assert_eq!(
+                    send1(
+                        color,
+                        objc::sel::get("colorUsingColorSpaceName:"),
+                        string(NAMED_COLOR_SPACE),
+                    ),
+                    color
                 );
             }
+            let red = lookup(system, string("redColor"));
+            assert_eq!(kind(red, objc::sel::get("type")), 0);
+            assert_eq!(components(red), (1.0, 0.0, 0.0, 1.0));
             for (appearance, gray) in [
                 (crate::appearance::AQUA, 0.0),
                 (crate::appearance::DARK_AQUA, 1.0),
             ] {
+                let dark = gray == 1.0;
+                let background_gray = if dark { 30.0 / 255.0 } else { 1.0 };
                 let appearance = send1(
                     appearances,
                     objc::sel::get("appearanceNamed:"),
@@ -1002,6 +1059,15 @@ mod tests {
                 for (color, expected) in [
                     (blue, (0.0, 122.0 / 255.0, 1.0, 1.0)),
                     (text, (gray, gray, gray, 216.0 / 255.0)),
+                    (label, (gray, gray, gray, 216.0 / 255.0)),
+                    (
+                        background,
+                        (background_gray, background_gray, background_gray, 1.0),
+                    ),
+                    (
+                        header,
+                        (gray, gray, gray, if dark { 1.0 } else { 216.0 / 255.0 }),
+                    ),
                 ] {
                     let resolved = send1(color, objc::sel::get("colorUsingColorSpace:"), srgb);
                     assert!(!resolved.is_null());
@@ -1026,6 +1092,66 @@ mod tests {
                 objc::sel::get("setCurrentAppearance:"),
                 std::ptr::null_mut(),
             );
+        }
+        objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn alternating_row_arrays_keep_distinct_dynamic_color_roles() {
+        crate::bootstrap();
+        let pool = objc::arc::pool_push();
+        let class = |name| objc::class::ptr(objc::class::lookup(name).unwrap()) as Id;
+        // SAFETY: the typed sends below match the installed methods, and both
+        // arrays are retained and have two entries.
+        unsafe {
+            let get: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+            let set: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc::msg::entry());
+            let send: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let colors = class(c"NSColor");
+            let appearances = class(c"NSAppearance");
+            let pair = |name| get(colors, objc::sel::get(name));
+            let legacy = pair("controlAlternatingRowBackgroundColors");
+            let modern = pair("alternatingContentBackgroundColors");
+            assert_ne!(legacy, modern);
+            let at = |array: Id, index| {
+                corefoundation::api::CFArrayGetValueAtIndex(array.cast(), index) as Id
+            };
+            let shared = get(colors, objc::sel::get("controlBackgroundColor"));
+            assert_eq!(at(legacy, 0), shared);
+            assert_eq!(at(modern, 0), shared);
+            let legacy_odd = at(legacy, 1);
+            let modern_odd = at(modern, 1);
+            assert_ne!(legacy_odd, modern_odd);
+            for (odd, role) in [
+                (legacy_odd, "controlAlternatingRowColor"),
+                (modern_odd, "alternatingContentBackgroundColor"),
+            ] {
+                assert_eq!(
+                    get(odd, objc::sel::get("colorNameComponent")),
+                    foundation::notification::name_object(role) as Id
+                );
+            }
+            let set_current = objc::sel::get("setCurrentAppearance:");
+            for (name, expected) in [
+                (
+                    crate::appearance::AQUA,
+                    (244.0 / 255.0, 245.0 / 255.0, 245.0 / 255.0, 1.0),
+                ),
+                (crate::appearance::DARK_AQUA, (1.0, 1.0, 1.0, 12.0 / 255.0)),
+            ] {
+                let appearance = send(
+                    appearances,
+                    objc::sel::get("appearanceNamed:"),
+                    foundation::notification::name_object(name) as Id,
+                );
+                set(appearances, set_current, appearance);
+                assert_eq!(pair("controlAlternatingRowBackgroundColors"), legacy);
+                assert_eq!(pair("alternatingContentBackgroundColors"), modern);
+                assert_eq!(components(legacy_odd), expected);
+                assert_eq!(components(modern_odd), expected);
+            }
+            set(appearances, set_current, std::ptr::null_mut());
         }
         objc::arc::pool_pop(pool);
     }
@@ -1166,29 +1292,6 @@ mod tests {
             assert_eq!(components(over), (0.25, 0.5, 0.75, 1.0));
             assert_eq!(components(color), (0.25, 0.5, 0.75, 1.0));
         }
-    }
-
-    /// `+alternatingContentBackgroundColors` is the same kept pair as the older
-    /// `+controlAlternatingRowBackgroundColors`, so a caller using either gets
-    /// matching row shades.
-    #[test]
-    fn alternating_content_colours_match_the_row_colours() {
-        crate::bootstrap();
-        let class = objc::class::ptr(objc::class::lookup(c"NSColor").expect("NSColor")) as Id;
-        // SAFETY: both are `id (Class, SEL)` messages to a class this crate
-        // installed.
-        let (old, new) = unsafe {
-            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
-            (
-                f(
-                    class,
-                    objc::sel::get("controlAlternatingRowBackgroundColors"),
-                ),
-                f(class, objc::sel::get("alternatingContentBackgroundColors")),
-            )
-        };
-        assert!(!new.is_null());
-        assert_eq!(old, new);
     }
 
     /// A highlight moves each component toward white by the level and keeps alpha.
