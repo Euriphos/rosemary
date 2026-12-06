@@ -496,6 +496,78 @@ impl Layout {
             .find(|p| p.exists())
     }
 
+    /// An explicit localization searches global resources first, then that
+    /// literal `.lproj`. An empty localization searches the global roots only.
+    fn localized_resource(
+        &self,
+        name: &str,
+        extension: &str,
+        directory: &str,
+        localization: &str,
+    ) -> Option<(PathBuf, bool)> {
+        if (name.is_empty() && extension.is_empty())
+            || extension.contains('/')
+            || localization.contains('/')
+        {
+            return None;
+        }
+        let name = Path::new(name.trim_start_matches('/'));
+        let mut directory = PathBuf::from(directory.trim_start_matches('/'));
+        if let Some(parent) = name.parent() {
+            directory.push(parent);
+        }
+        let mut depth = 0usize;
+        for component in directory.components() {
+            match component {
+                std::path::Component::Normal(_) => depth += 1,
+                std::path::Component::ParentDir => depth = depth.checked_sub(1)?,
+                _ => {}
+            }
+        }
+        let extension = extension.strip_prefix('.').unwrap_or(extension);
+        let leaf = if name.as_os_str().is_empty() {
+            None
+        } else {
+            let leaf = name.file_name()?.to_str()?;
+            Some(if extension.is_empty() {
+                leaf.to_owned()
+            } else {
+                format!("{leaf}.{extension}")
+            })
+        };
+        // A flat bundle or framework may also keep resources beside its binary.
+        let bases = std::iter::once(&self.resources)
+            .chain((self.contents == self.root).then_some(&self.root));
+        for base in bases {
+            let localized =
+                (!localization.is_empty()).then(|| base.join(format!("{localization}.lproj")));
+            for root in std::iter::once(base.as_path()).chain(localized.as_deref()) {
+                let directory = root.join(&directory);
+                let Some(disk_directory) = resource_directory_on_disk(&directory) else {
+                    continue;
+                };
+                let found = match leaf.as_deref() {
+                    Some(leaf) => {
+                        let at = leaf.rfind('.').unwrap_or(leaf.len());
+                        let platform = format!("{}-macos{}", &leaf[..at], &leaf[at..]);
+                        [disk_directory.join(platform), disk_directory.join(leaf)]
+                            .into_iter()
+                            .find(|path| path.exists())
+                    }
+                    None => entries_of_type(&disk_directory, extension)
+                        .into_iter()
+                        .next(),
+                };
+                if let Some(found) = found {
+                    // Preserve the requested directory spelling, as CFBundle
+                    // does on a volume whose path lookup folds case.
+                    return Some((directory.join(found.file_name()?), found.is_dir()));
+                }
+            }
+        }
+        None
+    }
+
     /// The main nib, if the `Info.plist` names one and it is there.
     ///
     /// `.nib` and `.storyboardc` are both directories in a modern bundle and a
@@ -1100,7 +1172,7 @@ pub mod cf {
     }
 
     /// A path as a `CFURL` the caller owns, spelled the guest's way.
-    fn file_url(path: &std::path::Path, directory: bool) -> Id {
+    pub(super) fn file_url(path: &std::path::Path, directory: bool) -> Id {
         let Some(path) = super::spelled(path) else {
             return std::ptr::null_mut();
         };
@@ -1190,6 +1262,18 @@ fn entries_of_type(directory: &Path, extension: &str) -> Vec<PathBuf> {
         .collect::<Vec<_>>();
     found.sort();
     found
+}
+
+fn resource_directory_on_disk(path: &Path) -> Option<std::borrow::Cow<'_, Path>> {
+    use std::os::unix::ffi::OsStrExt;
+
+    if path.is_dir() {
+        return Some(std::borrow::Cow::Borrowed(path));
+    }
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let folded = prefix::ns::fold(&path)?;
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(folded.as_bytes()));
+    path.is_dir().then_some(std::borrow::Cow::Owned(path))
 }
 
 /// The main bundle, or `None` for a program that is not in one.
@@ -1426,6 +1510,195 @@ mod tests {
                 .resource_in("button.png", "", "textures/missing")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn an_explicit_localization_searches_global_and_literal_localized_roots() {
+        let exe = scratch("explicit-localization", INFO);
+        let layout = Layout::enclosing(&exe).unwrap();
+        for file in [
+            "Docs/shared.txt",
+            "Docs/collision.txt",
+            "English.lproj/Docs/development.txt",
+            "Base.lproj/Docs/base.txt",
+            "de.lproj/Docs/title.txt",
+            "de.lproj/Docs/collision.txt",
+            "de.lproj/Docs/nested/variant.txt",
+            "de.lproj/Docs/nested/variant-macos.txt",
+            "de.lproj/TypeOnly/single.dat",
+            "German.lproj/Docs/legacy.txt",
+        ] {
+            let path = layout.resources.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"fixture").unwrap();
+        }
+        for (name, kind, directory, language, expected) in [
+            (
+                "title",
+                "txt",
+                "Docs",
+                "de",
+                Some("de.lproj/Docs/title.txt"),
+            ),
+            (
+                "title",
+                "txt",
+                "Docs",
+                "DE",
+                Some("DE.lproj/Docs/title.txt"),
+            ),
+            ("title", "txt", "Docs", "", None),
+            ("title", "txt", "Docs", "de-DE", None),
+            ("shared", "txt", "Docs", "fr", Some("Docs/shared.txt")),
+            ("collision", "txt", "Docs", "de", Some("Docs/collision.txt")),
+            ("development", "txt", "Docs", "fr", None),
+            ("base", "txt", "Docs", "de", None),
+            (
+                "base",
+                "txt",
+                "Docs",
+                "Base",
+                Some("Base.lproj/Docs/base.txt"),
+            ),
+            ("legacy", "txt", "Docs", "de", None),
+            (
+                "legacy",
+                "txt",
+                "Docs",
+                "German",
+                Some("German.lproj/Docs/legacy.txt"),
+            ),
+            ("missing", "txt", "Docs", "de", None),
+            (
+                "nested/variant",
+                ".txt",
+                "Docs",
+                "de",
+                Some("de.lproj/Docs/nested/variant-macos.txt"),
+            ),
+            (
+                "",
+                "dat",
+                "TypeOnly",
+                "de",
+                Some("de.lproj/TypeOnly/single.dat"),
+            ),
+            ("", "", "Docs", "de", None),
+        ] {
+            assert_eq!(
+                layout.localized_resource(name, kind, directory, language),
+                expected.map(|file| (layout.resources.join(file), false)),
+                "{name:?}, {kind:?}, {directory:?}, {language:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_localized_path_selector_dispatches_through_the_localized_url_selector() {
+        use objc::object::Id;
+        use objc::sel::Sel;
+
+        #[repr(C)]
+        struct OverriddenBundle {
+            isa: *const objc::class::Class,
+            layout: *const Layout,
+            url: Id,
+        }
+
+        unsafe extern "C" fn override_url(receiver: Id, _: Sel, _: Id, _: Id, _: Id, _: Id) -> Id {
+            // SAFETY: this method is installed on OverriddenBundle below.
+            unsafe { (*receiver.cast::<OverriddenBundle>()).url }
+        }
+
+        crate::bootstrap();
+        let exe = scratch("localized-selector", INFO);
+        let layout = Layout::enclosing(&exe).unwrap();
+        let localized = layout.resources.join("de.lproj/Docs/title.txt");
+        std::fs::create_dir_all(localized.parent().unwrap()).unwrap();
+        std::fs::write(&localized, b"fixture").unwrap();
+        let guest = spelled(&layout.root).unwrap();
+        let bundle_class = objc::class::lookup(c"NSBundle").unwrap();
+        let bundle = class::at_path(
+            objc::class::ptr(bundle_class) as Id,
+            guest.to_str().unwrap(),
+        );
+        assert!(!bundle.is_null());
+
+        let path_selector = objc::sel::get("pathForResource:ofType:inDirectory:forLocalization:");
+        let url_selector =
+            objc::sel::get("URLForResource:withExtension:subdirectory:localization:");
+        let pool = objc::arc::pool_push();
+        let text = |value: &str| unsafe {
+            corefoundation::api::CFAutorelease(corefoundation::string::from_bytes(
+                value.as_bytes(),
+                false,
+            )) as Id
+        };
+        let nil = std::ptr::null_mut();
+        // SAFETY: both registered selectors have four object arguments and an object return.
+        unsafe {
+            let send: unsafe extern "C" fn(Id, Sel, Id, Id, Id, Id) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let (name, kind, directory, localization) =
+                (text("title"), text("txt"), text("Docs"), text("de"));
+            let path = darwin::call_as_darwin!(send(
+                bundle,
+                path_selector,
+                name,
+                kind,
+                directory,
+                localization
+            ));
+            assert_eq!(
+                crate::string::bytes(path),
+                spelled(&localized).unwrap().to_str().unwrap().as_bytes()
+            );
+            let url = darwin::call_as_darwin!(send(
+                bundle,
+                url_selector,
+                name,
+                kind,
+                directory,
+                localization
+            ));
+            assert!(corefoundation::url::as_url(url as _).is_some());
+            assert!(
+                darwin::call_as_darwin!(send(bundle, path_selector, name, kind, directory, nil))
+                    .is_null()
+            );
+            assert!(
+                darwin::call_as_darwin!(send(
+                    bundle,
+                    path_selector,
+                    nil,
+                    nil,
+                    directory,
+                    localization
+                ))
+                .is_null()
+            );
+
+            let subclass = corefoundation::base::register(
+                c"RosemaryLocalizedBundleOverride",
+                Some(bundle_class),
+                size_of::<OverriddenBundle>(),
+                false,
+            );
+            subclass.replace_method(
+                url_selector,
+                override_url as *const std::ffi::c_void,
+                c"@48@0:8@16@24@32@40",
+            );
+            let overridden = corefoundation::base::allocate::<OverriddenBundle>(subclass);
+            let url = corefoundation::url::new_file_url("/overridden/resource.dat", false);
+            (*overridden).url = url as Id;
+            let path =
+                darwin::call_as_darwin!(send(overridden as Id, path_selector, nil, nil, nil, nil));
+            assert_eq!(crate::string::bytes(path), b"/overridden/resource.dat");
+            objc::arc::release(overridden as Id);
+            corefoundation::api::CFRelease(url);
+        }
+        objc::arc::pool_pop(pool);
     }
 
     /// `CFBundleIconFile` is written with the extension as often as without,
@@ -2096,6 +2369,57 @@ pub(crate) mod class {
         path(unsafe { layout_of(receiver) }.and_then(|b| b.resource_in(name, kind, directory)))
     }
 
+    unsafe extern "C" fn url_for_localized_resource(
+        receiver: Id,
+        _sel: Sel,
+        name: Id,
+        kind: Id,
+        directory: Id,
+        localization: Id,
+    ) -> Id {
+        // SAFETY: the four arguments are NSStrings or nil.
+        let strings = [name, kind, directory, localization]
+            .map(|string| unsafe { crate::string::bytes(string) });
+        let [Ok(name), Ok(kind), Ok(directory), Ok(localization)] =
+            strings.each_ref().map(|bytes| std::str::from_utf8(bytes))
+        else {
+            return std::ptr::null_mut();
+        };
+        // SAFETY: the receiver is an NSBundle.
+        let Some((path, is_directory)) = unsafe { layout_of(receiver) }
+            .and_then(|bundle| bundle.localized_resource(name, kind, directory, localization))
+        else {
+            return std::ptr::null_mut();
+        };
+        objc::arc::autorelease(super::cf::file_url(&path, is_directory))
+    }
+
+    unsafe extern "C" fn path_for_localized_resource(
+        receiver: Id,
+        _sel: Sel,
+        name: Id,
+        kind: Id,
+        directory: Id,
+        localization: Id,
+    ) -> Id {
+        // SAFETY: dispatch through the URL selector so subclass overrides are
+        // honored. NSURL's path accessor returns nil when the URL is nil.
+        unsafe {
+            let resource: unsafe extern "C" fn(Id, Sel, Id, Id, Id, Id) -> Id =
+                std::mem::transmute(objc::msg::entry());
+            let path: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc::msg::entry());
+            let url = darwin::call_as_darwin!(resource(
+                receiver,
+                objc::sel::get("URLForResource:withExtension:subdirectory:localization:"),
+                name,
+                kind,
+                directory,
+                localization,
+            ));
+            darwin::call_as_darwin!(path(url, objc::sel::get("path")))
+        }
+    }
+
     /// `-infoDictionary`: the whole `Info.plist` as objects.
     ///
     /// This was refused until `crate::objectify` existed, and the reason is
@@ -2147,6 +2471,8 @@ pub(crate) mod class {
             "pathForResource:ofType:" => path_for_resource, c"@32@0:8@16@24";
             "URLForResource:withExtension:" => url_for_resource, c"@32@0:8@16@24";
             "pathForResource:ofType:inDirectory:" => path_for_resource_in_directory, c"@40@0:8@16@24@32";
+            "pathForResource:ofType:inDirectory:forLocalization:" => path_for_localized_resource, c"@48@0:8@16@24@32@40";
+            "URLForResource:withExtension:subdirectory:localization:" => url_for_localized_resource, c"@48@0:8@16@24@32@40";
             "infoDictionary" => info_dictionary, c"@16@0:8";
             "localizedInfoDictionary" => localized_info_dictionary, c"@16@0:8";
             "executableName" => executable_name, c"*16@0:8";
