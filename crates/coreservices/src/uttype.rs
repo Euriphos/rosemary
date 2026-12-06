@@ -188,8 +188,13 @@ fn intern(identifier: &str) -> Id {
 
 /// The type for `identifier`, or nil for one that is neither declared nor
 /// dynamic.
+fn is_dynamic_identifier(identifier: &str) -> bool {
+    identifier.starts_with(corefoundation::uti::DYNAMIC)
+        || crate::uti::pasteboard::parents(identifier).is_some()
+}
+
 fn lookup(identifier: &str) -> Id {
-    match is_declared(identifier) || identifier.starts_with(corefoundation::uti::DYNAMIC) {
+    match is_declared(identifier) || is_dynamic_identifier(identifier) {
         true => intern(identifier),
         false => std::ptr::null_mut(),
     }
@@ -218,11 +223,13 @@ unsafe fn text(text: Id) -> Option<String> {
 
 /// Whether `identifier` is `other` or reaches it through [`CONFORMS`].
 pub(crate) fn conforms(identifier: &str, other: &str) -> bool {
-    identifier == other
+    identifier.eq_ignore_ascii_case(other)
         || CONFORMS
             .iter()
-            .find(|(id, _)| *id == identifier)
+            .find(|(id, _)| id.eq_ignore_ascii_case(identifier))
             .is_some_and(|(_, parents)| parents.iter().any(|parent| conforms(parent, other)))
+        || crate::uti::pasteboard::parents(identifier)
+            .is_some_and(|parents| parents.iter().any(|parent| conforms(parent, other)))
 }
 
 unsafe extern "C" fn type_with_identifier(_class: Id, _sel: Sel, identifier: Id) -> Id {
@@ -300,7 +307,7 @@ unsafe extern "C" fn is_supertype_of_type(receiver: Id, sel: Sel, other: Id) -> 
 
 unsafe extern "C" fn is_dynamic(receiver: Id, _sel: Sel) -> u8 {
     // SAFETY: one of this module's types.
-    u8::from(unsafe { identifier_of(receiver) }.starts_with(corefoundation::uti::DYNAMIC))
+    u8::from(is_dynamic_identifier(&unsafe { identifier_of(receiver) }))
 }
 
 unsafe extern "C" fn is_declared_type(receiver: Id, _sel: Sel) -> u8 {
@@ -406,6 +413,42 @@ mod tests {
         assert!(conforms("public.file-url", "public.data"));
         assert!(!conforms("public.directory", "public.data"));
         assert!(!conforms("public.bundle", "com.apple.application-bundle"));
+    }
+
+    #[test]
+    fn lookup_and_conformance_recognize_a_dynamic_pasteboard_type() {
+        foundation::bootstrap();
+        let identifier = foundation::string::from_str(
+            "dyn.ah62d4rv4gu8zs3pcnzme2641rf4guzdmsv0gn64uqm10c6xenv61a3k",
+        );
+        // SAFETY: the Objective-C class methods accept live NSString/UTType objects.
+        unsafe {
+            let object = type_with_identifier(
+                std::ptr::null_mut(),
+                objc::sel::get("typeWithIdentifier:"),
+                identifier,
+            );
+            assert!(!object.is_null());
+            assert_eq!(is_dynamic(object, objc::sel::get("isDynamic")), 1);
+            assert_eq!(is_declared_type(object, objc::sel::get("isDeclared")), 0);
+            assert_eq!(
+                conforms_to_type(
+                    object,
+                    objc::sel::get("conformsToType:"),
+                    lookup("public.data")
+                ),
+                1
+            );
+            assert_eq!(
+                conforms_to_type(
+                    object,
+                    objc::sel::get("conformsToType:"),
+                    lookup("public.text")
+                ),
+                0
+            );
+            objc::arc::release(identifier);
+        }
     }
 
     #[test]

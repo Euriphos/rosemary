@@ -2,7 +2,7 @@
 
 use super::NSPBOARD_TYPE;
 
-// CoreTypes.bundle's pasteboard tags, with each declaration's preferred tag first.
+// System pasteboard declarations, with each declaration's preferred tag first.
 const DECLARATIONS: &[(&str, &[&str])] = &[
     ("public.vcard", &["Apple VCard pasteboard type"]),
     ("public.utf8-plain-text", &["NSStringPboardType"]),
@@ -39,6 +39,7 @@ const DECLARATIONS: &[(&str, &[&str])] = &[
         ],
     ),
     ("public.html", &["Apple HTML pasteboard type"]),
+    ("com.adobe.pdf", &["Apple PDF pasteboard type"]),
     (
         "public.tiff",
         &["NeXT TIFF v4.0 pasteboard type", "NSTIFFPboardType"],
@@ -138,7 +139,11 @@ fn escape(out: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 fn decode(identifier: &str) -> Option<Vec<u8>> {
-    let alphabet = identifier.strip_prefix(PREFIX)?.bytes();
+    // The dynamic prefix is identified case-insensitively; the codec version is not.
+    if !identifier.get(..4)?.eq_ignore_ascii_case("dyn.") {
+        return None;
+    }
+    let alphabet = identifier.get(4..)?.strip_prefix('a')?.bytes();
     if !matches!(alphabet.len() % 8, 0 | 2 | 4 | 5 | 7) {
         return None;
     }
@@ -177,6 +182,39 @@ fn component(input: &mut &[u8], separators: &[u8]) -> (Vec<u8>, Option<u8>) {
     (value, None)
 }
 
+struct Field {
+    key: Vec<u8>,
+    values: Vec<Vec<u8>>,
+}
+
+fn fields(identifier: &str) -> Option<Vec<Field>> {
+    let bytes = decode(identifier)?;
+    let mut remaining = bytes.as_slice();
+    let mut fields = Vec::new();
+    while !remaining.is_empty() {
+        let (key, separator) = component(&mut remaining, b"=");
+        if key.is_empty() || separator.is_none() {
+            return None;
+        }
+        let mut values = Vec::new();
+        loop {
+            let (value, separator) = component(&mut remaining, b",:");
+            if !value.is_empty() {
+                values.push(value);
+            }
+            if separator != Some(b',') {
+                break;
+            }
+        }
+        fields.push(Field { key, values });
+    }
+    Some(fields)
+}
+
+fn is_pasteboard(key: &[u8]) -> bool {
+    key == PASTEBOARD_KEY || key == NSPBOARD_TYPE.as_bytes()
+}
+
 pub(super) fn preferred_tag(identifier: &str) -> Option<String> {
     if let Some((_, tags)) = DECLARATIONS
         .iter()
@@ -184,22 +222,36 @@ pub(super) fn preferred_tag(identifier: &str) -> Option<String> {
     {
         return tags.first().map(|tag| (*tag).into());
     }
-    let bytes = decode(identifier)?;
-    let mut fields = bytes.as_slice();
-    while !fields.is_empty() {
-        let (key, separator) = component(&mut fields, b"=");
-        if separator.is_none() {
-            return None;
-        }
-        loop {
-            let (value, separator) = component(&mut fields, b",:");
-            if (key == PASTEBOARD_KEY || key == NSPBOARD_TYPE.as_bytes()) && !value.is_empty() {
-                return String::from_utf8(value).ok();
-            }
-            if separator != Some(b',') {
-                break;
-            }
-        }
+    let field = fields(identifier)?
+        .into_iter()
+        .find(|field| is_pasteboard(&field.key))?;
+    String::from_utf8(field.values.into_iter().next()?).ok()
+}
+
+/// The explicitly encoded parents of a dynamic pasteboard type. A parentless
+/// type has no implicit `public.data` or `public.item` ancestor.
+pub(crate) fn parents(identifier: &str) -> Option<Vec<String>> {
+    let fields = fields(identifier)?;
+    if !fields.iter().any(|field| is_pasteboard(&field.key)) {
+        return None;
     }
-    None
+    let expand = |value: Vec<u8>| {
+        let value = String::from_utf8(value).ok()?;
+        if value.len() <= 2
+            && let Some(term) = usize::from_str_radix(&value, 16)
+                .ok()
+                .and_then(|i| TERMS.get(i))
+        {
+            return Some((*term).into());
+        }
+        Some(value)
+    };
+    Some(
+        fields
+            .into_iter()
+            .filter(|field| field.key == b"?0" || field.key == b"?UTTypeConformsTo")
+            .flat_map(|field| field.values)
+            .filter_map(expand)
+            .collect(),
+    )
 }
