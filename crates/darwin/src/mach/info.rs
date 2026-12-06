@@ -9,6 +9,7 @@ const TASK_ABSOLUTETIME_INFO: i32 = 1;
 const TASK_EVENTS_INFO: i32 = 2;
 const TASK_THREAD_TIMES_INFO: i32 = 3;
 const TASK_BASIC_INFO_64: i32 = 5;
+const TASK_AUDIT_TOKEN: i32 = 15;
 const MACH_TASK_BASIC_INFO: i32 = 20;
 const TASK_POWER_INFO: i32 = 21;
 const TASK_VM_INFO: i32 = 22;
@@ -280,6 +281,20 @@ pub unsafe extern "C" fn task_info(
 ) -> i32 {
     if out.is_null() || count.is_null() {
         return KERN_INVALID_ARGUMENT;
+    }
+    if flavor == TASK_AUDIT_TOKEN {
+        let token = match space::target(task) {
+            Ok(space::Target::Local) => crate::audit::current_token(),
+            Ok(space::Target::Remote { pid, image }) => crate::process::describe(pid)
+                .filter(|process| process.image == image)
+                .and_then(|process| crate::audit::token_for_process(&process)),
+            Err(_) => return KERN_INVALID_ARGUMENT,
+        };
+        let Some(token) = token else {
+            return KERN_FAILURE;
+        };
+        // SAFETY: the caller's output is checked against the native eight-word count.
+        return unsafe { publish(token, out, count) };
     }
     // A name that is not a task, or a task that has gone: answering about the
     // wrong task with a straight face is the failure this crate refuses
