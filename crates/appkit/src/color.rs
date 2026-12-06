@@ -96,13 +96,21 @@ fn singleton(name: &str, red: f64, green: f64, blue: f64, alpha: f64) -> Id {
     color
 }
 
-/// The remaining named component colours, as `(selector, r, g, b, a)`.
-/// These include device colours and semantic approximations. The Apple-measured
-/// named catalog roles are separate in `SYSTEM_COLORS`.
+/// The component colours for AppKit's built-in chrome and non-catalog
+/// factories. Keep this palette for the existing renderer's compositing:
+/// verified public System catalog getters use `SYSTEM_COLORS` instead.
 static NAMED: &[(&str, f64, f64, f64, f64)] = &[
+    ("textColor", 0.0, 0.0, 0.0, 1.0),
     ("labelColor", 0.0, 0.0, 0.0, 1.0),
+    ("windowBackgroundColor", 0.93, 0.93, 0.93, 1.0),
     ("controlColor", 0.93, 0.93, 0.93, 1.0),
+    ("controlTextColor", 0.0, 0.0, 0.0, 1.0),
+    ("controlBackgroundColor", 1.0, 1.0, 1.0, 1.0),
     ("textBackgroundColor", 1.0, 1.0, 1.0, 1.0),
+    ("selectedTextColor", 0.0, 0.0, 0.0, 1.0),
+    ("windowFrameTextColor", 0.0, 0.0, 0.0, 1.0),
+    ("windowFrameColor", 0.667, 0.667, 0.667, 1.0),
+    ("disabledControlTextColor", 0.53, 0.53, 0.53, 1.0),
     // The selection and header colours a widget toolkit builds a palette out of.
     // Qt asks for all of these while its Cocoa plugin is still loading, and one
     // it cannot get is not a wrong shade - it is an unrecognised selector and a
@@ -110,10 +118,14 @@ static NAMED: &[(&str, f64, f64, f64, f64)] = &[
     // is the default and the only one this runtime has: there is no
     // `NSColorAppearance` here to read another from.
     ("headerTextColor", 0.0, 0.0, 0.0, 1.0),
+    ("headerColor", 0.93, 0.93, 0.93, 1.0),
     ("selectedControlColor", 0.70, 0.84, 1.0, 1.0),
     ("selectedControlTextColor", 0.0, 0.0, 0.0, 1.0),
+    ("selectedTextBackgroundColor", 0.70, 0.84, 1.0, 1.0),
+    ("alternateSelectedControlColor", 0.0, 0.39, 0.88, 1.0),
     ("alternateSelectedControlTextColor", 1.0, 1.0, 1.0, 1.0),
     ("selectedContentBackgroundColor", 0.0, 0.39, 0.88, 1.0),
+    ("selectedMenuItemTextColor", 1.0, 1.0, 1.0, 1.0),
     // "Unemphasized" is the selection in a view that is not the first responder:
     // grey rather than accented, with the ordinary text colour on top.
     (
@@ -131,8 +143,16 @@ static NAMED: &[(&str, f64, f64, f64, f64)] = &[
         1.0,
     ),
     ("unemphasizedSelectedTextColor", 0.0, 0.0, 0.0, 1.0),
+    // The focus ring is drawn over what it surrounds, so its alpha is part of
+    // the colour rather than something the caller applies.
+    ("keyboardFocusIndicatorColor", 0.0, 0.37, 0.89, 0.25),
     ("linkColor", 0.0, 0.41, 0.85, 1.0),
+    ("shadowColor", 0.0, 0.0, 0.0, 1.0),
+    ("highlightColor", 1.0, 1.0, 1.0, 1.0),
     ("gridColor", 0.90, 0.90, 0.90, 1.0),
+    ("controlHighlightColor", 0.84, 0.84, 0.84, 1.0),
+    ("secondarySelectedControlColor", 0.83, 0.83, 0.83, 1.0),
+    ("scrollBarColor", 0.67, 0.67, 0.67, 1.0),
     // The label tiers and the separator differ from `labelColor` only in alpha,
     // which is how AppKit defines them.
     ("secondaryLabelColor", 0.0, 0.0, 0.0, 0.5),
@@ -155,6 +175,7 @@ static NAMED: &[(&str, f64, f64, f64, f64)] = &[
     ("systemIndigoColor", 0.35, 0.34, 0.84, 1.0),
     ("systemBrownColor", 0.64, 0.52, 0.37, 1.0),
     ("systemGrayColor", 0.56, 0.56, 0.58, 1.0),
+    ("controlAccentColor", 0.0, 0.39, 0.88, 1.0),
     ("blackColor", 0.0, 0.0, 0.0, 1.0),
     ("whiteColor", 1.0, 1.0, 1.0, 1.0),
     ("clearColor", 0.0, 0.0, 0.0, 0.0),
@@ -196,7 +217,11 @@ unsafe extern "C" fn named(_class: Id, sel: Sel) -> Id {
 /// for one that looks the same in both.
 fn dark_variant(name: &str) -> Option<(f64, f64)> {
     match name {
-        "labelColor"
+        "textColor"
+        | "labelColor"
+        | "controlTextColor"
+        | "selectedTextColor"
+        | "windowFrameTextColor"
         | "headerTextColor"
         | "selectedControlTextColor"
         | "unemphasizedSelectedTextColor" => Some((1.0, 1.0)),
@@ -205,8 +230,8 @@ fn dark_variant(name: &str) -> Option<(f64, f64)> {
         "quaternaryLabelColor" => Some((1.0, 0.1)),
         "placeholderTextColor" => Some((1.0, 0.25)),
         "separatorColor" => Some((1.0, 0.1)),
-        "controlColor" => Some((0.18, 1.0)),
-        "textBackgroundColor" => Some((0.12, 1.0)),
+        "windowBackgroundColor" | "controlColor" | "headerColor" => Some((0.18, 1.0)),
+        "controlBackgroundColor" | "textBackgroundColor" => Some((0.12, 1.0)),
         "unemphasizedSelectedContentBackgroundColor"
         | "unemphasizedSelectedTextBackgroundColor" => Some((0.30, 1.0)),
         "gridColor" => Some((0.30, 1.0)),
@@ -216,16 +241,13 @@ fn dark_variant(name: &str) -> Option<(f64, f64)> {
     }
 }
 
-/// The straight RGBA of the named system colour `name` in the current
+/// The built-in chrome palette's straight RGBA for `name` in the current
 /// appearance, without making a colour object.
 pub(crate) fn named_components(name: &str) -> Option<(f64, f64, f64, f64)> {
     components_in(name, crate::appearance::is_dark())
 }
 
 fn components_in(name: &str, dark: bool) -> Option<(f64, f64, f64, f64)> {
-    if let Some((_, definition)) = system_color_entry(name) {
-        return Some(definition.components(dark));
-    }
     if let Some((gray, alpha)) = dark_variant(name).filter(|_| dark) {
         return Some((gray, gray, gray, alpha));
     }
@@ -240,15 +262,13 @@ pub(crate) fn rgba(red: f64, green: f64, blue: f64, alpha: f64) -> Id {
     make(red, green, blue, alpha)
 }
 
-/// The named system colour `name`, such as `labelColor`, or `None` for one this
-/// runtime does not define.
+/// A component color from the built-in chrome palette, or `None` for one
+/// it does not define.
 pub(crate) fn named_color(name: &str) -> Option<Id> {
-    system_color(name).or_else(|| {
-        NAMED
-            .iter()
-            .find(|(n, ..)| *n == name)
-            .map(|_| unsafe { named(std::ptr::null_mut(), objc::sel::get(name)) })
-    })
+    NAMED
+        .iter()
+        .find(|(n, ..)| *n == name)
+        .map(|_| unsafe { named(std::ptr::null_mut(), objc::sel::get(name)) })
 }
 
 const SYSTEM_CATALOG: &str = "System";
@@ -417,7 +437,7 @@ unsafe extern "C" fn color_with_catalog(_class: Id, _sel: Sel, catalog: Id, name
     let name = unsafe { foundation::string::bytes(name) };
     std::str::from_utf8(&name)
         .ok()
-        .and_then(named_color)
+        .and_then(|name| system_color(name).or_else(|| named_color(name)))
         .unwrap_or_default()
 }
 
@@ -834,7 +854,9 @@ pub(crate) fn install() {
     let class = objc::class::lookup(c"NSColor").expect("declared before its methods");
     let meta = class.metaclass();
     for (name, ..) in NAMED {
-        meta.replace_method(objc::sel::get(name), named as *const c_void, c"@16@0:8");
+        if system_color_entry(name).is_none() {
+            meta.replace_method(objc::sel::get(name), named as *const c_void, c"@16@0:8");
+        }
     }
     class_methods!(class, {
         "currentControlTint" => current_control_tint, c"Q16@0:8";
@@ -1065,6 +1087,22 @@ mod tests {
             set(appearance, set_appearance, std::ptr::null_mut());
         }
         objc::arc::pool_pop(pool);
+    }
+
+    #[test]
+    fn chrome_and_public_catalog_window_background_keep_separate_contracts() {
+        crate::bootstrap();
+        crate::appearance::use_aqua_on_this_thread();
+        assert_eq!(
+            named_components("windowBackgroundColor"),
+            Some((0.93, 0.93, 0.93, 1.0))
+        );
+        let public = system_color("windowBackgroundColor").unwrap();
+        let channel = 236.0 / 255.0;
+        assert_eq!(
+            unsafe { components(public) },
+            (channel, channel, channel, 1.0)
+        );
     }
 
     /// Every named colour answers, and answers with its own components - which
