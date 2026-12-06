@@ -1,0 +1,48 @@
+name: Native Apple lookup during an ordinary dylib destructor
+on:
+  push:
+    branches:
+      - qa/macos-closing-visibility-20261206
+    paths:
+      - .github/workflows/macos-closing-visibility-apple.yml
+      - .github/qa/closing-visibility-apple/**
+permissions:
+  contents: read
+jobs:
+  apple-oracle:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Observe native Apple lookup and enumeration during final dlclose
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/closing-visibility-apple"
+          mkdir -p "$out/bin"
+          {
+            git rev-parse HEAD
+            uname -m
+            sw_vers
+            clang --version
+            printf 'runner=%s os=%s arch=%s image=%s version=%s\n' "$RUNNER_NAME" "$RUNNER_OS" "$RUNNER_ARCH" "${ImageOS:-}" "${ImageVersion:-}"
+            printf 'workflow_run=%s attempt=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          } | tee "$out/host.txt"
+          test "$(uname -m)" = x86_64
+          src=.github/qa/closing-visibility-apple
+          clang -arch x86_64 -Wall -Wextra -Werror -dynamiclib "$src/leaf.c" -install_name @loader_path/libClosingLeaf947926.dylib -o "$out/bin/libClosingLeaf947926.dylib"
+          clang -arch x86_64 -Wall -Wextra -Werror -dynamiclib "$src/parent.c" "$out/bin/libClosingLeaf947926.dylib" -install_name @loader_path/libClosingParent947926.dylib -o "$out/bin/libClosingParent947926.dylib"
+          clang -arch x86_64 -Wall -Wextra -Werror "$src/probe.c" -o "$out/bin/probe"
+          {
+            otool -L "$out/bin/libClosingParent947926.dylib"
+            "$out/bin/probe" "$out/bin/libClosingParent947926.dylib" "$out/bin/libClosingLeaf947926.dylib"
+          } 2>&1 | tee "$out/native.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: macos-closing-visibility-apple
+          path: ${{ runner.temp }}/closing-visibility-apple
+          if-no-files-found: error
+          retention-days: 7
