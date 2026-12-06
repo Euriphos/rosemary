@@ -171,7 +171,12 @@ pub unsafe extern "C" fn mach_error(prefix: *const c_char, code: i32) {
 pub fn send_failure(errno: i32) -> i32 {
     match errno {
         libc::ECONNREFUSED | libc::ENOENT | libc::EPIPE | libc::ENOTCONN => MACH_SEND_INVALID_DEST,
-        libc::EAGAIN | libc::ENOBUFS | libc::ENOMEM => MACH_SEND_NO_BUFFER,
+        libc::EAGAIN
+        | libc::ENOBUFS
+        | libc::ENOMEM
+        | libc::EMFILE
+        | libc::ENFILE
+        | libc::ETOOMANYREFS => MACH_SEND_NO_BUFFER,
         libc::ETIMEDOUT => MACH_SEND_TIMED_OUT,
         libc::EMSGSIZE => MACH_SEND_TOO_LARGE,
         _ => MACH_SEND_INVALID_DEST,

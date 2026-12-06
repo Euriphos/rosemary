@@ -3283,6 +3283,10 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // written through pointers the guest owns.
     sig!("mach_port_extract_right", I32, U32, U32, U32, P, P),
     sig!("mach_port_insert_right", I32, U32, U32, U32, U32),
+    sig!("mach_port_construct", I32, U32, P, U64, P),
+    sig!("mach_port_destruct", I32, U32, U32, I32, U64),
+    sig!("mach_port_get_context", I32, U32, U32, P),
+    sig!("mach_port_set_context", I32, U32, U32, U64),
     sig!("mach_port_mod_refs", I32, U32, U32, U32, I32),
     sig!("mach_port_type", I32, U32, U32, P),
     //
@@ -4446,6 +4450,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("mach_port_get_refs", I32, U32, U32, U32, P),
     sig!("mach_port_move_member", I32, U32, U32, U32),
     sig!("mach_port_set_attributes", I32, U32, U32, I32, P, U32),
+    sig!("mach_port_get_attributes", I32, U32, U32, I32, P, P),
     sig!("task_get_special_port", I32, U32, I32, P),
     sig!("task_set_special_port", I32, U32, I32, U32),
     sig!("semaphore_signal_thread", I32, U32, U32),
