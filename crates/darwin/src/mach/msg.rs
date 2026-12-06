@@ -619,8 +619,8 @@ pub fn deliver_no_senders(destination: wire::Address, count: u32) {
     // Only a local receive right can attest that the runtime generated this
     // notification. A remote recipient gets the same notification body but
     // cannot establish kernel identity through this transport.
-    let _ = match space::receiver_at(destination) {
-        Some(port) => port.send_local_notification(bytes),
+    let _ = match space::local_destination_provenance(destination) {
+        Some(provenance) => provenance.send_notification(destination, bytes),
         None => wire::send_with_options(destination, &bytes, &[], Some(0), true),
     };
 }
@@ -1021,11 +1021,7 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>) -> i32 {
         }
     }
     let local_destination = (!local_rights.is_empty())
-        .then(|| {
-            wire::in_transit_provenance(destination).or_else(|| {
-                space::receiver_at(destination).and_then(|port| port.local_provenance())
-            })
-        })
+        .then(|| space::local_destination_provenance(destination))
         .flatten()
         .filter(|_| {
             let mut nonce = [0u8; 16];
