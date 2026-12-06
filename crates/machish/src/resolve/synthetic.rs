@@ -22,6 +22,7 @@ pub struct SyntheticDylib {
     install_name: String,
     aliases: Vec<String>,
     reexports: Vec<String>,
+    preferred_reexports: Vec<(String, String, String)>,
     flat: bool,
     symbols: BTreeMap<String, Resolved>,
 }
@@ -33,6 +34,7 @@ impl SyntheticDylib {
             install_name: install_name.to_string(),
             aliases: Vec::new(),
             reexports: Vec::new(),
+            preferred_reexports: Vec::new(),
             flat: false,
             symbols: BTreeMap::new(),
         }
@@ -53,6 +55,20 @@ impl SyntheticDylib {
     /// looked for there. See [`SymbolProvider::reexports`].
     pub fn reexport(&mut self, install_name: &str) -> &mut Self {
         self.reexports.push(install_name.to_string());
+        self
+    }
+
+    /// Let an optional re-export precede this stand-in's own fallback for
+    /// `symbol` from one specific umbrella name. Ordinary re-exports and
+    /// other aliases retain the normal own-definitions-first rule.
+    pub fn prefer_reexport(&mut self, umbrella: &str, symbol: &str, target: &str) -> &mut Self {
+        assert!(self.stands_for(umbrella));
+        assert!(self.reexports.iter().any(|name| name == target));
+        self.preferred_reexports.push((
+            umbrella.to_string(),
+            symbol.to_string(),
+            target.to_string(),
+        ));
         self
     }
 
@@ -119,6 +135,14 @@ impl SymbolProvider for SyntheticDylib {
             true => self.reexports.clone(),
             false => Vec::new(),
         }
+    }
+
+    fn preferred_reexport(&self, install_name: &str, symbol: &str) -> Option<&str> {
+        self.preferred_reexports
+            .iter()
+            .find_map(|(umbrella, name, target)| {
+                (umbrella == install_name && name == symbol).then_some(target.as_str())
+            })
     }
 
     fn resolve(&self, sym: &SymbolRef<'_>) -> Option<Resolved> {
@@ -227,6 +251,34 @@ mod tests {
         assert_eq!(found("_copyfile"), Some(0x2222));
         assert_eq!(found("_missing"), None);
         assert!(umbrella.reexports("/usr/lib/libobjc.A.dylib").is_empty());
+    }
+
+    #[test]
+    fn only_declared_fallback_symbols_prefer_the_real_reexport() {
+        let mut umbrella = SyntheticDylib::new("umbrella");
+        umbrella
+            .alias("other-alias")
+            .reexport("backing")
+            .define_fn("_selected", 0x1111 as *const ())
+            .define_fn("_ordinary", 0x2222 as *const ())
+            .prefer_reexport("umbrella", "_selected", "backing");
+        let mut backing = SyntheticDylib::new("backing");
+        backing
+            .define_fn("_selected", 0x3333 as *const ())
+            .define_fn("_ordinary", 0x4444 as *const ());
+        let providers: [&dyn SymbolProvider; 2] = [&umbrella, &backing];
+        let found = |name, library| resolve_in(&providers, &sym(name, library)).map(|r| r.addr);
+        let system = LibraryRef::InstallName("umbrella");
+        assert_eq!(found("_selected", system), Some(0x3333));
+        assert_eq!(found("_ordinary", system), Some(0x2222));
+        assert_eq!(
+            found("_selected", LibraryRef::InstallName("other-alias")),
+            Some(0x1111)
+        );
+        assert_eq!(
+            resolve_in(&[&umbrella], &sym("_selected", system)).map(|r| r.addr),
+            Some(0x1111)
+        );
     }
 
     /// A re-export is the image it names: a flat provider ahead of that image

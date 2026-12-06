@@ -496,6 +496,40 @@ fn object_and_block(
     Ok(())
 }
 
+/// `uint32_t notify_register_dispatch(const char *name, int *out_token,
+/// dispatch_queue_t queue, notify_handler_t handler)` where `handler` is
+/// `void (^)(int token)`.
+fn notify_register_dispatch(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    use crate::abi::ArgType as T;
+    use crate::abi::aggregate::Shape;
+
+    let block = ctx.rcx;
+    if block != 0 {
+        substitute_block(symbol, block, mem, callbacks)?;
+        let at = block.wrapping_add(INVOKE_OFFSET);
+        let invoke = read_u64(symbol, mem, at)?;
+        let signature = crate::thunk::ThunkSignature::new(
+            vec![Shape::Scalar(T::Pointer), Shape::Scalar(T::SignedWord)],
+            None,
+        )
+        .expect("notify_handler_t has a scalar ABI");
+        let host = callbacks.substitute_typed(symbol, callbacks.unsubstitute(invoke), signature)?;
+        if host != invoke {
+            mem.write(at, &host.to_le_bytes())
+                .map_err(|_| bad_pointer(symbol, at))?;
+        }
+    }
+    let host: unsafe extern "C" fn(u64, u64, u64, u64) -> u32 =
+        unsafe { std::mem::transmute(host_or_refuse(symbol)?) };
+    ctx.rax = unsafe { host(ctx.rdi, ctx.rsi, ctx.rdx, block) } as u64;
+    Ok(())
+}
+
 /// `bool xpc_dictionary_apply(xpc_object_t, applier)` and `xpc_array_apply`:
 /// an object and a block run before the call returns, whose answer is the
 /// call's.
@@ -616,6 +650,9 @@ pub fn shim_for(name: &str) -> Option<Shim> {
         "xpc_array_apply" => Some(bind!(callback "xpc_array_apply" => object_and_applier)),
         "qsort_b" => Some(bind!(callback "qsort_b" => qsort_b)),
         "mergesort_b" => Some(bind!(callback "mergesort_b" => mergesort_b)),
+        "notify_register_dispatch" => {
+            Some(bind!(callback "notify_register_dispatch" => notify_register_dispatch))
+        }
         "dyld_get_image_versions" => {
             Some(bind!(callback "dyld_get_image_versions" => dyld_get_image_versions))
         }
