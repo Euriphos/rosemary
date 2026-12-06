@@ -285,6 +285,8 @@ exports::exports! {
         "CGColorSpaceRelease" => graphics::CGColorSpaceRelease,
         "CGColorSpaceGetName" => graphics::CGColorSpaceGetName,
         "CGColorSpaceCopyName" => graphics::CGColorSpaceCopyName,
+        "CGColorSpaceCopyICCData" => graphics::CGColorSpaceCopyICCData,
+        "CGColorSpaceCopyICCProfile" => graphics::CGColorSpaceCopyICCProfile,
         "CGColorSpaceCopyPropertyList" => graphics::CGColorSpaceCopyPropertyList,
         "CGDataProviderCreateWithCFData" => graphics::CGDataProviderCreateWithCFData,
         "CGDataProviderCreateWithData" => graphics::CGDataProviderCreateWithData,
