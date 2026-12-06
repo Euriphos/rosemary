@@ -227,19 +227,24 @@ impl Reference {
                 || self.claims != 0
                 || self.complete
                 || self.queue_parts != 0
-                || self.offset != 0
-                || self.size != 0
                 || self.protection != 0
             {
                 return Err(MACH_RCV_BODY_ERROR);
             }
             let index = usize::try_from(self.fd_index).map_err(|_| MACH_RCV_BODY_ERROR)?;
             let fd = message.take_fd(index).ok_or(MACH_RCV_BODY_ERROR)?;
-            let fileport = super::fileport::adopt(
-                self.address,
-                unsafe { OwnedFd::from_raw_fd(fd) },
-                self.memory_flags,
-            )?;
+            // The nonce in offset/size is only a local receipt correlation
+            // value. Equality is proven by a live local capability, not wire metadata.
+            let carried = unsafe { OwnedFd::from_raw_fd(fd) };
+            let fileport = if let Some(local) = message.take_local_fileport(index) {
+                if local.identity != self.address || local.wire_flags() != self.memory_flags {
+                    return Err(MACH_RCV_BODY_ERROR);
+                }
+                drop(carried);
+                local
+            } else {
+                super::fileport::adopt(self.address, carried, self.memory_flags)?
+            };
             return space::insert_fileport(fileport);
         }
         Ok(match self.kind {
@@ -646,7 +651,7 @@ fn attach(
     held: Option<&Pending>,
     fds: &mut Vec<std::ffi::c_int>,
     claims: &mut Vec<std::os::fd::OwnedFd>,
-) -> Result<(), i32> {
+) {
     use std::os::fd::AsRawFd;
     match reference.kind {
         refkind::MEMORY => {
@@ -668,9 +673,10 @@ fn attach(
                 fds.push(fileport.fd());
                 #[cfg(target_os = "macos")]
                 {
-                    let fd = fileport.materialize().map_err(|_| MACH_SEND_NO_BUFFER)?;
-                    fds.push(fd.as_raw_fd());
-                    claims.push(fd);
+                    // Materialize after all copy-in validation so a resource
+                    // failure can return the entire message to its sender.
+                    let _ = fileport;
+                    fds.push(-1);
                 }
             }
         }
@@ -693,7 +699,6 @@ fn attach(
         }
         _ => {}
     }
-    Ok(())
 }
 
 /// Place carried sender claims directly after their receive right's required
@@ -868,11 +873,8 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>, descriptor_li
     let mut claims = Vec::new();
     let mut reply = match export(local_name, local_disposition) {
         Ok((mut reference, held)) => {
-            let attached = attach(&mut reference, held.as_ref(), &mut fds, &mut claims);
+            attach(&mut reference, held.as_ref(), &mut fds, &mut claims);
             pending.extend(held);
-            if let Err(code) = attached {
-                return failure(pending, code);
-            }
             reference
         }
         Err(code) => return failure(pending, code),
@@ -903,12 +905,8 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>, descriptor_li
                     let disposition = bytes[at + DESCRIPTOR_DISPOSITION_AT] as u32;
                     match export(name, disposition) {
                         Ok((mut reference, held)) => {
-                            let attached =
-                                attach(&mut reference, held.as_ref(), &mut fds, &mut claims);
+                            attach(&mut reference, held.as_ref(), &mut fds, &mut claims);
                             pending.extend(held);
-                            if let Err(code) = attached {
-                                return failure(pending, code);
-                            }
                             descriptors.push(reference);
                         }
                         Err(code) => return failure(pending, code),
@@ -964,11 +962,8 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>, descriptor_li
                             }),
                         )
                     };
-                    let attached = attach(&mut reference, held.as_ref(), &mut fds, &mut claims);
+                    attach(&mut reference, held.as_ref(), &mut fds, &mut claims);
                     pending.extend(held);
-                    if let Err(code) = attached {
-                        return failure(pending, code);
-                    }
                     descriptors.push(reference);
                     payload_at += OOL_DESCRIPTOR;
                 }
@@ -1006,12 +1001,8 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>, descriptor_li
                     for name in names.chunks_exact(size_of::<Name>()) {
                         match export(word(name, 0), disposition) {
                             Ok((mut reference, held)) => {
-                                let attached =
-                                    attach(&mut reference, held.as_ref(), &mut fds, &mut claims);
+                                attach(&mut reference, held.as_ref(), &mut fds, &mut claims);
                                 pending.extend(held);
-                                if let Err(code) = attached {
-                                    return failure(pending, code);
-                                }
                                 array_rights.push(reference);
                             }
                             Err(code) => return failure(pending, code),
@@ -1054,6 +1045,26 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>, descriptor_li
         }
         return status;
     };
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut fileports = pending.iter().filter_map(|held| match held {
+            Pending::Fileport { fileport, .. } => Some(fileport),
+            _ => None,
+        });
+        for slot in fds.iter_mut().filter(|fd| **fd == -1) {
+            let fileport = fileports.next().expect("fileport transport slot");
+            let Ok(fd) = fileport.materialize() else {
+                let mut status = MACH_SEND_NO_BUFFER;
+                for held in pending {
+                    status |= held.return_to_sender(msg, &bytes);
+                }
+                return status;
+            };
+            *slot = fd.as_raw_fd();
+            claims.push(fd);
+        }
+    }
     let mut fds = attach_receive_claims(
         fds,
         std::iter::once(&mut reply)
@@ -1082,28 +1093,39 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>, descriptor_li
         None
     };
 
-    // Only the exact queued local packet owns carried receive-side state.
-    // Include empty rights too: they can receive a local move while in transit.
-    // The unused RECEIVE words are only an unpredictable correlation value,
-    // never authority, and are not needed for a remote destination.
+    // Only the exact queued local packet owns carried receive-side state or
+    // the identity of a fileport capability. Fileports are attached in copy-in
+    // order; fd indices recover that order across inline and OOL port arrays.
     let mut local_rights = Vec::new();
+    let mut fileport_indices = Vec::new();
     for reference in std::iter::once(&reply)
         .chain(&descriptors)
         .chain(&array_rights)
     {
-        if reference.kind != refkind::RECEIVE {
-            continue;
-        }
-        if let Some(state) = pending.iter().find_map(|held| match held {
-            Pending::Receive {
-                transfer, address, ..
-            } if *address == reference.address => Some(std::sync::Arc::clone(&transfer.state)),
-            _ => None,
-        }) {
-            local_rights.push((reference.fd_index as usize, state));
+        match reference.kind {
+            refkind::FILEPORT => fileport_indices.push(reference.fd_index as usize),
+            refkind::RECEIVE => {
+                if let Some(state) = pending.iter().find_map(|held| match held {
+                    Pending::Receive {
+                        transfer, address, ..
+                    } if *address == reference.address => Some(Arc::clone(&transfer.state)),
+                    _ => None,
+                }) {
+                    local_rights.push((reference.fd_index as usize, state));
+                }
+            }
+            _ => {}
         }
     }
-    let local_destination = (!local_rights.is_empty())
+    fileport_indices.sort_unstable();
+    let local_fileports: wire::LocalFileports = fileport_indices
+        .into_iter()
+        .zip(pending.iter().filter_map(|held| match held {
+            Pending::Fileport { fileport, .. } => Some(Arc::clone(fileport)),
+            _ => None,
+        }))
+        .collect();
+    let local_destination = (!local_rights.is_empty() || !local_fileports.is_empty())
         .then(|| space::local_destination_provenance(destination))
         .flatten()
         .filter(|_| {
@@ -1114,11 +1136,8 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>, descriptor_li
             let marker = std::iter::once(&mut reply)
                 .chain(&mut descriptors)
                 .chain(&mut array_rights)
-                .find(|reference| {
-                    reference.kind == refkind::RECEIVE
-                        && reference.fd_index as usize == local_rights[0].0
-                })
-                .expect("registered receive descriptor");
+                .find(|reference| matches!(reference.kind, refkind::RECEIVE | refkind::FILEPORT))
+                .expect("registered receive or fileport descriptor");
             marker.offset = u64::from_le_bytes(nonce[..8].try_into().unwrap());
             marker.size = u64::from_le_bytes(nonce[8..].try_into().unwrap());
             true
@@ -1135,8 +1154,9 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>, descriptor_li
     if let Some(snapshot) = snapshot {
         snapshot.append(&mut wire_bytes);
     }
-    let local_destination = local_destination
-        .filter(|port| port.register_local_receive_rights(destination, &wire_bytes, local_rights));
+    let local_destination = local_destination.filter(|port| {
+        port.register_local_rights(destination, &wire_bytes, local_rights, local_fileports)
+    });
 
     let sent = wire::send_with_options(destination, &wire_bytes, &fds, timeout, once);
     match sent {
@@ -2110,6 +2130,61 @@ mod tests {
             )
         };
         name
+    }
+
+    #[test]
+    fn repeated_local_fileport_delivery_coalesces_and_keeps_the_description_alive() {
+        use std::os::fd::AsRawFd;
+        #[cfg(target_os = "macos")]
+        let source = starnix::memory::object(4096).unwrap();
+        #[cfg(not(target_os = "macos"))]
+        let (source, _writer) = std::io::pipe().unwrap();
+        let mut original = MACH_PORT_NULL;
+        assert_eq!(
+            unsafe { super::super::fileport::fileport_makeport(source.as_raw_fd(), &mut original) },
+            0
+        );
+        let destination = allocate_receive();
+        let mut body = 1u32.to_le_bytes().to_vec();
+        body.extend_from_slice(&original.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&[0, 0, COPY_SEND as u8, DESCRIPTOR_PORT]);
+        for _ in 0..2 {
+            let mut sent = message(BITS_COMPLEX, destination, MACH_PORT_NULL, 123, &body);
+            assert_eq!(
+                unsafe { mach_msg_send(sent.as_mut_ptr().cast()) },
+                MACH_MSG_SUCCESS
+            );
+        }
+        // Close the originating name and source descriptor, so only queued
+        // copies retain the fileport. Both receive deliveries must coalesce.
+        assert_eq!(
+            space::mach_port_deallocate(space::TASK_SELF, original),
+            KERN_SUCCESS
+        );
+        drop(source);
+        let first = take(destination, 1000).expect("first fileport");
+        let second = take(destination, 1000).expect("second fileport");
+        let name = word(&first, HEADER + BODY);
+        assert_eq!(name, word(&second, HEADER + BODY));
+        let mut refs = 0;
+        assert_eq!(
+            unsafe {
+                space::mach_port_get_refs(space::TASK_SELF, name, space::RIGHT_SEND, &mut refs)
+            },
+            KERN_SUCCESS
+        );
+        assert_eq!(refs, 2);
+        let fd = super::super::fileport::fileport_makefd(name);
+        assert!(fd >= 0);
+        unsafe { libc::close(fd) };
+        for _ in 0..2 {
+            assert_eq!(
+                space::mach_port_deallocate(space::TASK_SELF, name),
+                KERN_SUCCESS
+            );
+        }
+        space::destroy(destination);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
