@@ -505,10 +505,7 @@ impl Layout {
         directory: &str,
         localization: &str,
     ) -> Option<(PathBuf, bool)> {
-        if (name.is_empty() && extension.is_empty())
-            || extension.contains('/')
-            || localization.contains('/')
-        {
+        if extension.contains('/') || localization.contains('/') {
             return None;
         }
         let name = Path::new(name.trim_start_matches('/'));
@@ -525,6 +522,9 @@ impl Layout {
             }
         }
         let extension = extension.strip_prefix('.').unwrap_or(extension);
+        if name.as_os_str().is_empty() && extension.is_empty() {
+            return None;
+        }
         let leaf = if name.as_os_str().is_empty() {
             None
         } else {
@@ -1584,6 +1584,26 @@ mod tests {
                 Some("de.lproj/TypeOnly/single.dat"),
             ),
             ("", "", "Docs", "de", None),
+            ("", ".", "Docs", "de", None),
+            ("/", "", "Docs", "de", None),
+            ("Title", "txt", "Docs", "de", None),
+            ("title", "TXT", "Docs", "de", None),
+            (
+                "title",
+                "txt",
+                "dOcS",
+                "de",
+                Some("de.lproj/dOcS/title.txt"),
+            ),
+            (
+                "title",
+                "txt",
+                "Docs/nested/..",
+                "de",
+                Some("de.lproj/Docs/nested/../title.txt"),
+            ),
+            ("title", "txt", "../Docs", "de", None),
+            ("title.", "", "Docs", "de", None),
         ] {
             assert_eq!(
                 layout.localized_resource(name, kind, directory, language),
@@ -1603,11 +1623,21 @@ mod tests {
             isa: *const objc::class::Class,
             layout: *const Layout,
             url: Id,
+            args: [Id; 4],
         }
 
-        unsafe extern "C" fn override_url(receiver: Id, _: Sel, _: Id, _: Id, _: Id, _: Id) -> Id {
+        unsafe extern "C" fn override_url(
+            receiver: Id,
+            _: Sel,
+            name: Id,
+            kind: Id,
+            directory: Id,
+            localization: Id,
+        ) -> Id {
             // SAFETY: this method is installed on OverriddenBundle below.
-            unsafe { (*receiver.cast::<OverriddenBundle>()).url }
+            let bundle = unsafe { &mut *receiver.cast::<OverriddenBundle>() };
+            bundle.args = [name, kind, directory, localization];
+            bundle.url
         }
 
         crate::bootstrap();
@@ -1692,9 +1722,16 @@ mod tests {
             let overridden = corefoundation::base::allocate::<OverriddenBundle>(subclass);
             let url = corefoundation::url::new_file_url("/overridden/resource.dat", false);
             (*overridden).url = url as Id;
-            let path =
-                darwin::call_as_darwin!(send(overridden as Id, path_selector, nil, nil, nil, nil));
+            let path = darwin::call_as_darwin!(send(
+                overridden as Id,
+                path_selector,
+                name,
+                kind,
+                directory,
+                localization
+            ));
             assert_eq!(crate::string::bytes(path), b"/overridden/resource.dat");
+            assert_eq!((*overridden).args, [name, kind, directory, localization]);
             objc::arc::release(overridden as Id);
             corefoundation::api::CFRelease(url);
         }
