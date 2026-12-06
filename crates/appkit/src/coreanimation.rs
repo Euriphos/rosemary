@@ -201,6 +201,8 @@ struct Node {
     background_object: usize,
     /// Retained.
     sublayers: Vec<usize>,
+    /// Also retained, but not a member of the sublayers array.
+    mask: usize,
     superlayer: usize,
     autoresizing_mask: u32,
     masks_to_bounds: bool,
@@ -249,6 +251,7 @@ impl Default for Node {
             background: None,
             background_object: 0,
             sublayers: Vec::new(),
+            mask: 0,
             superlayer: 0,
             autoresizing_mask: 0,
             masks_to_bounds: false,
@@ -328,13 +331,16 @@ fn read_node<T>(layer: Id, f: impl FnOnce(Option<&Node>) -> T) -> T {
 
 /// Drop a layer's tree state as it is deallocated.
 pub(crate) fn forget(layer: Id) {
-    let node = NODES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_mut()
-        .and_then(|nodes| nodes.remove(&(layer as usize)));
-    let Some(node) = node else {
-        return;
+    let node = {
+        let mut nodes = NODES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(nodes) = nodes.as_mut() else { return };
+        let Some(node) = nodes.remove(&(layer as usize)) else { return };
+        for child in node.sublayers.iter().copied().chain((node.mask != 0).then_some(node.mask)) {
+            if let Some(child) = nodes.get_mut(&child) {
+                child.superlayer = 0;
+            }
+        }
+        node
     };
     {
         let mut registered = SCENE_ANIMATION_LAYERS
@@ -343,9 +349,8 @@ pub(crate) fn forget(layer: Id) {
         registered.remove(&(layer as usize));
         SCENE_ANIMATION_COUNT.store(registered.len(), Ordering::Release);
     }
-    for sublayer in &node.sublayers {
-        with_node(*sublayer as Id, |child| child.superlayer = 0);
-        objc::arc::release(*sublayer as Id);
+    for child in node.sublayers.into_iter().chain((node.mask != 0).then_some(node.mask)) {
+        objc::arc::release(child as Id);
     }
     for (_, running) in &node.animations {
         objc::arc::release(running.object as Id);
@@ -956,7 +961,9 @@ unsafe extern "C" fn resize_sublayers(receiver: Id, _sel: Sel, old: NSSize) {
             darwin::call_as_darwin!(send(child, selector, old));
             objc::arc::release(child);
         }
-        let mask = objc::arc::retain(crate::layer::mask_of(receiver));
+        let mask = read_node(receiver, |node| {
+            objc::arc::retain(node.map_or(0, |node| node.mask) as Id)
+        });
         if !mask.is_null() {
             darwin::call_as_darwin!(send(mask, selector, old));
             objc::arc::release(mask);
@@ -1034,37 +1041,111 @@ fn resized_frame(frame: NSRect, old: NSSize, new: NSSize, mask: u32) -> NSRect {
     }
 }
 
-/// Take `layer` out of its superlayer's list, releasing the list's reference.
-fn detach(layer: Id) {
-    let parent = with_node(layer, |node| std::mem::take(&mut node.superlayer));
-    if parent == 0 {
-        return;
+/// Take a child out of either its parent's list or the separate mask slot.
+fn unlink(nodes: &mut HashMap<usize, Node>, child: usize, parent: usize) -> bool {
+    let Some(node) = nodes.get_mut(&parent) else { return false };
+    if node.mask == child {
+        node.mask = 0;
+        return true;
     }
-    let removed = with_node(parent as Id, |node| {
-        let before = node.sublayers.len();
-        node.sublayers.retain(|child| *child != layer as usize);
-        before != node.sublayers.len()
-    });
-    changed(parent as Id);
-    if removed {
-        objc::arc::release(layer);
+    let before = node.sublayers.len();
+    node.sublayers.retain(|candidate| *candidate != child);
+    node.sublayers.len() != before
+}
+
+fn detach(layer: Id) {
+    let changed_parent = {
+        let mut nodes = NODES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(nodes) = nodes.as_mut() else { return };
+        let Some(child) = nodes.get_mut(&(layer as usize)) else { return };
+        let parent = std::mem::take(&mut child.superlayer);
+        unlink(nodes, layer as usize, parent).then_some(parent as Id)
+    };
+    if let Some(parent) = changed_parent {
+        changed(parent);
+        objc::arc::release(layer); // The former parent's reference.
     }
 }
 
-fn insert(receiver: Id, layer: Id, index: Option<usize>) {
-    if layer.is_null() || layer == receiver {
+enum Placement {
+    Mask,
+    Sublayer(Option<usize>),
+}
+
+fn attach(receiver: Id, layer: Id, placement: Placement) {
+    if layer == receiver || (layer.is_null() && matches!(placement, Placement::Sublayer(_))) {
         return;
     }
+    // Keep the child alive while transferring it from a previous owner.
     objc::arc::retain(layer);
-    detach(layer);
-    with_node(receiver, |node| {
-        let at = index
-            .unwrap_or(node.sublayers.len())
-            .min(node.sublayers.len());
-        node.sublayers.insert(at, layer as usize);
-    });
-    with_node(layer, |node| node.superlayer = receiver as usize);
+    let parent = receiver as usize;
+    let child = layer as usize;
+    let updates = (|| {
+        let mut nodes = NODES.lock().unwrap_or_else(|e| e.into_inner());
+        let nodes = nodes.get_or_insert_with(HashMap::new);
+        if matches!(placement, Placement::Mask) && nodes.get(&parent).map_or(0, |node| node.mask) == child {
+            return None;
+        }
+        // A mask is a child for ownership and autoresizing purposes. As with
+        // an ordinary sublayer, neither direction may form a retain cycle.
+        if child != 0 {
+            let mut ancestor = parent;
+            for _ in 0..=nodes.len() {
+                if ancestor == child {
+                    return None;
+                }
+                ancestor = nodes.get(&ancestor).map_or(0, |node| node.superlayer);
+                if ancestor == 0 {
+                    break;
+                }
+            }
+            if ancestor != 0 {
+                return None;
+            }
+        }
+        let previous = nodes.get(&child).map_or(0, |node| node.superlayer);
+        let displaced_child = unlink(nodes, child, previous);
+        let owner = nodes.entry(parent).or_default();
+        let old_mask = match placement {
+            Placement::Mask => std::mem::replace(&mut owner.mask, child),
+            Placement::Sublayer(index) => {
+                let at = index.unwrap_or(owner.sublayers.len()).min(owner.sublayers.len());
+                owner.sublayers.insert(at, child);
+                0
+            }
+        };
+        if let Some(old) = nodes.get_mut(&old_mask) {
+            old.superlayer = 0;
+        }
+        if child != 0 {
+            nodes.entry(child).or_default().superlayer = parent;
+        }
+        Some((previous, displaced_child, old_mask))
+    })();
+    let Some((previous, displaced_child, old_mask)) = updates else {
+        objc::arc::release(layer);
+        return;
+    };
+    if displaced_child {
+        if previous != parent {
+            changed(previous as Id);
+        }
+        objc::arc::release(layer); // The former owner's reference, not the new one.
+    }
     changed(receiver);
+    objc::arc::release(old_mask as Id);
+}
+
+fn insert(receiver: Id, layer: Id, index: Option<usize>) {
+    attach(receiver, layer, Placement::Sublayer(index));
+}
+
+pub(crate) fn set_layer_mask(owner: Id, mask: Id) {
+    attach(owner, mask, Placement::Mask);
+}
+
+pub(crate) fn mask_of(layer: Id) -> Id {
+    read_node(layer, |node| node.map_or(0, |node| node.mask)) as Id
 }
 
 unsafe extern "C" fn add_sublayer(receiver: Id, _sel: Sel, layer: Id) {
