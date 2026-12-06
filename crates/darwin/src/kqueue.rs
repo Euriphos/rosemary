@@ -102,6 +102,10 @@ const EV_ONESHOT: u16 = 0x0010;
 const EV_CLEAR: u16 = 0x0020;
 const EV_RECEIPT: u16 = 0x0040;
 const EV_DISPATCH: u16 = 0x0080;
+const EV_UDATA_SPECIFIC: u16 = 0x0100;
+const EV_DISPATCH2: u16 = EV_DISPATCH | EV_UDATA_SPECIFIC;
+const EV_VANISHED: u16 = 0x0200;
+const EV_SYSFLAGS: u16 = 0xf000;
 const EV_ERROR: u16 = 0x4000;
 const EV_EOF: u16 = 0x8000;
 
@@ -124,7 +128,9 @@ const SOCKEV_DISCONNECTED: isize = 0x2;
 /// `MACH_RCV_MSG` in an `EVFILT_MACHPORT` registration's `fflags`: receive the
 /// message into the buffer the `ext` words name as the event fires.
 const MACH_RCV_MSG: u32 = 0x0000_0002;
+const MACH_RCV_LARGE: u32 = 0x0000_0004;
 const MACH_RCV_LARGE_IDENTITY: u32 = 0x0000_0008;
+const MACH_RCV_SYNC_PEEK: u32 = 0x0000_8000;
 
 /// What one `EV_ADD` recorded.
 #[derive(Clone, Copy)]
@@ -142,9 +148,14 @@ struct Registration {
     /// `kevent64`'s `ext` words, handed back in every event. A Mach port
     /// registration receiving its message reads them as the buffer.
     ext: [u64; 2],
+    deferred_delete: bool,
 }
 
 impl Registration {
+    fn key(&self) -> RegistrationKey {
+        registration_key(self.filter, self.ident, self.flags, self.udata)
+    }
+
     /// The event to hand back when this registration fires.
     ///
     /// `NOTE_TRIGGER` is cleared: it is the caller's *request*, and a caller
@@ -154,7 +165,7 @@ impl Registration {
         Kevent {
             ident: self.ident,
             filter: self.filter,
-            flags: 0,
+            flags: self.flags & (EV_ONESHOT | EV_CLEAR | EV_DISPATCH2),
             fflags: self.fflags & !NOTE_TRIGGER,
             data: 0,
             udata: self.udata,
@@ -190,17 +201,17 @@ fn port_event(registration: &Registration, member: Name) -> Option<Kevent64> {
     let [buffer, size] = registration.ext;
     let size = u32::try_from(size).unwrap_or(u32::MAX);
     // SAFETY: the guest registered `ext` as a buffer of `ext[1]` bytes.
+    let mut options = registration.fflags;
+    if size == 0 {
+        options |= MACH_RCV_LARGE | MACH_RCV_LARGE_IDENTITY;
+    }
     let received = unsafe {
-        crate::mach::msg::receive_waiting(
-            buffer as *mut u8,
-            size,
-            member,
-            registration.fflags as i32,
-        )
+        crate::mach::msg::receive_waiting(buffer as *mut u8, size, member, options as i32)
     }?;
     event.fflags = received.status as u32;
     if received.status == crate::mach::kern::MACH_RCV_TOO_LARGE
-        && registration.fflags & MACH_RCV_LARGE_IDENTITY != 0
+        && options & (MACH_RCV_LARGE | MACH_RCV_LARGE_IDENTITY)
+            == (MACH_RCV_LARGE | MACH_RCV_LARGE_IDENTITY)
     {
         event.data = received.port as isize;
     }
@@ -212,7 +223,26 @@ fn port_event(registration: &Registration, member: Name) -> Option<Kevent64> {
 
 /// Keyed filter first, so the few signal and port registrations a wait
 /// scans are a range rather than a pass over every descriptor's.
-type Registrations = BTreeMap<(i16, usize), Registration>;
+type RegistrationKey = (i16, usize, Option<usize>);
+type Registrations = BTreeMap<RegistrationKey, Registration>;
+enum MachPort {
+    Receive(Arc<Receiver>),
+    Set(Arc<space::PortSet>),
+}
+
+type MachPorts = HashMap<RegistrationKey, MachPort>;
+
+fn registration_key(filter: i16, ident: usize, flags: u16, udata: usize) -> RegistrationKey {
+    (
+        filter,
+        ident,
+        (flags & EV_UDATA_SPECIFIC != 0).then_some(udata),
+    )
+}
+
+fn change_key(change: &Kevent) -> RegistrationKey {
+    registration_key(change.filter, change.ident, change.flags, change.udata)
+}
 
 /// The filters that watch a descriptor's readiness.
 const READINESS_FILTERS: [i16; 3] = [EVFILT_READ, EVFILT_WRITE, EVFILT_SOCK];
@@ -220,25 +250,30 @@ const READINESS_FILTERS: [i16; 3] = [EVFILT_READ, EVFILT_WRITE, EVFILT_SOCK];
 /// Every registration of one filter, in ident order.
 fn of_filter(registrations: &Registrations, filter: i16) -> impl Iterator<Item = &Registration> {
     registrations
-        .range((filter, usize::MIN)..=(filter, usize::MAX))
+        .range((filter, usize::MIN, None)..=(filter, usize::MAX, Some(usize::MAX)))
         .map(|(_, registration)| registration)
 }
 
 struct Queue<B: ReadinessBackend> {
+    extended: Option<bool>,
     registrations: Registrations,
     /// The Mach receive sockets the backend watches for `EV_CLEAR`
     /// `EVFILT_MACHPORT` registrations, by descriptor. Holding the receiver
     /// keeps the descriptor open, so its number cannot be reused while the
     /// host still watches it.
     port_watch: HashMap<c_int, Arc<Receiver>>,
+    /// Original owners of Mach notes, including disabled ones.
+    mach_ports: MachPorts,
+    /// Active Mach knotes whose host edge has already been collected.
+    port_pending: HashSet<RegistrationKey>,
     /// Triggered `EVFILT_USER` idents, in the order they were triggered, and
     /// the set form of the same thing - a second trigger before the first is
     /// delivered is one event, not two.
-    triggered: VecDeque<usize>,
-    triggered_set: HashSet<usize>,
+    triggered: VecDeque<RegistrationKey>,
+    triggered_set: HashSet<RegistrationKey>,
     /// The host objects behind timer, vnode and process registrations, whose
     /// descriptors the backend watches through `watch_port`.
-    sources: HashMap<(i16, usize), sources::Source>,
+    sources: HashMap<RegistrationKey, sources::Source>,
     backend: Arc<B>,
 }
 
@@ -253,8 +288,11 @@ impl<B: ReadinessBackend> Drop for Queue<B> {
 impl<B: ReadinessBackend> Queue<B> {
     fn new(backend: B) -> Self {
         Self {
+            extended: None,
             registrations: Registrations::new(),
             port_watch: HashMap::new(),
+            mach_ports: MachPorts::new(),
+            port_pending: HashSet::new(),
             triggered: VecDeque::new(),
             triggered_set: HashSet::new(),
             sources: HashMap::new(),
@@ -1343,7 +1381,11 @@ fn drain_fd(queue: c_int) {
 /// The number is **Darwin's**: it reaches the guest as an `EV_ERROR` event's
 /// `data`, which is a value rather than the `errno` slot, so nothing later
 /// translates it.
-fn apply<B: ReadinessBackend>(state: &mut Queue<B>, change: &Kevent) -> Result<(), c_int> {
+fn apply<B: ReadinessBackend>(
+    state: &mut Queue<B>,
+    change: &Kevent,
+    ext: Option<[u64; 2]>,
+) -> Result<(), c_int> {
     let sourced = sources::FILTERS.contains(&change.filter);
     if !sourced
         && !matches!(
@@ -1359,21 +1401,39 @@ fn apply<B: ReadinessBackend>(state: &mut Queue<B>, change: &Kevent) -> Result<(
     {
         return Err(crate::errno::from_host(libc::EINVAL));
     }
-    let key = (change.filter, change.ident);
+    let key = change_key(change);
 
+    if change.flags & EV_VANISHED != 0
+        && change.flags & (EV_ADD | EV_DISPATCH2) != (EV_ADD | EV_DISPATCH2)
+    {
+        return Err(crate::errno::from_host(libc::EINVAL));
+    }
     if change.flags & EV_DELETE != 0 {
-        if !state.registrations.contains_key(&key) {
+        let Some(existing) = state.registrations.get_mut(&key) else {
             return Err(crate::errno::from_host(libc::ENOENT));
+        };
+        if existing.flags & EV_DISPATCH2 == EV_DISPATCH2
+            && !existing.enabled
+            && change.flags & EV_ENABLE == 0
+        {
+            existing.deferred_delete = true;
+            return Err(crate::errno::from_host(libc::EINPROGRESS));
         }
-        set_registration(state, key, None)?;
-        drop_source(state, key);
-        if change.filter == EVFILT_USER && state.triggered_set.remove(&change.ident) {
-            state.triggered.retain(|ident| *ident != change.ident);
+        return remove_registration(state, key);
+    }
+
+    if let Some(mut pending) = state.registrations.get(&key).copied().filter(|r| {
+        r.deferred_delete
+            || (r.filter == EVFILT_MACHPORT && mach_note_vanished(r, &state.mach_ports))
+    }) {
+        if change.flags & EV_ENABLE != 0 {
+            pending.enabled = true;
         }
-        if change.filter == EVFILT_SIGNAL {
-            let _ = state.backend.watch_signal(change.ident as i32, false);
-            release_signal_waker(state);
+        if change.flags & EV_DISABLE != 0 {
+            pending.enabled = false;
         }
+        set_registration(state, key, Some(pending))?;
+        state.backend.wake();
         return Ok(());
     }
 
@@ -1386,10 +1446,28 @@ fn apply<B: ReadinessBackend>(state: &mut Queue<B>, change: &Kevent) -> Result<(
     }
 
     if sourced {
-        return apply_source(state, change);
+        apply_source(state, change)?;
+        if change.flags & EV_ADD != 0
+            && let Some(registration) = state.registrations.get_mut(&key)
+        {
+            registration.ext = ext.unwrap_or_default();
+        }
+        return Ok(());
     }
 
     let existing = state.registrations.get(&key).copied();
+    if change.filter == EVFILT_MACHPORT {
+        if change.fflags & MACH_RCV_SYNC_PEEK != 0 {
+            // FIXME (ACCURACY): sync peek requires Mach's scheduling policy.
+            return Err(crate::errno::from_host(libc::ENOTSUP));
+        }
+        if change.fflags & MACH_RCV_MSG != 0 && ext.is_none()
+            || existing.is_some_and(|prior| (prior.fflags ^ change.fflags) & MACH_RCV_MSG != 0)
+        {
+            return Err(crate::errno::from_host(libc::EINVAL));
+        }
+    }
+    let mut mach_port = None;
     let next = if change.flags & EV_ADD != 0 {
         // A readiness filter names a descriptor, and one that is not open is
         // `EBADF` at registration rather than at the first `poll` - which is
@@ -1411,7 +1489,10 @@ fn apply<B: ReadinessBackend>(state: &mut Queue<B>, change: &Kevent) -> Result<(
         } else if change.filter == EVFILT_MACHPORT {
             let name =
                 Name::try_from(change.ident).map_err(|_| crate::errno::from_host(libc::EINVAL))?;
-            if space::receiver(name).is_none() && space::members(name).is_none() {
+            mach_port = space::receiver(name)
+                .map(MachPort::Receive)
+                .or_else(|| space::port_set(name).map(MachPort::Set));
+            if mach_port.is_none() {
                 return Err(crate::errno::from_host(libc::EINVAL));
             }
         } else if change.filter != EVFILT_USER {
@@ -1439,7 +1520,8 @@ fn apply<B: ReadinessBackend>(state: &mut Queue<B>, change: &Kevent) -> Result<(
             udata: change.udata,
             enabled: change.flags & EV_DISABLE == 0,
             seen,
-            ext: [0; 2],
+            ext: ext.unwrap_or_default(),
+            deferred_delete: false,
         }
     } else {
         let Some(mut registration) = existing else {
@@ -1451,22 +1533,40 @@ fn apply<B: ReadinessBackend>(state: &mut Queue<B>, change: &Kevent) -> Result<(
         if change.flags & EV_DISABLE != 0 {
             registration.enabled = false;
         }
+        if change.filter == EVFILT_MACHPORT {
+            registration.fflags = change.fflags;
+            registration.udata = change.udata;
+            registration.ext = ext.unwrap_or_default();
+        }
         registration
     };
 
     set_registration(state, key, Some(next))?;
+    if existing.is_none()
+        && let Some(port) = mach_port
+    {
+        state.mach_ports.insert(key, port);
+    }
     if change.filter == EVFILT_MACHPORT
-        && let Err(errno) = sync_ports(&mut state.port_watch, &*state.backend, &state.registrations)
+        && let Err(errno) = sync_ports(
+            &mut state.port_watch,
+            &*state.backend,
+            &state.registrations,
+            &state.mach_ports,
+        )
     {
         put(&mut state.registrations, key, existing);
+        if existing.is_none() {
+            state.mach_ports.remove(&key);
+        }
         return Err(errno);
     }
     if change.filter == EVFILT_USER
         && change.fflags & NOTE_TRIGGER != 0
         && next.enabled
-        && state.triggered_set.insert(change.ident)
+        && state.triggered_set.insert(key)
     {
-        state.triggered.push_back(change.ident);
+        state.triggered.push_back(key);
         state.backend.wake();
     }
     Ok(())
@@ -1474,7 +1574,7 @@ fn apply<B: ReadinessBackend>(state: &mut Queue<B>, change: &Kevent) -> Result<(
 
 /// `apply` for a filter whose registration owns a host object.
 fn apply_source<B: ReadinessBackend>(state: &mut Queue<B>, change: &Kevent) -> Result<(), c_int> {
-    let key = (change.filter, change.ident);
+    let key = change_key(change);
     let Some(existing) = state.registrations.get(&key).copied() else {
         if change.flags & EV_ADD == 0 {
             return Err(crate::errno::from_host(libc::ENOENT));
@@ -1522,6 +1622,7 @@ fn registration(change: &Kevent, forced: u16) -> Registration {
         enabled: change.flags & EV_DISABLE == 0,
         seen: 0,
         ext: [0; 2],
+        deferred_delete: false,
     }
 }
 
@@ -1532,7 +1633,7 @@ fn watch_source<B: ReadinessBackend>(
     change: &Kevent,
     source: sources::Source,
 ) -> Result<(), c_int> {
-    let key = (change.filter, change.ident);
+    let key = change_key(change);
     state
         .backend
         .watch_port(source.fd(), true)
@@ -1549,7 +1650,7 @@ fn watch_source<B: ReadinessBackend>(
 }
 
 /// Stop watching, and close, the host object behind `key`'s registration.
-fn drop_source<B: ReadinessBackend>(state: &mut Queue<B>, key: (i16, usize)) {
+fn drop_source<B: ReadinessBackend>(state: &mut Queue<B>, key: RegistrationKey) {
     if let Some(source) = state.sources.remove(&key) {
         let _ = state.backend.watch_port(source.fd(), false);
     }
@@ -1558,7 +1659,7 @@ fn drop_source<B: ReadinessBackend>(state: &mut Queue<B>, key: (i16, usize)) {
 /// Store `value` under `key`, or remove the entry for `None`; the previous one.
 fn put(
     registrations: &mut Registrations,
-    key: (i16, usize),
+    key: RegistrationKey,
     value: Option<Registration>,
 ) -> Option<Registration> {
     match value {
@@ -1572,10 +1673,10 @@ fn put(
 /// failed change has no effect.
 fn set_registration<B: ReadinessBackend>(
     state: &mut Queue<B>,
-    key: (i16, usize),
+    key: RegistrationKey,
     value: Option<Registration>,
 ) -> Result<Option<Registration>, c_int> {
-    let (filter, ident) = key;
+    let (filter, ident, _) = key;
     if !READINESS_FILTERS.contains(&filter) {
         return Ok(put(&mut state.registrations, key, value));
     }
@@ -1590,6 +1691,37 @@ fn set_registration<B: ReadinessBackend>(
     Ok(previous)
 }
 
+fn remove_registration<B: ReadinessBackend>(
+    state: &mut Queue<B>,
+    key: RegistrationKey,
+) -> Result<(), c_int> {
+    set_registration(state, key, None)?;
+    drop_source(state, key);
+    state.port_pending.remove(&key);
+    state.mach_ports.remove(&key);
+    if state.triggered_set.remove(&key) {
+        state.triggered.retain(|entry| *entry != key);
+    }
+    if key.0 == EVFILT_SIGNAL {
+        let _ = state.backend.watch_signal(key.1 as i32, false);
+        release_signal_waker(state);
+    }
+    Ok(())
+}
+
+fn finish_event<B: ReadinessBackend>(state: &mut Queue<B>, registration: Registration, flags: u16) {
+    let key = registration.key();
+    if flags & EV_ONESHOT != 0 && flags & EV_DISPATCH2 != EV_DISPATCH2 {
+        let _ = remove_registration(state, key);
+    } else if flags & EV_DISPATCH != 0 {
+        let mut registration = registration;
+        registration.enabled = false;
+        registration.deferred_delete =
+            flags & (EV_ONESHOT | EV_DISPATCH2) == (EV_ONESHOT | EV_DISPATCH2);
+        let _ = set_registration(state, key, Some(registration));
+    }
+}
+
 /// Whether a registration is answered from the backend's edges. Darwin reports
 /// each `EVFILT_SOCK` condition once, with or without `EV_CLEAR`.
 fn edge_triggered(registration: &Registration) -> bool {
@@ -1600,8 +1732,12 @@ fn edge_triggered(registration: &Registration) -> bool {
 fn watching(registrations: &Registrations, fd: c_int) -> impl Iterator<Item = &Registration> {
     READINESS_FILTERS
         .iter()
-        .filter_map(move |filter| registrations.get(&(*filter, fd as usize)))
-        .filter(|registration| registration.enabled)
+        .flat_map(move |&filter| {
+            registrations
+                .range((filter, fd as usize, None)..=(filter, fd as usize, Some(usize::MAX)))
+                .map(|(_, registration)| registration)
+        })
+        .filter(|registration| registration.enabled && !registration.deferred_delete)
 }
 
 fn interest_for<B: ReadinessBackend>(registrations: &Registrations, fd: c_int) -> Interest {
@@ -1625,21 +1761,50 @@ fn interest_for<B: ReadinessBackend>(registrations: &Registrations, fd: c_int) -
 ///
 /// Run after every change to one of them, so a re-enabled registration is
 /// watched afresh - which reports a message already waiting, as Darwin's
-/// `EV_ENABLE` does - and before every wait, since a port set's members
-/// change without telling the queue.
+/// `EV_ENABLE` does - and before every wait after membership changes.
 fn sync_ports<B: ReadinessBackend>(
     watch: &mut HashMap<c_int, Arc<Receiver>>,
     backend: &B,
     registrations: &Registrations,
+    mach_ports: &MachPorts,
 ) -> Result<(), c_int> {
-    let wanted: HashMap<c_int, Arc<Receiver>> = of_filter(registrations, EVFILT_MACHPORT)
-        .filter(|r| r.enabled && r.flags & EV_CLEAR != 0)
-        .flat_map(|r| receivers(r.ident as Name))
+    update_port_watches(watch, backend, edge_port_watches(registrations, mach_ports))
+}
+
+fn edge_port_watches(
+    registrations: &Registrations,
+    mach_ports: &MachPorts,
+) -> HashMap<c_int, Arc<Receiver>> {
+    of_filter(registrations, EVFILT_MACHPORT)
+        .filter(|r| r.enabled && !r.deferred_delete && r.flags & EV_CLEAR != 0)
+        .flat_map(|r| registered_receivers(r, mach_ports))
         .map(|(_, port)| (port.fd(), port))
-        .collect();
-    for port in wanted.values() {
-        port.prepare_poll()
-            .map_err(|error| crate::errno::from_host(error.raw_os_error().unwrap_or(libc::EIO)))?;
+        .collect()
+}
+
+fn update_port_watches<B: ReadinessBackend>(
+    watch: &mut HashMap<c_int, Arc<Receiver>>,
+    backend: &B,
+    mut wanted: HashMap<c_int, Arc<Receiver>>,
+) -> Result<(), c_int> {
+    let mut stale = Vec::new();
+    for (&fd, port) in &wanted {
+        if let Err(error) = port.prepare_poll() {
+            // The namespace lookup can race a move or revocation. This
+            // snapshot no longer represents a receive right in this task.
+            match error.raw_os_error() {
+                Some(libc::ESTALE) => stale.push(fd),
+                errno => return Err(crate::errno::from_host(errno.unwrap_or(libc::EIO))),
+            }
+        }
+    }
+    if !stale.is_empty() {
+        // A failed transfer can publish a fresh receive owner under the same
+        // name. Re-evaluate the namespace before sleeping on an old snapshot.
+        backend.wake();
+    }
+    for fd in stale {
+        wanted.remove(&fd);
     }
     // Removed while `watch` still holds the receiver, so the descriptor named
     // is still the socket that was watched.
@@ -1649,6 +1814,7 @@ fn sync_ports<B: ReadinessBackend>(
             .is_some_and(|wanted| Arc::ptr_eq(wanted, port));
         if !keep {
             let _ = backend.watch_port(*fd, false);
+            let _ = backend.watch_port(port.cancellation_fd(), false);
         }
         keep
     });
@@ -1659,6 +1825,10 @@ fn sync_ports<B: ReadinessBackend>(
         backend
             .watch_port(fd, true)
             .map_err(crate::errno::from_host)?;
+        if let Err(errno) = backend.watch_port(port.cancellation_fd(), true) {
+            let _ = backend.watch_port(fd, false);
+            return Err(crate::errno::from_host(errno));
+        }
         watch.insert(fd, port);
     }
     Ok(())
@@ -1719,6 +1889,7 @@ fn run(
     capacity: usize,
     timeout: *const libc::timespec,
     errors_only: bool,
+    extended: bool,
 ) -> Result<Vec<Kevent64>, c_int> {
     let Some(state) = queue_of(queue) else {
         return Err(libc::EBADF);
@@ -1729,17 +1900,15 @@ fn run(
 
     {
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.extended.is_some_and(|format| format != extended) {
+            return Err(libc::EINVAL);
+        }
+        state.extended = Some(extended);
         let mut unreported = None;
         for change in changes {
-            let failure = apply(&mut state, &narrow(change)).err();
-            if failure.is_none()
-                && change.flags & EV_ADD != 0
-                && let Some(registration) = state
-                    .registrations
-                    .get_mut(&(change.filter, change.ident as usize))
-            {
-                registration.ext = change.ext;
-            }
+            let mut input = narrow(change);
+            input.flags &= !EV_SYSFLAGS;
+            let failure = apply(&mut state, &input, extended.then_some(change.ext)).err();
             // A failed change is an `EV_ERROR` event while there is room for
             // one, and the batch goes on; only a failure with nowhere to go
             // fails the call. `EV_RECEIPT` asks for that event on success too,
@@ -1749,7 +1918,7 @@ fn run(
             }
             if out.len() < capacity {
                 out.push(Kevent64 {
-                    flags: change.flags | EV_ERROR,
+                    flags: input.flags | EV_ERROR,
                     data: failure.unwrap_or(0).into(),
                     ..*change
                 });
@@ -1776,15 +1945,35 @@ fn run(
     loop {
         // Held for the whole wait so no socket closes, and its number is reused,
         // while `poll` watches it.
-        let ports = {
+        let (ports, set_changes) = {
             let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
             let state = &mut *state;
-            if let Err(errno) =
-                sync_ports(&mut state.port_watch, &*state.backend, &state.registrations)
+            // Arm membership notifications before taking the receive snapshots,
+            // so a mutation between refresh and sleeping cannot be lost.
+            let mut set_changes = Vec::new();
+            for registration in of_filter(&state.registrations, EVFILT_MACHPORT)
+                .filter(|r| r.enabled && !r.deferred_delete)
             {
+                if let Some(MachPort::Set(set)) = state.mach_ports.get(&registration.key()) {
+                    match set.watch() {
+                        Ok(Some(changed)) => set_changes.push(changed),
+                        Ok(None) => {}
+                        Err(error) => return Err(error.raw_os_error().unwrap_or(libc::EIO)),
+                    }
+                }
+            }
+            if let Err(errno) = sync_ports(
+                &mut state.port_watch,
+                &*state.backend,
+                &state.registrations,
+                &state.mach_ports,
+            ) {
                 return Err(crate::errno::to_host(errno));
             }
-            watched_ports(&state.registrations)
+            (
+                watched_ports(&state.registrations, &state.mach_ports),
+                set_changes,
+            )
         };
         let triggered = {
             let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1792,6 +1981,16 @@ fn run(
             !state.triggered.is_empty()
                 || signals_pending(&state)
                 || sources_pending(&state)
+                || state
+                    .registrations
+                    .values()
+                    .any(|r| r.enabled && r.deferred_delete)
+                || state
+                    .port_pending
+                    .iter()
+                    .any(|key| state.registrations.get(key).is_some_and(|r| r.enabled))
+                || of_filter(&state.registrations, EVFILT_MACHPORT)
+                    .any(|r| r.enabled && mach_note_vanished(r, &state.mach_ports))
                 || ports.iter().any(|port| port.ready())
         };
         // Something is already waiting, so this is a collection rather than a wait.
@@ -1803,7 +2002,11 @@ fn run(
             let state = state.lock().unwrap_or_else(|e| e.into_inner());
             let backend = Arc::clone(&state.backend);
             drop(state);
-            let port_fds: Vec<c_int> = ports.iter().map(|port| port.fd()).collect();
+            let port_fds: Vec<c_int> = ports
+                .iter()
+                .flat_map(|port| [port.fd(), port.cancellation_fd()])
+                .chain(set_changes.iter().map(|change| change.fd()))
+                .collect();
             // The host queue keeps what one wait leaves unread, so a huge
             // `nevents` need not size the host buffer.
             let batch = capacity.min(HOST_WAIT_BATCH);
@@ -1817,23 +2020,65 @@ fn run(
         if ready.iter().any(|entry| entry.source == Source::Wake) {
             state.backend.drain_wake();
         }
+        // One host edge can activate several knotes. Save each activation
+        // before filling the caller's array, which may have just one slot.
+        {
+            let state = &mut *state;
+            for entry in ready.iter().filter(|entry| entry.source == Source::Port) {
+                let Some(port) = state.port_watch.get(&entry.fd) else {
+                    continue;
+                };
+                if !port.ready() {
+                    continue;
+                }
+                for registration in of_filter(&state.registrations, EVFILT_MACHPORT)
+                    .filter(|r| r.enabled && !r.deferred_delete && r.flags & EV_CLEAR != 0)
+                {
+                    if registered_receivers(registration, &state.mach_ports)
+                        .iter()
+                        .any(|(_, receiver)| Arc::ptr_eq(receiver, port))
+                    {
+                        state.port_pending.insert(registration.key());
+                    }
+                }
+            }
+        }
+
+        let deleted: Vec<_> = state
+            .registrations
+            .values()
+            .filter(|r| r.enabled && r.deferred_delete)
+            .take(capacity)
+            .copied()
+            .collect();
+        for registration in deleted {
+            let mut event = registration.fired();
+            event.flags = EV_DISPATCH2 | EV_ONESHOT | EV_DELETE;
+            event.fflags = 0;
+            out.push(Kevent64 {
+                ext: [0; 2],
+                ..registration.fired64(event)
+            });
+            let _ = remove_registration(&mut state, registration.key());
+        }
 
         // The user events first: a program triggers one to be told to stop, and a
         // busy descriptor must not keep that behind it.
         while out.len() < capacity {
-            let Some(ident) = state.triggered.pop_front() else {
+            let Some(key) = state.triggered.pop_front() else {
                 break;
             };
-            state.triggered_set.remove(&ident);
-            if let Some(registration) = state.registrations.get(&(EVFILT_USER, ident))
+            state.triggered_set.remove(&key);
+            if let Some(registration) = state.registrations.get(&key).copied()
                 && registration.enabled
             {
                 out.push(registration.fired64(registration.fired()));
+                finish_event(&mut state, registration, registration.flags);
             }
         }
 
-        let signals: Vec<(i16, usize)> = of_filter(&state.registrations, EVFILT_SIGNAL)
-            .map(|r| (r.filter, r.ident))
+        let signals: Vec<RegistrationKey> = of_filter(&state.registrations, EVFILT_SIGNAL)
+            .map(Registration::key)
             .collect();
         for key in signals {
             if out.len() == capacity {
@@ -1850,96 +2095,68 @@ fn run(
             event.data = (count - registration.seen) as isize;
             registration.seen = count;
             out.push(registration.fired64(event));
-            let (ident, flags) = (registration.ident, registration.flags);
-            if flags & EV_ONESHOT != 0 {
-                state.registrations.remove(&key);
-                let _ = state.backend.watch_signal(ident as i32, false);
-                release_signal_waker(&state);
-            } else if flags & EV_DISPATCH != 0 {
-                registration.enabled = false;
-            }
+            let registration = *registration;
+            finish_event(&mut state, registration, registration.flags);
         }
 
-        let machports: Vec<(i16, usize)> = of_filter(&state.registrations, EVFILT_MACHPORT)
-            .map(|r| (r.filter, r.ident))
+        let machports: Vec<Registration> = of_filter(&state.registrations, EVFILT_MACHPORT)
+            .filter(|r| r.enabled && !r.deferred_delete)
+            .copied()
             .collect();
-        for key in machports {
+        let mut ports_changed = false;
+        for registration in machports {
             if out.len() == capacity {
                 break;
             }
-            let Some(registration) = state.registrations.get_mut(&key) else {
+            let edge = registration.flags & EV_CLEAR != 0;
+            if mach_note_vanished(&registration, &state.mach_ports) {
+                // XNU reports loss of the receive right on the knote. The
+                // legacy EOF preserves its flags; EV_VANISHED is synthetic.
+                let mut event = registration.fired();
+                event.fflags = 0;
+                let mut terminal = registration.fired64(event);
+                if registration.flags & EV_VANISHED != 0 {
+                    terminal.flags = EV_VANISHED | EV_ONESHOT | EV_DISPATCH2;
+                    terminal.ext = [0; 2];
+                } else {
+                    terminal.flags |= EV_EOF | EV_ONESHOT;
+                }
+                out.push(terminal);
+                state.port_pending.remove(&registration.key());
+                finish_event(&mut state, registration, terminal.flags);
+                ports_changed |= edge;
                 continue;
-            };
-            // An `EV_CLEAR` registration fires on an arrival, from the backend.
-            if !registration.enabled || registration.flags & EV_CLEAR != 0 {
+            }
+            if edge && !state.port_pending.remove(&registration.key()) {
                 continue;
             }
             // Darwin names the member the message waits on, not the set.
-            let Some(member) = receivers(registration.ident as Name)
+            let Some(member) = registered_receivers(&registration, &state.mach_ports)
                 .into_iter()
                 .find(|(_, port)| port.ready())
                 .map(|(name, _)| name)
             else {
                 continue;
             };
-            let Some(event) = port_event(registration, member) else {
+            let Some(event) = port_event(&registration, member) else {
                 continue;
             };
             out.push(event);
-            if registration.flags & EV_DISPATCH != 0 {
-                registration.enabled = false;
-            }
-            if registration.flags & EV_ONESHOT != 0 {
-                state.registrations.remove(&key);
-            }
-        }
-
-        let mut ports_changed = false;
-        for entry in &ready {
-            if out.len() == capacity || entry.source != Source::Port {
-                continue;
-            }
-            let Some(port) = state.port_watch.get(&entry.fd).cloned() else {
-                continue;
-            };
-            let firing: Vec<Registration> = of_filter(&state.registrations, EVFILT_MACHPORT)
-                .filter(|r| r.enabled && r.flags & EV_CLEAR != 0)
-                .copied()
-                .collect();
-            for registration in firing {
-                let key = (registration.filter, registration.ident);
-                if out.len() == capacity {
-                    break;
-                }
-                let Some(member) = receivers(registration.ident as Name)
-                    .into_iter()
-                    .find(|(_, member)| Arc::ptr_eq(member, &port))
-                    .map(|(name, _)| name)
-                else {
-                    continue;
-                };
-                let Some(event) = port_event(&registration, member) else {
-                    continue;
-                };
-                out.push(event);
-                if registration.flags & EV_ONESHOT != 0 {
-                    state.registrations.remove(&key);
-                    ports_changed = true;
-                } else if registration.flags & EV_DISPATCH != 0 {
-                    if let Some(registration) = state.registrations.get_mut(&key) {
-                        registration.enabled = false;
-                    }
-                    ports_changed = true;
-                }
-            }
+            finish_event(&mut state, registration, registration.flags);
+            ports_changed |= edge && registration.flags & (EV_ONESHOT | EV_DISPATCH) != 0;
         }
         if ports_changed {
             let state = &mut *state;
-            let _ = sync_ports(&mut state.port_watch, &*state.backend, &state.registrations);
+            let _ = sync_ports(
+                &mut state.port_watch,
+                &*state.backend,
+                &state.registrations,
+                &state.mach_ports,
+            );
         }
 
         collect_sources(&mut state);
-        let mut sourced: Vec<(i16, usize)> = state.sources.keys().copied().collect();
+        let mut sourced: Vec<RegistrationKey> = state.sources.keys().copied().collect();
         sourced.sort_unstable();
         for key in sourced {
             if out.len() == capacity {
@@ -1959,14 +2176,7 @@ fn run(
                 continue;
             };
             out.push(registration.fired64(event));
-            if (registration.flags | event.flags) & EV_ONESHOT != 0 {
-                state.registrations.remove(&key);
-                drop_source(&mut state, key);
-            } else if registration.flags & EV_DISPATCH != 0
-                && let Some(registration) = state.registrations.get_mut(&key)
-            {
-                registration.enabled = false;
-            }
+            finish_event(&mut state, registration, registration.flags | event.flags);
         }
 
         for entry in ready {
@@ -1986,7 +2196,6 @@ fn run(
                 .copied()
                 .collect();
             for registration in firing {
-                let key = (registration.filter, registration.ident);
                 if out.len() == capacity {
                     break;
                 }
@@ -1997,7 +2206,7 @@ fn run(
                     if reported as u64 & !registration.seen == 0 {
                         continue;
                     }
-                    if let Some(registration) = state.registrations.get_mut(&key) {
+                    if let Some(registration) = state.registrations.get_mut(&registration.key()) {
                         registration.seen |= reported as u64;
                     }
                     event.fflags = reported;
@@ -2033,25 +2242,10 @@ fn run(
                     }
                 }
                 out.push(registration.fired64(event));
-                // `EV_ONESHOT` deletes the registration once it has fired and
-                // `EV_DISPATCH` disables it until it is enabled again. Both are how
-                // a caller avoids being handed the same readiness on every turn.
-                if registration.flags & EV_ONESHOT != 0 {
-                    let before = interest_for::<SelectedBackend>(&state.registrations, entry.fd);
-                    state.registrations.remove(&key);
-                    let after = interest_for::<SelectedBackend>(&state.registrations, entry.fd);
-                    let _ = state.backend.update(entry.fd, before, after);
-                } else if registration.flags & EV_DISPATCH != 0 {
-                    let before = interest_for::<SelectedBackend>(&state.registrations, entry.fd);
-                    if let Some(registration) = state.registrations.get_mut(&key) {
-                        registration.enabled = false;
-                    }
-                    let after = interest_for::<SelectedBackend>(&state.registrations, entry.fd);
-                    let _ = state.backend.update(entry.fd, before, after);
-                }
+                finish_event(&mut state, registration, registration.flags);
             }
         }
-        if !out.is_empty() || wait == 0 {
+        if !out.is_empty() || remaining_ms(deadline) == 0 {
             break;
         }
     }
@@ -2086,7 +2280,7 @@ pub unsafe extern "C" fn kevent(
         n => unsafe { std::slice::from_raw_parts(changes, n as usize) },
     };
     let changes: Vec<Kevent64> = changes.iter().map(widen).collect();
-    match run(queue, &changes, nevents as usize, timeout, false) {
+    match run(queue, &changes, nevents as usize, timeout, false, false) {
         Ok(out) => {
             for (i, event) in out.iter().enumerate() {
                 // SAFETY: the caller states there is room for `nevents`, and
@@ -2124,6 +2318,8 @@ const _: () = {
 const KEVENT_FLAG_IMMEDIATE: u32 = 0x1;
 /// `KEVENT_FLAG_ERROR_EVENTS`: report only the changes' errors, without waiting.
 const KEVENT_FLAG_ERROR_EVENTS: u32 = 0x2;
+const KEVENT_FLAG_WORKQ: u32 = 0x20;
+const KEVENT_ID_FLAGS: u32 = 0x60400;
 
 /// A `kevent64` change as `kevent`'s, without the `ext` words, which `run`
 /// keeps on the registration.
@@ -2166,6 +2362,11 @@ pub unsafe extern "C" fn kevent64(
     flags: u32,
     timeout: *const libc::timespec,
 ) -> c_int {
+    if flags & KEVENT_FLAG_WORKQ != 0 && flags & KEVENT_ID_FLAGS == 0 {
+        // FIXME (ACCURACY): kernel-managed workqueue kqueues are unsupported.
+        crate::errno::set(libc::ENOTSUP);
+        return -1;
+    }
     static IMMEDIATE: libc::timespec = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -2189,7 +2390,7 @@ pub unsafe extern "C" fn kevent64(
         _ => &raw const IMMEDIATE,
     };
     let errors_only = flags & KEVENT_FLAG_ERROR_EVENTS != 0;
-    match run(queue, &changes, nevents as usize, timeout, errors_only) {
+    match run(queue, changes, nevents as usize, timeout, errors_only, true) {
         Ok(out) => {
             for (i, event) in out.iter().enumerate() {
                 // SAFETY: the caller states there is room for `nevents`, and
@@ -2205,28 +2406,37 @@ pub unsafe extern "C" fn kevent64(
     }
 }
 
-/// The receive rights an `EVFILT_MACHPORT` registration on `name` watches:
-/// the port itself, or every member of a port set, by name.
-///
-/// Resolved on every call rather than at registration, because Mach lets a
-/// set gain and lose members while a kqueue watches it.
-fn receivers(name: Name) -> Vec<(Name, Arc<Receiver>)> {
-    if let Some(port) = space::receiver(name) {
-        return vec![(name, port)];
+/// A note stays attached to the original object after the namespace changes.
+fn mach_note_vanished(registration: &Registration, mach_ports: &MachPorts) -> bool {
+    let name = registration.ident as Name;
+    match mach_ports.get(&registration.key()) {
+        Some(MachPort::Receive(original)) => {
+            space::receiver(name).is_none_or(|current| !Arc::ptr_eq(&current, original))
+        }
+        Some(MachPort::Set(set)) => set.retired(),
+        None => true,
     }
-    space::members(name)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|member| space::receiver(member).map(|port| (member, port)))
-        .collect()
+}
+
+fn registered_receivers(
+    registration: &Registration,
+    mach_ports: &MachPorts,
+) -> Vec<(Name, Arc<Receiver>)> {
+    match mach_ports.get(&registration.key()) {
+        Some(MachPort::Receive(receiver)) => {
+            vec![(registration.ident as Name, Arc::clone(receiver))]
+        }
+        Some(MachPort::Set(set)) => set.receivers(),
+        None => Vec::new(),
+    }
 }
 
 /// Every receive right an enabled level-triggered `EVFILT_MACHPORT`
 /// registration watches.
-fn watched_ports(registrations: &Registrations) -> Vec<Arc<Receiver>> {
+fn watched_ports(registrations: &Registrations, mach_ports: &MachPorts) -> Vec<Arc<Receiver>> {
     of_filter(registrations, EVFILT_MACHPORT)
-        .filter(|r| r.enabled && r.flags & EV_CLEAR == 0)
-        .flat_map(|r| receivers(r.ident as Name))
+        .filter(|r| r.enabled && !r.deferred_delete && r.flags & EV_CLEAR == 0)
+        .flat_map(|r| registered_receivers(r, mach_ports))
         .map(|(_, port)| port)
         .collect()
 }
@@ -2266,6 +2476,14 @@ exports::exports! {
         "kevent64" => kevent64,
     }
 }
+
+#[cfg(test)]
+#[path = "kqueue_specific_tests.rs"]
+mod specific_tests;
+
+#[cfg(test)]
+#[path = "kqueue/mach_tests.rs"]
+mod mach_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3424,6 +3642,28 @@ mod tests {
         space::destroy(set);
         space::destroy(port);
         // SAFETY: this test's own descriptor.
+        unsafe { crate::net::descriptor::close(queue) };
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_mach_queue_still_reports_new_arrivals_after_ev_clear() {
+        let queue = kqueue();
+        let (set, port) = port_in_set();
+        let receive = space::receiver(port).unwrap();
+        receive.set_queue_limit(1024).unwrap();
+        assert_eq!(watch_machport(queue, set), 0);
+        for id in 0..1024 {
+            post(port, id);
+        }
+        assert_eq!(collect(queue, None).0, 1);
+        assert_eq!(collect(queue, None).0, 0);
+        receive.receive(0).unwrap().expect("first queued message");
+        post(port, 1024);
+        assert_eq!(collect(queue, None).0, 1);
+        assert_eq!(collect(queue, None).0, 0);
+        space::destroy(set);
+        space::destroy(port);
         unsafe { crate::net::descriptor::close(queue) };
     }
 
