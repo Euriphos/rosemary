@@ -141,12 +141,60 @@ static void *completionWorker(void *unused) {
 static int transaction(const char *mode) {
     if (![CATransaction respondsToSelector:@selector(addCommitHandler:forPhase:)]) { puts("missing addCommitHandler:forPhase:"); return 3; }
     clear();
-    if (!strcmp(mode,"worker-completion")) {
+    if (!strcmp(mode,"getter") || !strcmp(mode,"set-twice") || !strcmp(mode,"set-nil")) {
+        BOOL getter=[CATransaction respondsToSelector:@selector(completionBlock)];
+        printf("getter=%d\n",!!getter);
+        [CATransaction begin];
+        [CATransaction setCompletionBlock:^{ mark('A'); }];
+        if (!strcmp(mode,"getter")) {
+            printf("outer getter=%d\n",getter && [CATransaction completionBlock]!=nil);
+            [CATransaction begin];printf("nested inherits=%d\n", getter && [CATransaction completionBlock]!=nil);
+            [CATransaction setCompletionBlock:nil];printf("nested after nil=%d\n",getter && [CATransaction completionBlock]!=nil);
+            [CATransaction commit];
+        } else if(!strcmp(mode,"set-twice")) [CATransaction setCompletionBlock:^{ mark('B'); }];
+        else [CATransaction setCompletionBlock:nil];
+        runloop(); report("before commit");
+        [CATransaction commit];runloop();report("after commit");
+    } else if(!strcmp(mode,"inner-drain")) {
+        [CATransaction begin]; add('H',1); [CATransaction begin];
+        [CATransaction setCompletionBlock:^{ mark('I'); }]; [CATransaction commit];runloop();report("inner tick");
+        [CATransaction commit];runloop();report("outer tick");
+    } else if(!strcmp(mode,"setter-in-phase1") || !strcmp(mode,"setter-in-phase5")) {
+        int ph=strstr(mode,"phase5") ? 5 : 1;
+        [CATransaction begin]; [CATransaction setCompletionBlock:^{ mark('A'); }];
+        [CATransaction addCommitHandler:^{ mark('H'); [CATransaction setCompletionBlock:^{ mark('B'); }]; [CATransaction setDisableActions:YES]; } forPhase:ph];
+        [CATransaction commit]; report("commit");
+        printf("disabled=%d\n",!![CATransaction disableActions]); runloop();report("tick");
+    } else if (!strcmp(mode,"worker-completion")) {
         pthread_t thread; if (pthread_create(&thread,NULL,completionWorker,NULL)) return 4;
         if(pthread_join(thread,NULL)) return 5;
         report("worker done"); runloop(); report("main tick");
     } else if (!strcmp(mode,"pending") || !strcmp(mode,"accepted-past") || !strcmp(mode,"rejected-past")) {
-        if (!strcmp(mode,"worker-completion")) {
+        if (!strcmp(mode,"getter") || !strcmp(mode,"set-twice") || !strcmp(mode,"set-nil")) {
+        BOOL getter=[CATransaction respondsToSelector:@selector(completionBlock)];
+        printf("getter=%d\n",!!getter);
+        [CATransaction begin];
+        [CATransaction setCompletionBlock:^{ mark('A'); }];
+        if (!strcmp(mode,"getter")) {
+            printf("outer getter=%d\n",getter && [CATransaction completionBlock]!=nil);
+            [CATransaction begin];printf("nested inherits=%d\n", getter && [CATransaction completionBlock]!=nil);
+            [CATransaction setCompletionBlock:nil];printf("nested after nil=%d\n",getter && [CATransaction completionBlock]!=nil);
+            [CATransaction commit];
+        } else if(!strcmp(mode,"set-twice")) [CATransaction setCompletionBlock:^{ mark('B'); }];
+        else [CATransaction setCompletionBlock:nil];
+        runloop(); report("before commit");
+        [CATransaction commit];runloop();report("after commit");
+    } else if(!strcmp(mode,"inner-drain")) {
+        [CATransaction begin]; add('H',1); [CATransaction begin];
+        [CATransaction setCompletionBlock:^{ mark('I'); }]; [CATransaction commit];runloop();report("inner tick");
+        [CATransaction commit];runloop();report("outer tick");
+    } else if(!strcmp(mode,"setter-in-phase1") || !strcmp(mode,"setter-in-phase5")) {
+        int ph=strstr(mode,"phase5") ? 5 : 1;
+        [CATransaction begin]; [CATransaction setCompletionBlock:^{ mark('A'); }];
+        [CATransaction addCommitHandler:^{ mark('H'); [CATransaction setCompletionBlock:^{ mark('B'); }]; [CATransaction setDisableActions:YES]; } forPhase:ph];
+        [CATransaction commit]; report("commit");
+        printf("disabled=%d\n",!![CATransaction disableActions]); runloop();report("tick");
+    } else if (!strcmp(mode,"worker-completion")) {
         pthread_t thread; if (pthread_create(&thread,NULL,completionWorker,NULL)) return 4;
         if(pthread_join(thread,NULL)) return 5;
         report("worker done"); runloop(); report("main tick");

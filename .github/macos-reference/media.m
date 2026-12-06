@@ -33,6 +33,16 @@ int main(int argc, char **argv) {
             }
             OSStatus status=CMVideoFormatDescriptionCreate(NULL,kCMVideoCodecType_H264,640,480,NULL,NULL);
             printf("null output create=%d\n",(int)status);
+        } else if (!strcmp(argv[1],"extension-types")) {
+            for(id ext in @[@"wrong",@[@1],@42]) {
+                CMVideoFormatDescriptionRef d=(void *)(uintptr_t)1;
+                OSStatus status=CMVideoFormatDescriptionCreate(NULL,kCMVideoCodecType_H264,640,480,(CFDictionaryRef)ext,&d);
+                printf("non-dictionary rc=%d out=%s\n",(int)status,d==(void *)(uintptr_t)1?"unchanged":d?"object":"nil");
+                if(!status && d && d!=(void *)(uintptr_t)1) CFRelease(d);
+            }
+        } else if (!strcmp(argv[1],"rational")) {
+            aperture(@{@"WidthRational":@[@600,@1],@"HeightRational":@[@440,@1],@"HorizontalOffsetRational":@[@3,@1],@"VerticalOffsetRational":@[@7,@1]}, "rational array");
+            aperture(@{@"Width":@600,@"Height":@440,@"HorizontalOffsetRational":@[@3,@1],@"VerticalOffsetRational":@[@7,@1]}, "mixed rational");
         } else if (!strcmp(argv[1],"aperture")) {
             aperture(nil,"no extension");
             aperture(@{@"Width":@600,@"Height":@440,@"HorizontalOffset":@3,@"VerticalOffset":@7},"integer");
