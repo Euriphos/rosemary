@@ -10,8 +10,31 @@ unsafe extern "C" {
     fn __cxa_atexit(func: *const (), arg: *mut c_void, dso: *const ()) -> c_int;
 }
 
-/// The DSO handle every guest destructor is registered against.
+/// The DSO handle for guest destructors registered with the host libSystem.
 static DSO_HANDLE: u8 = 0;
+
+fn register(handler: u64, arg: *mut c_void, dso: u64, owner: u64) -> c_int {
+    if darwin::libc_backend::using_builtin() {
+        if handler == 0 {
+            return -1;
+        }
+        // SAFETY: the callback trampoline accepts arg and remains mapped for
+        // the lifetime of the guest image that registered it.
+        let func = unsafe { std::mem::transmute::<u64, darwin::exit::Handler>(handler) };
+        return darwin::exit::register(func, arg, dso, owner);
+    }
+
+    darwin::stdio::register_cleanup();
+    // SAFETY: the published VM keeps the callback trampoline mapped. The
+    // address used as the host DSO handle belongs to this ELF or Mach-O.
+    unsafe {
+        __cxa_atexit(
+            handler as *const (),
+            arg,
+            &raw const DSO_HANDLE as *const (),
+        )
+    }
+}
 
 /// `int __cxa_atexit(void (*func)(void *), void *arg, void *dso_handle)`
 pub fn cxa_atexit(
@@ -20,24 +43,8 @@ pub fn cxa_atexit(
     _mem: &mut dyn GuestMemory,
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
-    // `arg` is passed through untouched.
     let handler = callbacks.substitute(symbol, ctx.rdi)?;
-    let arg = ctx.rsi as *mut c_void;
-
-    // Ahead of the handler, so stdio's flush runs after it as Darwin's does.
-    darwin::stdio::register_cleanup();
-    // SAFETY: `handler` is either null or an arm64 trampoline this runtime
-    // compiled and keeps mapped for the VM's lifetime - which is what
-    // `substitute` guarantees and what the published VM makes true past `main`.
-    // The DSO handle is our own static's address, so the host is never handed a
-    // guest one.
-    let rc = unsafe {
-        __cxa_atexit(
-            handler as *const (),
-            arg,
-            &raw const DSO_HANDLE as *const (),
-        )
-    };
+    let rc = register(handler, ctx.rsi as *mut c_void, ctx.rdx, ctx.rdi);
     super::set_int_return(ctx, rc);
     Ok(())
 }
@@ -49,9 +56,7 @@ pub fn cxa_atexit(
 /// does not export `atexit` dynamically at all - it lives in `libc_nonshared.a`,
 /// so there is nothing for a `dlsym` to find. See `darwin::passthrough`.
 ///
-/// The handler is registered through the three-argument form with a null
-/// argument. A function compiled to take none ignores the register it arrives
-/// in, under both ABIs in play here.
+/// A function compiled to take no arguments ignores the argument register.
 pub fn atexit(
     symbol: &str,
     ctx: &mut RegisterContext,
@@ -59,16 +64,7 @@ pub fn atexit(
     callbacks: &dyn Callbacks,
 ) -> Result<()> {
     let handler = callbacks.substitute(symbol, ctx.rdi)?;
-    // Ahead of the handler, so stdio's flush runs after it as Darwin's does.
-    darwin::stdio::register_cleanup();
-    // SAFETY: as `cxa_atexit`, whose obligations these are.
-    let rc = unsafe {
-        __cxa_atexit(
-            handler as *const (),
-            core::ptr::null_mut(),
-            &raw const DSO_HANDLE as *const (),
-        )
-    };
+    let rc = register(handler, core::ptr::null_mut(), 0, ctx.rdi);
     super::set_int_return(ctx, rc);
     Ok(())
 }
@@ -124,7 +120,7 @@ mod tests {
     }
 
     #[test]
-    fn the_handler_crosses_out_as_a_thunk_and_the_host_accepts_it() {
+    fn the_handler_crosses_out_as_a_thunk_and_can_be_registered() {
         let callbacks = Recording(std::cell::Cell::new(0));
         let mut ctx = RegisterContext::new();
         ctx.rdi = 0x1_0000_1234; // the guest's destructor
@@ -133,8 +129,7 @@ mod tests {
 
         cxa_atexit("___cxa_atexit", &mut ctx, &mut NoMemory, &callbacks).expect("register");
 
-        // What crossed out is the guest's own function pointer, and what the
-        // host got back is a success.
+        // Substitution identifies the guest's callback before registration.
         assert_eq!(callbacks.0.get(), 0x1_0000_1234);
         assert_eq!(ctx.rax as i32, 0);
     }

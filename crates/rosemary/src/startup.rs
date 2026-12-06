@@ -40,6 +40,8 @@ fn fill_dyld_sections(exec: &dyn Execution) {
 
 /// Run initializers and then the entry point, returning `main`'s status.
 pub fn run(exec: &dyn Execution) -> Result<i32, VmError> {
+    #[cfg(target_os = "linux")]
+    darwin::exit::set_process_cleanup(appkit::window::shutdown_wayland_video);
     // Before anything the program can fault in, which is everything below. The
     // image map goes with it.
     crate::fault::install();
