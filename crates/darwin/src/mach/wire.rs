@@ -1372,7 +1372,15 @@ fn unpack_portable_queue(parts: &[c_int]) -> std::io::Result<(VecDeque<Datagram>
     }
     let sequence = u32::from_le_bytes(metadata.bytes[..4].try_into().unwrap());
     let context = u64::from_le_bytes(metadata.bytes[4..].try_into().unwrap());
-    while let Some(mut packet) = receive_from_with_flags(*package, libc::MSG_DONTWAIT)? {
+    loop {
+        let mut packet = match receive_from_with_flags(*package, libc::MSG_DONTWAIT) {
+            Ok(Some(packet)) => packet,
+            Ok(None) => break,
+            // XNU reports the packer's socket close after draining the queued datagrams.
+            #[cfg(target_os = "macos")]
+            Err(error) if error.raw_os_error() == Some(libc::ECONNRESET) => break,
+            Err(error) => return Err(error),
+        };
         let pid = packet.bytes.get(..STATED_PID).ok_or_else(invalid)?;
         let pid = i32::from_ne_bytes(pid.try_into().expect("PID width"));
         packet.bytes.drain(..STATED_PID);
@@ -1933,6 +1941,33 @@ unsafe fn admit(msg: &libc::msghdr) -> Option<(Vec<c_int>, Option<PeerCredential
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn portable_queue_preserves_records_after_sender_closes() {
+        let (package, sender) = UnixDatagram::pair().unwrap();
+        let sequence = 42u32;
+        let context = 84u64;
+        let mut metadata = sequence.to_le_bytes().to_vec();
+        metadata.extend_from_slice(&context.to_le_bytes());
+        send_packet(sender.as_raw_fd(), None, &metadata, &[]).unwrap();
+        for (pid, bytes) in [(12i32, &b"first"[..]), (34, &b"second"[..])] {
+            let mut stored = pid.to_ne_bytes().to_vec();
+            stored.extend_from_slice(bytes);
+            send_packet(sender.as_raw_fd(), None, &stored, &[]).unwrap();
+        }
+        drop(sender);
+
+        let (mut held, restored_sequence, restored_context) =
+            unpack_portable_queue(&[package.into_raw_fd()]).unwrap();
+        assert_eq!((restored_sequence, restored_context), (sequence, context));
+        for (pid, bytes) in [(12, &b"first"[..]), (34, &b"second"[..])] {
+            let packet = held.pop_front().unwrap();
+            assert_eq!(packet.bytes, bytes);
+            assert_eq!(packet.peer.unwrap().pid, pid);
+        }
+        assert!(held.is_empty());
+    }
 
     #[test]
     fn local_notification_registration_lasts_through_peek_and_ends_on_consume_or_cancel() {
