@@ -32,6 +32,8 @@ pub unsafe extern "C" fn CGWindowServerCreateServerPort() -> u32 {
 
 use crate::define::{class_methods, methods};
 
+pub const COLOR_SPACE_DID_CHANGE: &str = "NSScreenColorSpaceDidChangeNotification";
+
 #[repr(C)]
 pub struct Screen {
     isa: *const c_void,
@@ -709,6 +711,46 @@ pub unsafe extern "C" fn CGDisplayIsBuiltin(_display: u32) -> u32 {
     0
 }
 
+/// Whether SkyLight's user preference forces grayscale output.
+///
+/// The public CoreGraphics entry reads the current-user, any-host
+/// `com.apple.CoreGraphics` domain. A number or string that looks true does
+/// not count: SkyLight checks the copied value against `kCFBooleanTrue`.
+#[expect(non_snake_case, reason = "the C spelling is the interface")]
+pub unsafe extern "C" fn CGDisplayUsesForceToGray() -> u8 {
+    // SkyLight probes HOME to trigger an automount before synchronizing.
+    // Keep an owned environment entry for the stat, not getenv's borrowed
+    // pointer, which a concurrent setenv may replace.
+    if let Some(home) = darwin::env::entries()
+        .into_iter()
+        .find(|entry| entry.as_bytes().starts_with(b"HOME="))
+    {
+        let mut metadata = darwin::stat::Stat::default();
+        // SAFETY: the prefix exists, and the remaining bytes keep their NUL.
+        unsafe { darwin::stat::stat(home.as_ptr().add(5), &mut metadata) };
+    }
+    let name = |text| corefoundation::base::interned_name(text) as CFTypeRef;
+    let application = name("com.apple.CoreGraphics");
+    let user = name("kCFPreferencesCurrentUser");
+    let host = name("*");
+    corefoundation::preferences::CFPreferencesSynchronize(application, user, host);
+    // SAFETY: the domain, key, and scope are live interned CFStrings.
+    let value = unsafe {
+        corefoundation::preferences::CFPreferencesCopyValue(
+            name("DisplayUseForcedGray"),
+            application,
+            user,
+            host,
+        )
+    };
+    let enabled = value == corefoundation::collections::boolean(true);
+    if !value.is_null() {
+        // SAFETY: the Copy function transferred one reference to us.
+        unsafe { corefoundation::api::CFRelease(value) };
+    }
+    u8::from(enabled)
+}
+
 /// `CGDirectDisplayID CGDisplayPrimaryDisplay(CGDirectDisplayID)`
 ///
 /// With no mirroring modelled, every display is its own primary.
@@ -1294,6 +1336,50 @@ pub(crate) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forced_gray_reads_only_the_boolean_true_in_the_graphics_domain() {
+        // CFPreferences' test directory is process-wide. Set it in an
+        // isolated instance rather than writing to the developer's domain.
+        const CHILD_DIRECTORY: &str = "ROSEMARY_TEST_FORCED_GRAY_PREFS";
+        let Some(directory) = std::env::var_os(CHILD_DIRECTORY) else {
+            let directory = std::env::temp_dir()
+                .join(format!("rosemary-test-forced-gray-{}", std::process::id()));
+            std::fs::create_dir(&directory).unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "screen::tests::forced_gray_reads_only_the_boolean_true_in_the_graphics_domain",
+                ])
+                .env(CHILD_DIRECTORY, &directory)
+                .output()
+                .unwrap();
+            std::fs::remove_dir_all(&directory).unwrap();
+            assert!(
+                child.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+            return;
+        };
+        use corefoundation::{plist::Value, preferences};
+        crate::bootstrap();
+        preferences::set_directory(directory.into());
+        let key = "DisplayUseForcedGray";
+        preferences::set_value(preferences::GLOBAL, key, Some(Value::Bool(true)));
+        for (value, expected) in [
+            (None, 0),
+            (Some(Value::Bool(true)), 1),
+            (Some(Value::Bool(false)), 0),
+            (Some(Value::Integer(1)), 0),
+            (Some(Value::String("true".into())), 0),
+            (None, 0),
+        ] {
+            preferences::set_value("com.apple.CoreGraphics", key, value);
+            assert_eq!(unsafe { CGDisplayUsesForceToGray() }, expected);
+        }
+    }
 
     #[test]
     fn display_units_and_masks_survive_reordering_and_reject_disconnected_ids() {
