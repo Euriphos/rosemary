@@ -1,5 +1,5 @@
 //! The guest's exit handlers: `atexit`, `atexit_b` and `__cxa_atexit` in one list
-//! this crate owns, run from one host exit hook.
+//! this crate owns. Normal guest exit drains it before entering host libc.
 //!
 //! Owned rather than handed to the host's `__cxa_atexit` for two reasons. One list
 //! keeps Darwin's order across all three registration calls, with stdio's flush
@@ -27,6 +27,7 @@ struct Entry {
 
 /// Last registered last; run from the end.
 static ENTRIES: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+static PROCESS_CLEANUP: Mutex<Option<fn() -> bool>> = Mutex::new(None);
 
 fn entries() -> MutexGuard<'static, Vec<Entry>> {
     ENTRIES.lock().unwrap_or_else(|e| e.into_inner())
@@ -80,6 +81,35 @@ fn run(wanted: impl Fn(&Entry) -> bool) {
 /// handler for a null one.
 pub fn finalize(dso: u64) {
     run(|e| dso == 0 || e.dso == dso);
+}
+
+/// Install the runtime's host cleanup, after the guest's exit handlers and
+/// before libc begins destroying this thread's host thread-local storage. The
+/// cleanup returns false if host destructors cannot run safely.
+pub fn set_process_cleanup(cleanup: fn() -> bool) {
+    *PROCESS_CLEANUP.lock().unwrap_or_else(|e| e.into_inner()) = Some(cleanup);
+}
+
+/// Complete a normal guest exit. The caller arranges any guest thread-local
+/// termination that must precede the process's exit handlers.
+pub fn exit_process(status: c_int) -> ! {
+    finalize(0);
+    let cleanup = PROCESS_CLEANUP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(cleanup) = cleanup {
+        let safe_to_finalize_host = cleanup();
+        finalize(0);
+        if !safe_to_finalize_host {
+            crate::stdio::flush_at_exit();
+            // SAFETY: the guest's exit handlers and stdio cleanup have
+            // completed. This exit cannot safely run library finalizers.
+            unsafe { libc::_exit(status) }
+        }
+    }
+    // SAFETY: ends the process with its remaining host handlers.
+    unsafe { libc::exit(status) }
 }
 
 /// `__cxa_finalize_ranges`: the handlers whose code or DSO handle lies in one of

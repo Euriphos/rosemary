@@ -2572,6 +2572,10 @@ pub mod video {
             if *up {
                 // This thread now owns the event queue: see [`super::pump`].
                 super::claim_video_thread();
+                HOST_WAYLAND.store(
+                    is_video_driver(c"wayland"),
+                    std::sync::atomic::Ordering::Release,
+                );
                 apply_presence(presence());
             }
         }
@@ -2579,6 +2583,7 @@ pub mod video {
     }
 
     static VIDEO_UP: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    static HOST_WAYLAND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     /// How the host presents this process, as `NSApplicationActivationPolicy`
     /// does: in the Dock, as an agent without one, or not at all.
@@ -2638,7 +2643,31 @@ pub mod video {
             unsafe { quit(super::init::VIDEO) };
         }
         *up = false;
+        HOST_WAYLAND.store(false, std::sync::atomic::Ordering::Release);
         super::release_video_thread();
+    }
+
+    /// Complete deferred native window destruction before SDL's video quit.
+    /// SDL would otherwise destroy its remaining windows even if an active
+    /// Vulkan swapchain or initializer still depends on them.
+    #[cfg(target_os = "linux")]
+    pub fn quit_after_window_teardown() -> bool {
+        if !is_video_thread() {
+            return false;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            vulkan::service_surface_requests();
+            if vulkan::surfaces_retired() {
+                quit_video();
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                eprintln!("rosemary: timed out retiring window surfaces before video shutdown");
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     /// Vulkan surfaces for a window SDL already owns.
@@ -2753,6 +2782,17 @@ pub mod video {
             // video subsystem, not again on every failed surface retry.
             loaded_library: Option<Option<CString>>,
         }
+
+        impl Surfaces {
+            fn retired(&self) -> bool {
+                self.requests.is_empty()
+                    && self.converted.is_empty()
+                    && self.pending_windows.is_empty()
+                    && self.destruction.is_empty()
+                    && self.active_initializers.is_empty()
+            }
+        }
+
         static SURFACES: LazyLock<Mutex<Surfaces>> = LazyLock::new(|| {
             Mutex::new(Surfaces {
                 requests: HashMap::new(),
@@ -3206,12 +3246,7 @@ pub mod video {
                 return;
             }
             let mut state = SURFACES.lock().expect("SDL Vulkan surfaces");
-            if !state.requests.is_empty()
-                || !state.converted.is_empty()
-                || !state.pending_windows.is_empty()
-                || !state.destruction.is_empty()
-                || !state.active_initializers.is_empty()
-            {
+            if !state.retired() {
                 return;
             }
             if state.loaded_library.take().is_some()
@@ -3220,6 +3255,11 @@ pub mod video {
                 // SAFETY: all SDL Vulkan surfaces and windows have retired.
                 unsafe { unload() };
             }
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(super) fn surfaces_retired() -> bool {
+            SURFACES.lock().expect("SDL Vulkan surfaces").retired()
         }
 
         fn destroy_surface_now(instance: u64, surface: u64) {
@@ -3500,6 +3540,20 @@ pub mod video {
             .get(&(window as usize))
             .filter(|live| !live.retired)
             .map(|live| live.id)
+    }
+
+    /// Windows known to SDL, including windows whose framework object has
+    /// already been deallocated. Use only on the video owner thread.
+    #[cfg(target_os = "linux")]
+    pub fn live_windows() -> Vec<(Window, u32)> {
+        assert!(is_video_thread());
+        LIVE_WINDOWS
+            .lock()
+            .expect("live SDL windows")
+            .iter()
+            .filter(|(_, live)| !live.retired)
+            .map(|(&window, live)| (window as Window, live.id))
+            .collect()
     }
 
     /// A window may still physically exist while AppKit is tearing it down.
@@ -4982,6 +5036,32 @@ pub mod video {
         vulkan::service_surface_requests();
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    #[test]
+    fn video_owner_finishes_deferred_window_destruction_before_quitting() {
+        if !crate::isolated::run_here_with_dummy_video() {
+            return;
+        }
+        let window = create_window(c"video shutdown", 120, 90, 0).unwrap();
+        let id = window_id(window);
+        let retired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        assert!(vulkan::hold_window_until(window, retired.clone()));
+        destroy_window(window);
+        assert_eq!(window_from_id(id), window);
+
+        let renderer = std::thread::spawn(move || {
+            // A non-owner cannot bypass the pending window's lifetime token.
+            assert!(!quit_after_window_teardown());
+            assert!(video_up());
+            retired.store(true, std::sync::atomic::Ordering::Release);
+        });
+        assert!(quit_after_window_teardown());
+        renderer.join().unwrap();
+        assert!(vulkan::test_pending_windows().is_empty());
+        assert!(!video_up());
+        assert!(!is_video_thread());
+    }
+
     #[cfg(test)]
     #[test]
     fn frozen_popup_family_rejects_late_children_and_vulkan_initializers() {
@@ -5667,8 +5747,8 @@ pub mod video {
     }
 
     /// Whether the host's own windows are Wayland's.
-    pub(crate) fn host_is_wayland() -> bool {
-        is_video_driver(c"wayland")
+    pub fn host_is_wayland() -> bool {
+        HOST_WAYLAND.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Whether SDL's video driver is X11's. Its window hit-test events
