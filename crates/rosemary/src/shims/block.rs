@@ -246,6 +246,55 @@ fn qsort_b(
     Ok(())
 }
 
+/// `int mergesort_b(void *, size_t, size_t, int (^)(const void *, const void *))`.
+fn mergesort_b(
+    symbol: &str,
+    ctx: &mut RegisterContext,
+    mem: &mut dyn GuestMemory,
+    callbacks: &dyn Callbacks,
+) -> Result<()> {
+    use crate::abi::{ArgType as T, aggregate::Shape};
+
+    const LINK_BYTES: u64 = size_of::<u64>() as u64;
+    let (base, count, width, block) = (ctx.rdi, ctx.rsi, ctx.rdx, ctx.rcx);
+    // These arguments are rejected, or require no comparisons, before any
+    // comparator call. In particular an empty sort may receive a null block.
+    let compares = count > 1
+        && width >= LINK_BYTES / 2
+        && count
+            .checked_mul(width)
+            .and_then(|n| n.checked_add(LINK_BYTES))
+            .is_some();
+    if compares && block != 0 {
+        let at = block.wrapping_add(INVOKE_OFFSET);
+        let invoke = read_u64(symbol, mem, at)?;
+        let signature = crate::thunk::ThunkSignature::new(
+            vec![Shape::Scalar(T::Pointer); 3],
+            Some(Shape::Scalar(T::SignedWord)),
+        )
+        .expect("a block comparator has a scalar ABI");
+        // Block_copy may have substituted an untyped invoke on this literal.
+        let typed =
+            callbacks.substitute_typed(symbol, callbacks.unsubstitute(invoke), signature)?;
+        if typed != invoke {
+            mem.write(at, &typed.to_le_bytes())
+                .map_err(|_| bad_pointer(symbol, at))?;
+        }
+    }
+    // SAFETY: the native entry point takes these four arguments and returns a C int.
+    let host: unsafe extern "C" fn(*mut c_void, usize, usize, *const c_void) -> i32 =
+        unsafe { std::mem::transmute(host_or_refuse(symbol)?) };
+    super::set_int_return(ctx, unsafe {
+        host(
+            base as *mut c_void,
+            count as usize,
+            width as usize,
+            block as *const c_void,
+        )
+    });
+    Ok(())
+}
+
 /// `void dyld_get_image_versions(const struct mach_header *, void (^)(dyld_platform_t,
 /// uint32_t, uint32_t))`: the block is called before the function returns.
 fn dyld_get_image_versions(
@@ -566,6 +615,7 @@ pub fn shim_for(name: &str) -> Option<Shim> {
         }
         "xpc_array_apply" => Some(bind!(callback "xpc_array_apply" => object_and_applier)),
         "qsort_b" => Some(bind!(callback "qsort_b" => qsort_b)),
+        "mergesort_b" => Some(bind!(callback "mergesort_b" => mergesort_b)),
         "dyld_get_image_versions" => {
             Some(bind!(callback "dyld_get_image_versions" => dyld_get_image_versions))
         }
