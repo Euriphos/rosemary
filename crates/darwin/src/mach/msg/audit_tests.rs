@@ -50,9 +50,10 @@ fn receive(port: Name, selector: u32, buffer: &mut [u8], large: bool) -> i32 {
 #[test]
 fn selected_trailers_have_native_packed_layout_sender_identity_sequence_and_context() {
     let port = port();
-    space::receiver(port)
-        .unwrap()
-        .set_context(0x1234_5678_9abc_def0);
+    assert_eq!(
+        space::mach_port_set_context(space::TASK_SELF, port, 0x1234_5678_9abc_def0),
+        0
+    );
     let token = crate::audit::current_token().unwrap();
     for (sequence, (selector, length)) in [
         (0, 8),
@@ -106,9 +107,10 @@ fn selected_trailers_have_native_packed_layout_sender_identity_sequence_and_cont
 #[test]
 fn a_large_peek_keeps_sequence_and_moving_the_receiver_resets_context_and_sequence() {
     let port = port();
-    space::receiver(port)
-        .unwrap()
-        .set_context(0x3141_5926_5358_9793);
+    assert_eq!(
+        space::mach_port_set_context(space::TASK_SELF, port, 0x3141_5926_5358_9793),
+        0
+    );
     let mut output = [0u8; 128];
     post(port, 0);
     assert_eq!(receive(port, 3, &mut output, false), 0);
@@ -134,7 +136,69 @@ fn a_large_peek_keeps_sequence_and_moving_the_receiver_resets_context_and_sequen
 }
 
 #[test]
+fn a_strict_guard_hides_the_query_but_keeps_context_in_the_receive_trailer() {
+    #[repr(C)]
+    struct Options {
+        flags: u32,
+        qlimit: u32,
+        reserved: [u64; 2],
+    }
+    let options = Options {
+        flags: 0x31, // context as guard, insert send right, strict guard
+        qlimit: 0,
+        reserved: [0; 2],
+    };
+    let guard = 0x0fed_cba9_8765_4321;
+    let mut name = MACH_PORT_NULL;
+    assert_eq!(
+        unsafe {
+            space::mach_port_construct(
+                space::TASK_SELF,
+                (&raw const options).cast(),
+                guard,
+                &raw mut name,
+            )
+        },
+        KERN_SUCCESS
+    );
+    let mut context = u64::MAX;
+    assert_eq!(
+        unsafe { space::mach_port_get_context(space::TASK_SELF, name, &raw mut context) },
+        KERN_SUCCESS
+    );
+    assert_eq!(context, 0);
+    post(name, 12);
+    let mut output = [0u8; 128];
+    assert_eq!(receive(name, 4, &mut output, false), MACH_MSG_SUCCESS);
+    assert_eq!(
+        u64::from_le_bytes(output[HEADER + 52..HEADER + 60].try_into().unwrap()),
+        guard
+    );
+    assert_eq!(
+        unsafe { space::mach_port_destruct(space::TASK_SELF, name, -1, guard) },
+        KERN_SUCCESS
+    );
+}
+
+#[test]
 fn audit_identity_is_snapshotted_before_later_task_credential_changes() {
+    const ISOLATED: &str = "ROSEMARY_TEST_AUDIT_CREDENTIAL_CHANGE";
+    if std::env::var_os(ISOLATED).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "mach::msg::audit_tests::audit_identity_is_snapshotted_before_later_task_credential_changes"])
+            .env(ISOLATED, "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        // This fixture changes process-wide credentials. The other audit
+        // fixtures can continue running concurrently in the parent.
+        return;
+    }
     struct Restore(server::credentials::Credentials);
     impl Drop for Restore {
         fn drop(&mut self) {
