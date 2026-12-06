@@ -311,7 +311,11 @@ mod tests {
             .expect("a message");
         let fd = message.take_fd(0).expect("the moved port");
         let queue = (0..queue_count)
-            .map(|index| message.take_fd(index + 1).expect("receive queue descriptor"))
+            .map(|index| {
+                message
+                    .take_fd(index + 1)
+                    .expect("receive queue descriptor")
+            })
             .collect();
         // SAFETY: the descriptors just taken, for the socket bound to `address`.
         let adopted = unsafe { Receiver::adopt(fd, -1, Vec::new(), true, address, queue, None) }
