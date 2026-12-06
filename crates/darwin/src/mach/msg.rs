@@ -859,7 +859,10 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>, descriptor_li
     };
 
     let mut pending = Vec::new();
-    let failure = |pending: Vec<Pending>, code: i32| -> i32 {
+    let failure = |pending: Vec<Pending>, claims: Vec<std::os::fd::OwnedFd>, code: i32| -> i32 {
+        // These descriptors are only for the unsent message. Free them before
+        // restoration, which may need fresh receive transport descriptors.
+        drop(claims);
         for held in pending {
             held.restore();
         }
@@ -877,7 +880,7 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>, descriptor_li
             pending.extend(held);
             reference
         }
-        Err(code) => return failure(pending, code),
+        Err(code) => return failure(pending, claims, code),
     };
 
     let complex = bits & BITS_COMPLEX != 0;
@@ -887,17 +890,17 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>, descriptor_li
 
     if complex {
         if size < HEADER + BODY {
-            return failure(pending, MACH_SEND_INVALID_DATA);
+            return failure(pending, claims, MACH_SEND_INVALID_DATA);
         }
         let count = word(&bytes, HEADER) as usize;
         if count > MAX_RIGHTS {
-            return failure(pending, MACH_SEND_TOO_LARGE);
+            return failure(pending, claims, MACH_SEND_TOO_LARGE);
         }
         payload_at = HEADER + BODY;
         for _ in 0..count {
             let at = payload_at;
             if size < at + DESCRIPTOR {
-                return failure(pending, MACH_SEND_INVALID_DATA);
+                return failure(pending, claims, MACH_SEND_INVALID_DATA);
             }
             match bytes[at + DESCRIPTOR_TYPE_AT] {
                 DESCRIPTOR_PORT => {
@@ -909,19 +912,19 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>, descriptor_li
                             pending.extend(held);
                             descriptors.push(reference);
                         }
-                        Err(code) => return failure(pending, code),
+                        Err(code) => return failure(pending, claims, code),
                     }
                     payload_at += DESCRIPTOR;
                 }
                 kind @ (DESCRIPTOR_OOL | DESCRIPTOR_OOL_VOLATILE) => {
                     if size < at + OOL_DESCRIPTOR {
-                        return failure(pending, MACH_SEND_INVALID_DATA);
+                        return failure(pending, claims, MACH_SEND_INVALID_DATA);
                     }
                     let address = qword(&bytes, at);
                     let deallocate = bytes[at + OOL_DEALLOCATE_AT] != 0;
                     let copy = bytes[at + OOL_COPY_AT];
                     if !matches!(copy, PHYSICAL_COPY | VIRTUAL_COPY) {
-                        return failure(pending, MACH_SEND_INVALID_TYPE);
+                        return failure(pending, claims, MACH_SEND_INVALID_TYPE);
                     }
                     let length = u64::from(word(&bytes, at + OOL_SIZE_AT));
                     let (mut reference, held) = if length == 0 {
@@ -938,9 +941,9 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>, descriptor_li
                         let snapshot = match super::entry::snapshot(address, length) {
                             Ok(snapshot) => snapshot,
                             Err(KERN_RESOURCE_SHORTAGE) => {
-                                return failure(pending, MACH_MSG_VM_KERNEL);
+                                return failure(pending, claims, MACH_MSG_VM_KERNEL);
                             }
-                            Err(_) => return failure(pending, MACH_SEND_INVALID_MEMORY),
+                            Err(_) => return failure(pending, claims, MACH_SEND_INVALID_MEMORY),
                         };
                         if deallocate {
                             // Copy-in consumes the source before validating later rights.
@@ -969,20 +972,20 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>, descriptor_li
                 }
                 DESCRIPTOR_OOL_PORTS => {
                     if size < at + OOL_DESCRIPTOR {
-                        return failure(pending, MACH_SEND_INVALID_DATA);
+                        return failure(pending, claims, MACH_SEND_INVALID_DATA);
                     }
                     let address = qword(&bytes, at);
                     let array_count = word(&bytes, at + OOL_SIZE_AT) as usize;
                     if count + array_rights.len() + array_count > MAX_RIGHTS {
-                        return failure(pending, MACH_SEND_TOO_LARGE);
+                        return failure(pending, claims, MACH_SEND_TOO_LARGE);
                     }
                     let disposition = u32::from(bytes[at + DESCRIPTOR_DISPOSITION_AT]);
                     if arrives_as(disposition) == 0 {
-                        return failure(pending, MACH_SEND_INVALID_TYPE);
+                        return failure(pending, claims, MACH_SEND_INVALID_TYPE);
                     }
                     let mut names = vec![0; array_count * size_of::<Name>()];
                     if !names.is_empty() && super::local::read(address, &mut names).is_err() {
-                        return failure(pending, MACH_SEND_INVALID_MEMORY);
+                        return failure(pending, claims, MACH_SEND_INVALID_MEMORY);
                     }
                     let deallocate = !names.is_empty() && bytes[at + OOL_DEALLOCATE_AT] != 0;
                     if deallocate {
@@ -1005,7 +1008,7 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>, descriptor_li
                                 pending.extend(held);
                                 array_rights.push(reference);
                             }
-                            Err(code) => return failure(pending, code),
+                            Err(code) => return failure(pending, claims, code),
                         }
                     }
                     if deallocate {
@@ -1018,7 +1021,7 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>, descriptor_li
                 }
                 kind => {
                     announce_unsupported_descriptor(kind);
-                    return failure(pending, MACH_SEND_INVALID_TYPE);
+                    return failure(pending, claims, MACH_SEND_INVALID_TYPE);
                 }
             }
         }
@@ -1039,6 +1042,7 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>, descriptor_li
         .checked_sub(fds.len() + usize::from(needs_token))
         .filter(|_| wire_len <= wire::MAX_MESSAGE)
     else {
+        drop(claims);
         let mut status = MACH_SEND_TOO_LARGE;
         for held in pending {
             status |= held.return_to_sender(msg, &bytes);

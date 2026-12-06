@@ -41,9 +41,9 @@ impl Fileport {
         if self.wire_flags() != other.wire_flags() {
             return Some(false);
         }
-        let _host = crate::syscall::ScopedHostSyscallContext::new();
         #[cfg(target_os = "linux")]
         {
+            let _host = crate::syscall::ScopedHostSyscallContext::new();
             /// Linux uapi `F_LINUX_SPECIFIC_BASE + 3`.
             const F_DUPFD_QUERY: libc::c_int = 1027;
             // SAFETY: both fileports own live descriptors.
@@ -80,6 +80,7 @@ struct FileMetadata {
 }
 
 fn metadata(fd: libc::c_int) -> Option<FileMetadata> {
+    let _host = crate::syscall::ScopedHostSyscallContext::new();
     let _errno = crate::errno::Held::now();
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -92,7 +93,10 @@ fn metadata(fd: libc::c_int) -> Option<FileMetadata> {
 }
 
 #[cfg(target_os = "macos")]
-struct HostFileport(libc::mach_port_t);
+struct HostFileport {
+    name: libc::mach_port_t,
+    owner_pid: i32,
+}
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
@@ -116,13 +120,24 @@ impl HostFileport {
         if unsafe { host_fileport_makeport(fd, &mut port) } != 0 {
             return Err(crate::errno::get());
         }
-        Ok(Self(port))
+        Ok(Self {
+            name: port,
+            owner_pid: crate::process::host_self(),
+        })
+    }
+
+    fn belongs_here(&self) -> bool {
+        self.owner_pid == crate::process::host_self()
     }
 
     fn makefd(&self) -> Result<OwnedFd, libc::c_int> {
+        // A copied Rust value is not a send right in the fork child's task.
+        if !self.belongs_here() {
+            return Err(libc::EINVAL);
+        }
         let _host = crate::syscall::ScopedHostSyscallContext::new();
         // XNU returns a newly owned descriptor with FP_CLOEXEC.
-        let fd = unsafe { host_fileport_makefd(self.0) };
+        let fd = unsafe { host_fileport_makefd(self.name) };
         if fd < 0 {
             return Err(crate::errno::get());
         }
@@ -133,10 +148,13 @@ impl HostFileport {
 #[cfg(target_os = "macos")]
 impl Drop for HostFileport {
     fn drop(&mut self) {
+        if !self.belongs_here() {
+            return;
+        }
         let _host = crate::syscall::ScopedHostSyscallContext::new();
         let _errno = crate::errno::Held::now();
         // SAFETY: the host call created a send right in the current host task.
-        unsafe { host_mach_port_deallocate(HOST_MACH_TASK_SELF, self.0) };
+        unsafe { host_mach_port_deallocate(HOST_MACH_TASK_SELF, self.name) };
     }
 }
 
@@ -222,7 +240,13 @@ pub(crate) fn adopt(identity: u64, fd: OwnedFd, flags: u32) -> Result<Arc<Filepo
 
 pub(crate) fn lookup(name: Name) -> Option<Arc<Fileport>> {
     space::with_right(name, |right| match right {
-        space::Right::Fileport { fileport, .. } => Some(fileport.clone()),
+        space::Right::Fileport { fileport, .. } => {
+            #[cfg(target_os = "macos")]
+            if !fileport.port.belongs_here() {
+                return None;
+            }
+            Some(fileport.clone())
+        }
         _ => None,
     })
     .flatten()
@@ -371,6 +395,50 @@ mod tests {
         assert_eq!(space::mach_port_deallocate(space::TASK_SELF, port), 0);
         assert_eq!(fileport_makefd(port), -1);
         assert_eq!(crate::errno::get(), libc::EINVAL);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_native_fileport_belongs_to_its_creating_task_across_fork() {
+        const CHILD: &str = "ROSEMARY_FILEPORT_FORK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "mach::fileport::tests::a_native_fileport_belongs_to_its_creating_task_across_fork", "--nocapture"])
+                .env(CHILD, "1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let source = regular_file();
+        let port = HostFileport::new(source.as_raw_fd()).unwrap();
+        assert!(port.belongs_here());
+        // The fork child only checks ownership, drops the inherited wrapper
+        // and exits directly; it does not enter the runtime's port registry.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            let rejected =
+                !port.belongs_here() && port.makefd().is_err_and(|err| err == libc::EINVAL);
+            drop(port);
+            unsafe { libc::_exit(if rejected { 0 } else { 1 }) };
+        }
+        assert!(child > 0);
+        let mut status = 0;
+        loop {
+            let waited = unsafe { libc::waitpid(child, &mut status, 0) };
+            if waited == child {
+                break;
+            }
+            assert_eq!(crate::errno::get(), libc::EINTR);
+        }
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 0);
+        assert!(port.belongs_here());
+        let copied = port
+            .makefd()
+            .expect("parent still owns the native send right");
+        assert_ne!(
+            unsafe { libc::fcntl(copied.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
+            0
+        );
     }
 
     #[cfg(target_os = "macos")]
