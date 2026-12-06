@@ -44,4 +44,13 @@ p=subprocess.run([shm],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=1
 (out/'native-shm-names.rc').write_text(str(p.returncode)+chr(10))
 print(p.stdout.decode(),flush=True)
 if p.returncode:sys.exit(1)
+resources = out / 'native-resource-decisions'
+subprocess.run(['xcrun', 'clang', '-arch', 'x86_64', '-std=c17', '-Wall', '-Wextra', '-Werror',
+                '-Wno-deprecated-declarations', Path(__file__).with_name('native-resource-decisions.c'),
+                '-o', resources], check=True)
+observed = subprocess.run([resources], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
+(out / 'native-resource-decisions.log').write_bytes(observed.stdout)
+(out / 'native-resource-decisions.rc').write_text(str(observed.returncode) + chr(10))
+print(observed.stdout.decode(), flush=True)
+if observed.returncode:sys.exit(1)
 if any(int((out/(name+'.rc')).read_text()) for name in profiles):sys.exit(1)
