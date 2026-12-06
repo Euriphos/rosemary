@@ -14,7 +14,8 @@ CASES = (
     ("bundle", "direct"),
     ("ports", "construction"),
     ("ports", "moved-context"),
-    ("ports", "empty-set"),
+    ("ports", "empty-set"), ("events", "all"), ("extra", "all"),
+    ("colors", "light"), ("colors", "dark"),
 )
 
 
@@ -34,6 +35,8 @@ def make_bundle(path):
     for relative in (
         "Docs/shared.txt", "Docs/collision.txt", "de.lproj/Docs/collision.txt",
         "de.lproj/Docs/title.txt", "en.lproj/Docs/title.txt", "en.lproj/Docs/only-en.txt",
+        "de.lproj/Single/one.txt", "de.lproj/Docs/Nested/key.txt", "Base.lproj/Docs/base.txt",
+        "de.lproj/Docs/variant.txt", "de.lproj/Docs/variant-macos.txt",
     ):
         item = resources / relative
         item.parent.mkdir(parents=True, exist_ok=True)
@@ -69,7 +72,9 @@ def main():
     )}
     print(json.dumps(host, indent=2), flush=True)
     for name, file, flags in (("bundle", "bundle.m", ["-framework", "Foundation"]),
-                              ("ports", "ports.c", [])):
+                              ("ports", "ports.c", []), ("events", "events.c", []),
+                              ("extra", "extra.m", ["-framework", "Foundation"]),
+                              ("colors", "colors.m", ["-framework", "AppKit", "-framework", "Foundation"])):
         command = ["xcrun", "--sdk", "macosx", "clang", "-arch", "x86_64",
                    "-mmacosx-version-min=10.15", "-O1", "-Wall", "-Wextra",
                    str(HERE / file), *flags, "-o", str(out / name)]
@@ -80,7 +85,10 @@ def main():
         make_bundle(bundle)
         for name, case in CASES:
             binary = out / name
-            command = [str(binary), *([str(bundle)] if name == "bundle" else []), case]
+            extra_args = [str(bundle)] if name in ("extra","bundle") else []
+            if name not in ("extra","events"):
+                extra_args.append(case)
+            command = [str(binary), *extra_args]
             observation = observe(command)
             rows.append({"probe": name, "case": case, "binary_sha256": sha256(binary), **observation})
             print(name, case, "exit", observation["exit"], flush=True)
