@@ -1384,6 +1384,45 @@ mod tests {
     }
 
     #[test]
+    fn geometry_globals_have_distinct_stable_storage_in_their_frameworks() {
+        if !using_builtin() {
+            return;
+        }
+        let flat = provider();
+        let foundation = darwin::images::open(Some("Foundation")).unwrap();
+        let graphics = darwin::images::open(Some("CoreGraphics")).unwrap();
+        let mut addresses = std::collections::BTreeSet::new();
+        for (owner, name, doubles) in [
+            (foundation, "NSZeroPoint", 2),
+            (foundation, "NSZeroSize", 2),
+            (foundation, "NSZeroRect", 4),
+            (foundation, "NSEdgeInsetsZero", 4),
+            (graphics, "CGPointZero", 2),
+            (graphics, "CGSizeZero", 2),
+            (graphics, "CGRectZero", 4),
+        ] {
+            use machish::fixups::{LibraryRef, SymbolRef};
+            use machish::resolve::SymbolProvider;
+            let name_with_prefix = format!("_{name}");
+            let imported = flat
+                .resolve(&SymbolRef {
+                    name: &name_with_prefix,
+                    library: LibraryRef::Flat,
+                    weak_import: false,
+                })
+                .expect(name)
+                .addr;
+            assert_eq!(darwin::images::symbol(owner, name), Some(imported));
+            assert_eq!(data(name), Some(imported));
+            assert!(addresses.insert(imported), "{name} has its own storage");
+            assert!(imported.is_multiple_of(align_of::<f64>() as u64));
+            // SAFETY: the owner publishes a direct struct with this many doubles.
+            let words = unsafe { std::slice::from_raw_parts(imported as *const u64, doubles) };
+            assert!(words.iter().all(|word| *word == 0));
+        }
+    }
+
+    #[test]
     fn system_configuration_handles_resolve_the_same_proxy_api_as_flat_imports() {
         if !using_builtin() {
             return;
