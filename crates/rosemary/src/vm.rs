@@ -1003,7 +1003,7 @@ impl Vm {
                             .map_err(|e| match e {
                                 VmError::NoCode { pc, from: None } => VmError::NoCode {
                                     pc,
-                                    from: from.map(|mut t| {
+                                    from: from.take().map(|mut t| {
                                         t.at = self.program.locate(t.pc);
                                         t
                                     }),
@@ -1015,6 +1015,11 @@ impl Vm {
                     lifted
                 }
             };
+            // A retirement may have landed after the first catch-up while
+            // this thread was looking up or publishing its local rows.
+            if state.code().catch_up() || translation.is_superseded() {
+                continue;
+            }
             ctx.rip = pc;
             // Where a region that ends in a `ret`, a jump or a call out of
             // itself looks its own successor up, instead of coming back here to
@@ -1345,6 +1350,7 @@ impl Vm {
             return Ok(Redirect::Call);
         }
         crate::stats::record_dispatch(false);
+        let decided_at = crate::dispatch::generation();
 
         // A pointer read out of an import slot: the same host function the
         // import would have reached, so service it identically.
@@ -1361,7 +1367,7 @@ impl Vm {
             self.enter_guest_callee(target, resume, ctx, state)?;
             // Only this verdict is remembered, and only once it has been reached the
             // long way round.
-            if state.is_some_and(|s| s.indirect().put(callee, target)) {
+            if state.is_some_and(|s| s.indirect().put(callee, target, decided_at)) {
                 crate::stats::record_dispatch_eviction();
             }
             return Ok(Redirect::Call);
@@ -1662,6 +1668,10 @@ impl Vm {
 }
 
 impl crate::exec::Execution for Vm {
+    fn retire_dylib_mappings(&self, reports: &[machish::report::ImageReport]) {
+        self.cache.retire_dylib_mappings(reports);
+    }
+
     fn engine(&self) -> crate::exec::Engine {
         crate::exec::Engine::Emulated
     }

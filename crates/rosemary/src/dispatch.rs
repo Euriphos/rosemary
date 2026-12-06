@@ -39,17 +39,15 @@ const EMPTY: u64 = 0;
 /// Bumped whenever an address could have changed what it means.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
-/// Say that something now registered was not registered before: a `dlopen`ed image,
-/// a thunk handed outward, a trampoline built for a host function.
-///
-/// Cheap insurance rather than a mechanism that is known to be needed. Every way an
-/// address becomes an import, a thunk or a trampoline gives it an address that was
-/// *nothing* beforehand, and a verdict is only ever cached for an address that already
-/// resolved to guest code - so no cached entry has ever been observed to go stale.
-/// This is what makes that an argument about the callers rather than a requirement on
-/// them.
+/// A load, unload, or new thunk/trampoline can change the verdict for an address.
+/// Publish the new generation after changing the address registry.
 pub fn invalidate() {
-    GENERATION.fetch_add(1, Ordering::Relaxed);
+    GENERATION.fetch_add(1, Ordering::Release);
+}
+
+/// The generation under which a slow-path verdict is about to be decided.
+pub(crate) fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
 }
 
 /// One thread's memory of where an indirect call went.
@@ -72,7 +70,7 @@ impl IndirectCache {
         IndirectCache {
             slots: (0..n).map(|_| Cell::new((EMPTY, 0))).collect(),
             mask: n - 1,
-            generation: Cell::new(GENERATION.load(Ordering::Relaxed)),
+            generation: Cell::new(generation()),
         }
     }
 
@@ -102,11 +100,16 @@ impl IndirectCache {
 
     /// Remember that `callee` is guest code entered at `target`, reporting whether
     /// another address had to give up the slot.
-    pub(crate) fn put(&self, callee: u64, target: u64) -> bool {
+    pub(crate) fn put(&self, callee: u64, target: u64, decided_at: u64) -> bool {
         if callee == EMPTY {
             return false;
         }
         self.refresh();
+        // A retirement may have happened while this verdict was being
+        // decided. Do not install the old answer under a new generation.
+        if self.generation.get() != decided_at {
+            return false;
+        }
         let slot = &self.slots[self.slot(callee)];
         let (was, _) = slot.get();
         slot.set((callee, target));
@@ -119,7 +122,7 @@ impl IndirectCache {
     /// The load is the only shared read on this path, of a line nothing writes once a
     /// program is past its loading.
     fn refresh(&self) {
-        let now = GENERATION.load(Ordering::Relaxed);
+        let now = generation();
         if now == self.generation.get() {
             return;
         }
@@ -138,7 +141,7 @@ mod tests {
     fn an_address_reads_back_where_it_went() {
         let cache = IndirectCache::new();
         assert_eq!(cache.get(0x1000), None);
-        cache.put(0x1000, 0x2000);
+        cache.put(0x1000, 0x2000, generation());
         assert_eq!(cache.get(0x1000), Some(0x2000));
     }
 
@@ -147,7 +150,7 @@ mod tests {
     #[test]
     fn the_target_is_not_the_callee() {
         let cache = IndirectCache::new();
-        cache.put(0x7fff_0000, 0x1_0000);
+        cache.put(0x7fff_0000, 0x1_0000, generation());
         assert_eq!(cache.get(0x7fff_0000), Some(0x1_0000));
     }
 
@@ -160,10 +163,10 @@ mod tests {
     fn address_zero_is_never_remembered() {
         let cache = IndirectCache::new();
         assert_eq!(cache.get(EMPTY), None, "an untouched table");
-        cache.put(EMPTY, 0x2000);
+        cache.put(EMPTY, 0x2000, generation());
         assert_eq!(cache.get(EMPTY), None, "and after a store of it");
         // And it has not displaced the address that shares its slot.
-        cache.put(0x1000, 0x2000);
+        cache.put(0x1000, 0x2000, generation());
         assert_eq!(cache.get(0x1000), Some(0x2000));
     }
 
@@ -177,9 +180,12 @@ mod tests {
         let b = (a + 1..)
             .find(|&c| cache.slot(c) == cache.slot(a))
             .expect("some address shares a slot with `a`");
-        assert!(!cache.put(a, a), "an empty slot evicts nothing");
         assert!(
-            cache.put(b, b),
+            !cache.put(a, a, generation()),
+            "an empty slot evicts nothing"
+        );
+        assert!(
+            cache.put(b, b, generation()),
             "and the second address reports the eviction"
         );
         assert_eq!(cache.get(b), Some(b));
@@ -187,13 +193,22 @@ mod tests {
     }
 
     #[test]
+    fn a_verdict_decided_before_invalidation_cannot_be_installed_after_it() {
+        let cache = IndirectCache::new();
+        let before = generation();
+        invalidate();
+        assert!(!cache.put(0x1000, 0x2000, before));
+        assert_eq!(cache.get(0x1000), None);
+    }
+
+    #[test]
     fn invalidation_empties_what_was_decided_before_it() {
         let cache = IndirectCache::new();
-        cache.put(0x1000, 0x2000);
+        cache.put(0x1000, 0x2000, generation());
         invalidate();
         assert_eq!(cache.get(0x1000), None);
         // And the table is usable again immediately.
-        cache.put(0x1000, 0x3000);
+        cache.put(0x1000, 0x3000, generation());
         assert_eq!(cache.get(0x1000), Some(0x3000));
     }
 }

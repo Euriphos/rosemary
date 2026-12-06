@@ -789,6 +789,9 @@ pub fn lifter_config_base() -> LifterConfig {
         // boundary an arm: over the same 128 KiB of a real program's `__text`, in
         // 4 KiB pieces, that is 1.42s of compile time against 19.36s.
         strict_resume: true,
+        // Final JIT and AOT regions can also be retired by dyld, not just
+        // provisional regions being upgraded.
+        supersedable: true,
         // Let a region resolve its own successor out of this thread's
         // window instead of returning to the run loop to have the same
         // address looked up.

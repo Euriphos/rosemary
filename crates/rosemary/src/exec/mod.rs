@@ -80,6 +80,11 @@ pub trait Execution: Sync {
     /// outside whatever lock that pass holds.
     fn run_loaded_load_methods(&self, report: &LinkReport) -> Result<usize, VmError>;
 
+    /// Retire code derived from dylibs that dyld has unlisted but not yet unmapped.
+    /// Native code executes directly from the image; emulation has cached code
+    /// and outstanding compiler work to retire first.
+    fn retire_dylib_mappings(&self, _reports: &[machish::report::ImageReport]) {}
+
     /// What realizes a class against this backend: reads guest memory and
     /// makes guest methods callable by the runtime.
     fn objc_realizer(&self) -> &dyn crate::objc::Realizer;
