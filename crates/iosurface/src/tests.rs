@@ -559,3 +559,107 @@ fn a_memory_entry_that_is_no_surface_looks_up_nothing() {
         darwin::mach::space::mach_port_deallocate(darwin::mach::space::TASK_SELF, port);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_surface_port_crosses_a_process_boundary() {
+    use darwin::mach::{msg, space, wire};
+
+    const CHILD_ADDRESS: &str = "ROSEMARY_TEST_IOSURFACE_RECEIVER";
+    const MACH_SEND_MSG: i32 = 1;
+    const MACH_RCV_MSG: i32 = 2;
+    const MACH_RCV_TIMEOUT: i32 = 0x100;
+    const TIMEOUT_MS: u32 = 5000;
+    const MESSAGE_SIZE: usize = 40;
+
+    fn send_port(destination: Name, disposition: u32, port: Name) {
+        let mut bytes = [0u32; MESSAGE_SIZE / size_of::<u32>()];
+        bytes[0] = 0x8000_0000 | msg::COPY_SEND;
+        bytes[1] = MESSAGE_SIZE as u32;
+        bytes[2] = destination;
+        bytes[6] = 1;
+        bytes[7] = port;
+        bytes[9] = disposition << 16;
+        // SAFETY: bytes holds a Mach header and one complete port descriptor.
+        assert_eq!(
+            unsafe {
+                msg::mach_msg(
+                    bytes.as_mut_ptr().cast(),
+                    MACH_SEND_MSG,
+                    MESSAGE_SIZE as u32,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            },
+            0
+        );
+    }
+
+    fn receive_port(port: Name) -> Name {
+        let mut bytes = [0u32; MESSAGE_SIZE / size_of::<u32>() + 2];
+        // SAFETY: bytes has room for the Mach message and minimum trailer.
+        assert_eq!(
+            unsafe {
+                msg::mach_msg(
+                    bytes.as_mut_ptr().cast(),
+                    MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+                    0,
+                    size_of_val(&bytes) as u32,
+                    port,
+                    TIMEOUT_MS,
+                    0,
+                )
+            },
+            0
+        );
+        assert_eq!(bytes[6], 1);
+        assert_ne!(bytes[7], MACH_PORT_NULL);
+        bytes[7]
+    }
+
+    let receiver = wire::Receiver::bind().unwrap();
+    let address = receiver.address();
+    let inbox = space::insert_receive(receiver);
+    if let Ok(parent) = std::env::var(CHILD_ADDRESS) {
+        let parent = space::insert_send(parent.parse().unwrap());
+        send_port(parent, msg::MAKE_SEND, inbox);
+        let surface_port = receive_port(inbox);
+        // SAFETY: the parent sent a live IOSurface port.
+        unsafe {
+            let surface = IOSurfaceLookupFromMachPort(surface_port);
+            assert!(!surface.is_null());
+            assert_eq!(*(IOSurfaceGetBaseAddress(surface) as *const u8), 17);
+            publish_pixels(surface, 29);
+            corefoundation::api::CFRelease(surface);
+        }
+        space::mach_port_deallocate(space::TASK_SELF, surface_port);
+        space::mach_port_deallocate(space::TASK_SELF, parent);
+        space::destroy(inbox);
+        return;
+    }
+
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::a_surface_port_crosses_a_process_boundary",
+        ])
+        .env(CHILD_ADDRESS, address.to_string())
+        .spawn()
+        .unwrap();
+    let child_port = receive_port(inbox);
+    let surface = bgra(4, 4);
+    // SAFETY: this test owns the surface and its port.
+    unsafe {
+        publish_pixels(surface, 17);
+        let surface_port = IOSurfaceCreateMachPort(surface);
+        send_port(child_port, msg::COPY_SEND, surface_port);
+        space::mach_port_deallocate(space::TASK_SELF, surface_port);
+        assert!(child.wait_with_output().unwrap().status.success());
+        assert_eq!(*(IOSurfaceGetBaseAddress(surface) as *const u8), 29);
+        corefoundation::api::CFRelease(surface);
+    }
+    space::mach_port_deallocate(space::TASK_SELF, child_port);
+    space::destroy(inbox);
+}
