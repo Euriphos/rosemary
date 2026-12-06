@@ -230,17 +230,7 @@ pub struct Observer {
     info: usize,
     valid: AtomicBool,
     _handler: OwnedBlock,
-    role: ObserverRole,
-}
-
-enum ObserverRole {
-    /// Existing clients that use an observer as a source of work in this loop.
-    Running,
-    /// Only observe a turn that actually takes place.
-    Passive,
-    Ordered {
-        _context: Arc<dyn Send + Sync>,
-    },
+    _context: Option<Arc<dyn Send + Sync>>,
 }
 
 // SAFETY: as [`Source`].
@@ -631,10 +621,14 @@ impl RunLoop {
         })
     }
 
-    /// NSRunLoop's preflight: timers, sources, eligible blocks, and the main
-    /// dispatch queue can keep a mode running. Observers alone cannot.
-    pub fn can_run_foundation_mode(&self, mode: &str) -> bool {
-        !self.is_empty(mode) || self.services_main_queue(mode) || self.has_queued_blocks(mode)
+    /// Whether a mode can be entered. As in CoreFoundation, an observer
+    /// sees an active turn but is not itself a reason to run the mode.
+    pub fn can_run_mode(&self, mode: &str) -> bool {
+        self.has_work(mode, self.services_main_queue(mode))
+    }
+
+    fn has_work(&self, mode: &str, services_main_queue: bool) -> bool {
+        services_main_queue || !self.is_empty(mode) || self.has_queued_blocks(mode)
     }
 
     fn has_queued_blocks(&self, mode: &str) -> bool {
@@ -643,23 +637,6 @@ impl RunLoop {
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .any(|(modes, _)| modes.iter().any(|name| name == mode))
-    }
-
-    /// Whether `mode` holds an observer that is still valid.
-    ///
-    /// Asked by [`RunLoop::is_empty`]: a mode with nothing but an observer in it is
-    /// not empty, because the observer is the thing that runs. Leaving it out is
-    /// what would make `CFRunLoopRunInMode` return `kCFRunLoopRunFinished` to a
-    /// caller whose only reason for running the loop was to be called back.
-    fn has_observer(&self, mode: &str) -> bool {
-        let modes = self.modes.lock().unwrap_or_else(|e| e.into_inner());
-        self.names(mode).iter().any(|name| {
-            modes.get(name).is_some_and(|m| {
-                m.observers
-                    .iter()
-                    .any(|o| o.is_valid() && matches!(o.role, ObserverRole::Running))
-            })
-        })
     }
 
     /// Everything `mode` holds, copied out so the lock is not held across a
@@ -689,13 +666,9 @@ impl RunLoop {
     /// Run `mode` for at most `seconds`, as `CFRunLoopRunInMode` does.
     pub fn run_in_mode(&self, mode: &str, seconds: f64, return_after_source: bool) -> i32 {
         let services_main_queue = self.services_main_queue(mode);
-        // Apple's CFRunLoopRunSpecific does not enter an empty mode. A passive
+        // Apple's CFRunLoopRunSpecific does not enter an empty mode. An
         // observer must not receive ENTRY or EXIT if the loop never started.
-        if !services_main_queue
-            && self.is_empty(mode)
-            && !self.has_queued_blocks(mode)
-            && !self.has_observer(mode)
-        {
+        if !self.has_work(mode, services_main_queue) {
             return result::FINISHED;
         }
         /// Pops the mode [`RunLoop::run_in_mode`] pushed, on every way out.
@@ -722,11 +695,7 @@ impl RunLoop {
                 self.observe(mode, activity::EXIT);
                 return result::STOPPED;
             }
-            if !services_main_queue
-                && self.is_empty(mode)
-                && !self.has_queued_blocks(mode)
-                && !self.has_observer(mode)
-            {
+            if !self.has_work(mode, services_main_queue) {
                 self.observe(mode, activity::EXIT);
                 return result::FINISHED;
             }
@@ -779,11 +748,7 @@ impl RunLoop {
             // A one-shot timer or observer may have removed the last item in
             // this mode. Do not sleep until the (possibly distant) deadline
             // when the mode has nothing left to wait for.
-            if !services_main_queue
-                && self.is_empty(mode)
-                && !self.has_queued_blocks(mode)
-                && !self.has_observer(mode)
-            {
+            if !self.has_work(mode, services_main_queue) {
                 self.observe(mode, activity::EXIT);
                 return result::FINISHED;
             }
@@ -936,26 +901,7 @@ pub fn new_observer_owning(
         callback,
         info,
         handler,
-        ObserverRole::Running,
-    )
-}
-
-/// An observer of an already active mode, without extending its lifetime.
-pub fn new_passive_observer(
-    activities: u32,
-    repeats: bool,
-    order: i32,
-    callback: ObserverCallback,
-    info: usize,
-) -> Arc<Observer> {
-    build_observer(
-        activities,
-        repeats,
-        order as isize,
-        Some(callback),
-        info,
-        OwnedBlock::NONE,
-        ObserverRole::Passive,
+        None,
     )
 }
 
@@ -974,7 +920,7 @@ pub fn new_ordered_observer<T: Send + Sync + 'static>(
         Some(callback),
         Arc::as_ptr(&context) as usize,
         OwnedBlock::NONE,
-        ObserverRole::Ordered { _context: context },
+        Some(context),
     )
 }
 
@@ -985,7 +931,7 @@ fn build_observer(
     callback: Option<ObserverCallback>,
     info: usize,
     handler: OwnedBlock,
-    role: ObserverRole,
+    context: Option<Arc<dyn Send + Sync>>,
 ) -> Arc<Observer> {
     let observer = Arc::new(Observer {
         activities,
@@ -995,7 +941,7 @@ fn build_observer(
         info,
         valid: AtomicBool::new(true),
         _handler: handler,
-        role,
+        _context: context,
     });
     note(Arc::as_ptr(&observer));
     observer
@@ -1451,6 +1397,7 @@ mod tests {
     fn a_turn_of_the_loop_announces_its_activities_in_order() {
         let (seen, observe) = observer_counter!();
         let loop_ = Arc::new(RunLoop::new());
+        loop_.add_source(&new_source(None, 0), DEFAULT_MODE);
         let observer = new_observer(
             activity::ENTRY
                 | activity::BEFORE_TIMERS
@@ -1467,7 +1414,7 @@ mod tests {
         assert_eq!(
             loop_.run_in_mode(DEFAULT_MODE, 0.01, false),
             result::TIMED_OUT,
-            "an observer is something to service, so the mode is not finished"
+            "the mode has an unsignalled source to wait on"
         );
         let seen = seen();
         assert_eq!(
@@ -1501,6 +1448,7 @@ mod tests {
     fn a_one_shot_observer_fires_once_and_an_invalid_one_never() {
         let (seen, observe) = observer_counter!();
         let loop_ = Arc::new(RunLoop::new());
+        loop_.add_source(&new_source(None, 0), DEFAULT_MODE);
         let once = new_observer(activity::BEFORE_WAITING, false, 0, Some(observe), 0);
         loop_.add_observer(&once, DEFAULT_MODE);
         loop_.run_in_mode(DEFAULT_MODE, 0.03, false);
@@ -1525,6 +1473,7 @@ mod tests {
             ORDER.lock().unwrap_or_else(|e| e.into_inner()).push(2);
         }
         let loop_ = Arc::new(RunLoop::new());
+        loop_.add_source(&new_source(None, 0), DEFAULT_MODE);
         // Added high-order first, so the ordering cannot come from insertion.
         let high = new_observer(
             activity::ENTRY,
@@ -1547,6 +1496,33 @@ mod tests {
             ORDER.lock().unwrap_or_else(|e| e.into_inner()).as_slice(),
             [1, 2]
         );
+    }
+
+    #[test]
+    fn an_observer_only_runs_when_a_source_or_timer_opens_its_mode() {
+        let (seen, observe) = observer_counter!();
+        let loop_ = Arc::new(RunLoop::new());
+        let observer = new_observer(activity::ENTRY | activity::EXIT, true, 0, Some(observe), 0);
+        loop_.add_observer(&observer, DEFAULT_MODE);
+        assert_eq!(
+            loop_.run_in_mode(DEFAULT_MODE, 0.05, false),
+            result::FINISHED
+        );
+        assert!(seen().is_empty());
+
+        let timer = new_timer(Duration::from_secs(60), None, None, 0);
+        loop_.add_timer(&timer, DEFAULT_MODE);
+        assert_eq!(
+            loop_.run_in_mode(DEFAULT_MODE, 0.0, false),
+            result::TIMED_OUT
+        );
+        assert_eq!(seen(), [activity::ENTRY, activity::EXIT]);
+        loop_.remove_timer(&timer, DEFAULT_MODE);
+        assert_eq!(
+            loop_.run_in_mode(DEFAULT_MODE, 0.05, false),
+            result::FINISHED
+        );
+        assert_eq!(seen(), [activity::ENTRY, activity::EXIT]);
     }
 
     /// An empty mode returns at once rather than sleeping: a loop nothing can
