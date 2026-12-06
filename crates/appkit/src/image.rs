@@ -1771,8 +1771,12 @@ pub mod bitmap {
             (3, false) => NONE_SKIP_LAST,
             _ => return None,
         };
-        // SAFETY: `-bitmapData` is `void * (id, SEL)` and this module's own.
-        let data = unsafe { bitmap_data(object, objc::sel::get("bitmapData")) };
+        let row = rep.width.checked_mul(4)?;
+        let size = rep.bytes_per_row.checked_mul(rep.height)?;
+        if row > rep.bytes_per_row || size > isize::MAX as usize || !has_bytes(rep, size) {
+            return None;
+        }
+        let data = data_of(rep);
         if data.is_null() {
             return None;
         }
@@ -1792,8 +1796,7 @@ pub mod bitmap {
         (!context.is_null()).then_some(context)
     }
 
-    unsafe extern "C" fn bitmap_data(receiver: Id, _sel: Sel) -> *mut u8 {
-        let rep = rep_of(receiver);
+    fn data_of(rep: &mut BitmapRep) -> *mut u8 {
         if !rep.supplied.is_null() {
             return rep.supplied;
         }
@@ -1801,6 +1804,67 @@ pub mod bitmap {
             true => std::ptr::null_mut(),
             // SAFETY: a buffer this object leaked, which outlives every caller.
             false => unsafe { (*rep.pixels).as_mut_ptr() },
+        }
+    }
+
+    fn has_bytes(rep: &BitmapRep, count: usize) -> bool {
+        // The guest must supply the plane size it declared to the initializer.
+        // When this rep owns the plane, check its actual allocation as well.
+        !rep.supplied.is_null()
+            || unsafe { rep.pixels.as_ref() }.is_some_and(|data| data.len() >= count)
+    }
+
+    unsafe extern "C" fn bitmap_data(receiver: Id, _sel: Sel) -> *mut u8 {
+        data_of(rep_of(receiver))
+    }
+
+    /// The unconverted samples in this rep's interleaved eight-bit plane.
+    /// `getPixel:` writes an NSUInteger per sample (not a packed RGBA word).
+    /// Like AppKit, leave the output alone for an out-of-range coordinate.
+    unsafe extern "C" fn get_pixel(receiver: Id, _sel: Sel, out: *mut usize, x: isize, y: isize) {
+        let rep = rep_of(receiver);
+        if out.is_null()
+            || x < 0
+            || y < 0
+            || x as usize >= rep.width
+            || y as usize >= rep.height
+            || rep.bits_per_sample != 8
+            || !matches!(rep.samples, 3 | 4)
+            || rep.bits_per_pixel < rep.samples * 8
+        {
+            return;
+        }
+        let Some(bit) = (x as usize).checked_mul(rep.bits_per_pixel) else {
+            return;
+        };
+        // AppKit skips one leading padding sample only if the pixel width
+        // exceeds the sum of its samples and the alpha-first flag is set.
+        let leading =
+            usize::from(rep.bits_per_pixel > rep.samples * 8 && rep.format & ALPHA_FIRST != 0);
+        let column = bit / 8 + leading;
+        let end = column + rep.samples;
+        if end > rep.bytes_per_row {
+            return;
+        }
+        let Some(row) = (y as usize).checked_mul(rep.bytes_per_row) else {
+            return;
+        };
+        let Some(needed) = row.checked_add(end) else {
+            return;
+        };
+        if needed > isize::MAX as usize || !has_bytes(rep, needed) {
+            return;
+        }
+        let data = data_of(rep);
+        let samples = rep.samples;
+        // SAFETY: checked row and backing bounds; read the input before
+        // writing the caller's `samplesPerPixel` output words.
+        let mut values = [0u8; 4];
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.add(row + column), values.as_mut_ptr(), samples);
+            for (at, &value) in values[..samples].iter().enumerate() {
+                out.add(at).write_unaligned(usize::from(value));
+            }
         }
     }
 
@@ -1863,8 +1927,7 @@ pub mod bitmap {
 
     unsafe extern "C" fn tiff_representation(receiver: Id, _sel: Sel) -> Id {
         let rep = rep_of(receiver);
-        // SAFETY: `-bitmapData` is `void * (id, SEL)` and this module's own.
-        let data = unsafe { bitmap_data(receiver, objc::sel::get("bitmapData")) };
+        let data = data_of(rep);
         if data.is_null() || rep.samples != 4 {
             return std::ptr::null_mut();
         }
@@ -1897,6 +1960,7 @@ pub mod bitmap {
             "initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:"
                 => init_with_planes_default_format, c"@96@0:8^*16q24q32q40q48c56c64@72q80q88";
             "bitmapData" => bitmap_data, c"^v16@0:8";
+            "getPixel:atX:y:" => get_pixel, c"v40@0:8^Q16q24q32";
             "pixelsWide" => pixels_wide, c"q16@0:8";
             "pixelsHigh" => pixels_high, c"q16@0:8";
             "samplesPerPixel" => samples_per_pixel, c"q16@0:8";
@@ -2098,6 +2162,132 @@ pub mod bitmap {
                 assert!(init_with_cg_image(rep, sel, std::ptr::null()).is_null());
                 let string = foundation::string::from_str("not an image");
                 assert!(init_with_cg_image(rep, sel, string.cast()).is_null());
+            }
+        }
+
+        #[test]
+        fn bitmap_graphics_port_writes_the_samples_get_pixel_reads() {
+            crate::bootstrap();
+            crate::appearance::use_aqua_on_this_thread();
+            let pool = objc::arc::pool_push();
+            // SAFETY: the receiver is a fresh bitmap rep, with the layout
+            // Electron uses for its 1x1 device RGB menu color sample.
+            unsafe {
+                let rep = objc::object::create_instance(
+                    objc::class::lookup(c"NSBitmapImageRep").unwrap(),
+                    0,
+                );
+                let rep = init_with_planes_default_format(
+                    rep,
+                    objc::sel::get(
+                        "initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:",
+                    ),
+                    std::ptr::null_mut(),
+                    1,
+                    1,
+                    8,
+                    4,
+                    1,
+                    0,
+                    foundation::notification::name_object("NSDeviceRGBColorSpace") as Id,
+                    4,
+                    32,
+                );
+                let graphics =
+                    objc::class::ptr(objc::class::lookup(c"NSGraphicsContext").unwrap()) as Id;
+                let context: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+                    std::mem::transmute(objc::msg::entry());
+                let port_of: unsafe extern "C" fn(Id, Sel) -> *const c_void =
+                    std::mem::transmute(objc::msg::entry());
+                let read: unsafe extern "C" fn(Id, Sel, *mut usize, isize, isize) =
+                    std::mem::transmute(objc::msg::entry());
+                let read_sel = objc::sel::get("getPixel:atX:y:");
+                let graphics = darwin::call_as_darwin!(context(
+                    graphics,
+                    objc::sel::get("graphicsContextWithBitmapImageRep:"),
+                    rep
+                ));
+                assert!(!graphics.is_null());
+                let port =
+                    darwin::call_as_darwin!(port_of(graphics, objc::sel::get("graphicsPort")));
+                assert!(!port.is_null());
+                let raw = bitmap_data(rep, objc::sel::get("bitmapData"));
+                assert_eq!(crate::cgcontext::CGBitmapContextGetData(port), raw.cast());
+                let rect = NSRect {
+                    origin: Default::default(),
+                    size: NSSize {
+                        width: 1.0,
+                        height: 1.0,
+                    },
+                };
+                crate::cgcontext::CGContextSetRGBFillColor(port, 1.0, 0.0, 0.0, 1.0);
+                crate::cgcontext::CGContextFillRect(port, rect);
+                let mut pixel = [usize::MAX; 4];
+                darwin::call_as_darwin!(read(rep, read_sel, pixel.as_mut_ptr(), 0, 0));
+                assert_eq!(pixel, [255, 0, 0, 255]);
+                darwin::call_as_darwin!(read(rep, read_sel, pixel.as_mut_ptr(), -1, 0));
+                assert_eq!(pixel, [255, 0, 0, 255]);
+
+                assert_eq!(
+                    crate::hitheme::HIThemeDrawMenuBackground(&rect, std::ptr::null(), port, 1),
+                    0
+                );
+                darwin::call_as_darwin!(read(rep, read_sel, pixel.as_mut_ptr(), 0, 0));
+                assert_ne!(pixel, [255, 0, 0, 255]);
+                assert_eq!(
+                    pixel,
+                    std::array::from_fn(|i| usize::from(raw.add(i).read()))
+                );
+                assert_eq!(pixel[3], 255);
+                objc::arc::pool_pop(pool);
+                objc::arc::release(rep);
+            }
+        }
+
+        #[test]
+        fn get_pixel_uses_the_supplied_rows_and_leading_padding() {
+            crate::bootstrap();
+            let mut plane = [0u8; 24];
+            plane[16..20].copy_from_slice(&[0xEE, 34, 56, 78]);
+            let mut planes = [plane.as_mut_ptr()];
+            let rep =
+                objc::object::create_instance(objc::class::lookup(c"NSBitmapImageRep").unwrap(), 0);
+            let mut samples = [usize::MAX; 4];
+            // SAFETY: the 24-byte plane has two 12-byte rows, with two
+            // four-byte pixels per row. The three output words are writable.
+            unsafe {
+                init_with_planes(
+                    rep,
+                    objc::sel::get("initWithBitmapDataPlanes:"),
+                    planes.as_mut_ptr(),
+                    2,
+                    2,
+                    8,
+                    3,
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                    ALPHA_FIRST,
+                    12,
+                    32,
+                );
+                get_pixel(
+                    rep,
+                    objc::sel::get("getPixel:atX:y:"),
+                    samples.as_mut_ptr(),
+                    1,
+                    1,
+                );
+                assert_eq!(samples, [34, 56, 78, usize::MAX]);
+                get_pixel(
+                    rep,
+                    objc::sel::get("getPixel:atX:y:"),
+                    samples.as_mut_ptr(),
+                    2,
+                    1,
+                );
+                assert_eq!(samples, [34, 56, 78, usize::MAX]);
+                objc::arc::release(rep);
             }
         }
 
