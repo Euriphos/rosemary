@@ -37,6 +37,33 @@ pub struct NSRange {
     pub length: usize,
 }
 
+// These are direct, read-only struct exports. Each name has its own address.
+static ZERO_POINT: NSPoint = NSPoint { x: 0.0, y: 0.0 };
+static ZERO_SIZE: NSSize = NSSize {
+    width: 0.0,
+    height: 0.0,
+};
+static ZERO_RECT: NSRect = NSRect {
+    origin: NSPoint { x: 0.0, y: 0.0 },
+    size: NSSize {
+        width: 0.0,
+        height: 0.0,
+    },
+};
+static ZERO_EDGE_INSETS: [CGFloat; 4] = [0.0; 4];
+
+pub(crate) fn data_symbols() -> [(String, u64); 4] {
+    [
+        (
+            "_NSZeroPoint".into(),
+            std::ptr::from_ref(&ZERO_POINT) as u64,
+        ),
+        ("_NSZeroSize".into(), std::ptr::from_ref(&ZERO_SIZE) as u64),
+        ("_NSZeroRect".into(), std::ptr::from_ref(&ZERO_RECT) as u64),
+        ("_NSEdgeInsetsZero".into(), ZERO_EDGE_INSETS.as_ptr() as u64),
+    ]
+}
+
 /// The type encodings these have, which `-objCType` answers with and which a
 /// guest compares against to decide how to unpack a value.
 mod encoding {
