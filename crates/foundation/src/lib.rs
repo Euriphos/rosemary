@@ -53,6 +53,7 @@ pub mod string;
 pub mod strings;
 pub mod task;
 pub mod thread;
+mod runloop;
 pub mod timer;
 mod timezone;
 pub mod unarchiver;
@@ -101,6 +102,7 @@ pub fn bootstrap() {
         locale::install();
         formatter::install();
         timer::install();
+        runloop::install();
         timezone::install();
         thread::install();
         operation::install();

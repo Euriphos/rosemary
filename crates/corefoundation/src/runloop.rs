@@ -103,6 +103,7 @@ pub struct Timer {
     tolerance: AtomicU64,
     /// The block a `...WithHandler` creation copied, released with the timer.
     _handler: OwnedBlock,
+    _context: Option<Arc<dyn Send + Sync>>,
 }
 
 /// A block copied for the life of its owner.
@@ -224,11 +225,12 @@ pub struct Observer {
     repeats: bool,
     /// Lower runs first among observers of the same activity, which is the whole
     /// of what `order` means.
-    order: i32,
+    order: isize,
     callback: Option<ObserverCallback>,
     info: usize,
     valid: AtomicBool,
     _handler: OwnedBlock,
+    _context: Option<Arc<dyn Send + Sync>>,
 }
 
 // SAFETY: as [`Source`].
@@ -244,7 +246,7 @@ impl Observer {
         self.valid.load(Ordering::Acquire)
     }
 
-    pub fn order(&self) -> i32 {
+    pub fn order(&self) -> isize {
         self.order
     }
 
@@ -782,6 +784,45 @@ pub fn new_observer_owning(
     info: usize,
     handler: OwnedBlock,
 ) -> Arc<Observer> {
+    build_observer(
+        activities,
+        repeats,
+        order as isize,
+        callback,
+        info,
+        handler,
+        None,
+    )
+}
+
+/// Keep a framework-owned callback context alive through the observer's last
+/// delivery, including a delivery whose loop already took a snapshot.
+pub fn new_observer_with_context<T: Send + Sync + 'static>(
+    activities: u32,
+    order: isize,
+    callback: ObserverCallback,
+    context: Arc<T>,
+) -> Arc<Observer> {
+    build_observer(
+        activities,
+        false,
+        order,
+        Some(callback),
+        Arc::as_ptr(&context) as usize,
+        OwnedBlock::NONE,
+        Some(context),
+    )
+}
+
+fn build_observer(
+    activities: u32,
+    repeats: bool,
+    order: isize,
+    callback: Option<ObserverCallback>,
+    info: usize,
+    handler: OwnedBlock,
+    context: Option<Arc<dyn Send + Sync>>,
+) -> Arc<Observer> {
     let observer = Arc::new(Observer {
         activities,
         repeats,
@@ -790,6 +831,7 @@ pub fn new_observer_owning(
         info,
         valid: AtomicBool::new(true),
         _handler: handler,
+        _context: context,
     });
     note(Arc::as_ptr(&observer));
     observer
@@ -865,6 +907,33 @@ pub fn is_noted<T: 'static>(handle: usize) -> bool {
         == Some(&TypeId::of::<T>())
 }
 
+fn forget<T>(reference: &T) {
+    let address = std::ptr::from_ref(reference) as usize;
+    HANDLES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&address);
+    crate::base::forget_opaque(address as CFTypeRef);
+}
+
+impl Drop for Observer {
+    fn drop(&mut self) {
+        forget(self);
+    }
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        forget(self);
+    }
+}
+
+impl Drop for RunLoop {
+    fn drop(&mut self) {
+        forget(self);
+    }
+}
+
 /// Build a timer, first due `after` from now and repeating every `interval`.
 pub fn new_timer(
     after: Duration,
@@ -883,6 +952,35 @@ pub fn new_timer_owning(
     info: usize,
     handler: OwnedBlock,
 ) -> Arc<Timer> {
+    build_timer(after, interval, callback, info, handler, None)
+}
+
+/// Keep a framework-owned callback context alive through the timer's last
+/// delivery, even if the callback removes the timer from its loop.
+pub fn new_timer_with_context<T: Send + Sync + 'static>(
+    after: Duration,
+    interval: Option<Duration>,
+    callback: TimerCallback,
+    context: Arc<T>,
+) -> Arc<Timer> {
+    build_timer(
+        after,
+        interval,
+        Some(callback),
+        Arc::as_ptr(&context) as usize,
+        OwnedBlock::NONE,
+        Some(context),
+    )
+}
+
+fn build_timer(
+    after: Duration,
+    interval: Option<Duration>,
+    callback: Option<TimerCallback>,
+    info: usize,
+    handler: OwnedBlock,
+    context: Option<Arc<dyn Send + Sync>>,
+) -> Arc<Timer> {
     let timer = Arc::new(Timer {
         next: Mutex::new(Instant::now() + after),
         interval,
@@ -891,6 +989,7 @@ pub fn new_timer_owning(
         valid: AtomicBool::new(true),
         tolerance: AtomicU64::new(0),
         _handler: handler,
+        _context: context,
     });
     note(Arc::as_ptr(&timer));
     timer
