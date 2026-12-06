@@ -13,6 +13,7 @@ static const char *symbol_name = "rqa_concurrent_open_value_173471";
 struct opener {
     const char *name;
     const char *path;
+    int flags;
     atomic_bool start;
     atomic_bool attempted;
     atomic_bool finished;
@@ -25,7 +26,7 @@ static void *open_worker(void *argument) {
         usleep(1000);
     atomic_store(&worker->attempted, true);
     dlerror();
-    worker->handle = dlopen(worker->path, RTLD_NOW | RTLD_LOCAL);
+    worker->handle = dlopen(worker->path, worker->flags);
     const char *err = dlerror();
     printf("%s returned handle=%p error=%s\n",
            worker->name, worker->handle, err ? err : "-");
@@ -56,7 +57,7 @@ static void close_handle(void *handle, const char *label) {
     }
 }
 
-static int concurrent(const char *path, const char *second_path) {
+static int concurrent(const char *path, const char *second_path, int second_flags) {
     int notice[2], release[2];
     assert(pipe(notice) == 0 && pipe(release) == 0);
     char a[32], b[32];
@@ -64,8 +65,9 @@ static int concurrent(const char *path, const char *second_path) {
     snprintf(b, sizeof(b), "%d", release[0]);
     assert(setenv("RQA_CONSTRUCTOR_ANNOUNCE_FD", a, 1) == 0);
     assert(setenv("RQA_CONSTRUCTOR_RELEASE_FD", b, 1) == 0);
-    struct opener first = {.name = "first opener", .path = path};
-    struct opener second = {.name = "second opener", .path = second_path};
+    struct opener first = {.name = "first opener", .path = path, .flags = RTLD_NOW | RTLD_LOCAL};
+    struct opener second = {.name = "second opener", .path = second_path, .flags = second_flags};
+    printf("second opener flags=%#x same_path=%d\n", second_flags, !strcmp(path, second_path));
     pthread_t t1, t2;
     assert(pthread_create(&t1, NULL, open_worker, &first) == 0);
     assert(pthread_create(&t2, NULL, open_worker, &second) == 0);
@@ -144,9 +146,11 @@ int main(int argc, char **argv) {
     // Only the fixture's own process; no need to wait indefinitely if setup fails.
     alarm(20);
     if (argc == 3 && !strcmp(argv[1], "concurrent"))
-        return concurrent(argv[2], argv[2]);
-    if (argc == 4 && !strcmp(argv[1], "dependency"))
-        return concurrent(argv[2], argv[3]);
+        return concurrent(argv[2], argv[2], RTLD_NOW | RTLD_LOCAL);
+    if (argc == 4 && (!strcmp(argv[1], "dependency") || !strcmp(argv[1], "unrelated")))
+        return concurrent(argv[2], argv[3], RTLD_NOW | RTLD_LOCAL);
+    if (argc == 3 && !strcmp(argv[1], "noload"))
+        return concurrent(argv[2], argv[2], RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
     if (argc == 3 && !strcmp(argv[1], "self-open"))
         return self_open(argv[2]);
     if (argc == 4 && !strcmp(argv[1], "replacement"))
