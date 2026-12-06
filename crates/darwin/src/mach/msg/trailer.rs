@@ -5,7 +5,7 @@ use super::super::wire::PeerCredentials;
 
 const SNAPSHOT_MAGIC: u64 = u64::from_le_bytes(*b"RSAUDT01");
 const SNAPSHOT_VERSION: u32 = 1;
-const SNAPSHOT_SIZE: usize = 56;
+pub(super) const SNAPSHOT_SIZE: usize = 56;
 const USER: u32 = 0;
 const KERNEL: u32 = 1;
 

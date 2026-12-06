@@ -5,8 +5,8 @@ use std::ffi::c_int;
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 #[cfg(not(target_os = "linux"))]
 use std::os::{fd::AsRawFd, unix::net::UnixDatagram};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 #[cfg(target_os = "linux")]
 mod queue;
@@ -33,7 +33,7 @@ pub struct Datagram {
     /// Set only by the local receive right, never by decoding a remote claim.
     pub(super) local_notification: bool,
     // Receiver-owned state for any locally moved rights. Never deserialized.
-    local_receive_rights: LocalReceiveRights,
+    local_receive_rights: QueuedReceiveRights,
 }
 
 impl Drop for Datagram {
@@ -69,10 +69,7 @@ impl Datagram {
         Ok(copy)
     }
 
-    pub(super) fn take_local_receive_state(
-        &mut self,
-        index: usize,
-    ) -> Option<Arc<LocalProvenance>> {
+    pub(super) fn take_local_receive_state(&mut self, index: usize) -> Option<Arc<InTransit>> {
         let at = self
             .local_receive_rights
             .iter()
@@ -230,14 +227,6 @@ pub struct Moved {
     pub(super) local_provenance: Arc<LocalProvenance>,
 }
 
-impl Moved {
-    pub(super) fn pending_local_provenance(&self) -> Option<Arc<LocalProvenance>> {
-        self.local_provenance
-            .has_pending()
-            .then(|| Arc::clone(&self.local_provenance))
-    }
-}
-
 /// A persistent wakeup for every thread waiting through an old Mach owner or
 /// port-set membership snapshot. This notification is never drained.
 pub(crate) struct Cancellation {
@@ -356,15 +345,149 @@ impl Moved {
 pub(super) struct LocalProvenance {
     owner_pid: i32,
     pending: Mutex<HashMap<Vec<u8>, LocalReceipt>>,
+    has_receipts: AtomicBool,
 }
 
 /// Each entry is identified by the carried receive right's descriptor index.
-pub(super) type LocalReceiveRights = Vec<(usize, Arc<LocalProvenance>)>;
+pub(super) type LocalReceiveRights = Vec<(usize, Address, Arc<LocalProvenance>)>;
+type QueuedReceiveRights = Vec<(usize, Arc<InTransit>)>;
 
-#[derive(Clone)]
+/// The index has no ownership: the exact queued local receipt owns each
+/// transit, and the transit owns its carried receive-side provenance. Follow
+/// destinations under one lock to prevent cycles between queued receipts.
+struct TransitIndex {
+    pid: i32,
+    rights: Mutex<HashMap<Address, Weak<InTransit>>>,
+}
+
+pub(super) struct InTransit {
+    index: &'static TransitIndex,
+    address: Address,
+    destination: Address,
+    pub(super) provenance: Arc<LocalProvenance>,
+}
+
+impl InTransit {
+    pub(super) fn retire(&self) {
+        if self.index.pid != crate::process::host_self() {
+            return;
+        }
+        let mut rights = self.index.rights.lock().unwrap_or_else(|e| e.into_inner());
+        if rights
+            .get(&self.address)
+            .is_some_and(|right| std::ptr::eq(right.as_ptr(), self))
+        {
+            rights.remove(&self.address);
+        }
+    }
+}
+
+impl Drop for InTransit {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
+static TRANSIT_INDEX: AtomicPtr<TransitIndex> = AtomicPtr::new(core::ptr::null_mut());
+
+fn transit_index(create: bool) -> Option<&'static TransitIndex> {
+    let pid = crate::process::host_self();
+    let mut current = TRANSIT_INDEX.load(Ordering::Acquire);
+    loop {
+        // SAFETY: published indexes are kept for the life of this process.
+        if let Some(index) = unsafe { current.as_ref() }.filter(|index| index.pid == pid) {
+            return Some(index);
+        }
+        if !create {
+            return None;
+        }
+        // A fork can copy a held mutex; publish a fresh PID-owned index without
+        // ever locking or mutating the inherited parent's index.
+        let new = Box::into_raw(Box::new(TransitIndex {
+            pid,
+            rights: Mutex::default(),
+        }));
+        match TRANSIT_INDEX.compare_exchange(current, new, Ordering::AcqRel, Ordering::Acquire) {
+            // SAFETY: this installed index is never freed.
+            Ok(_) => return Some(unsafe { &*new }),
+            Err(actual) => {
+                // SAFETY: this candidate was not published.
+                drop(unsafe { Box::from_raw(new) });
+                current = actual;
+            }
+        }
+    }
+}
+
+pub(super) fn in_transit_provenance(address: Address) -> Option<Arc<LocalProvenance>> {
+    let weak = transit_index(false)?
+        .rights
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&address)?
+        .clone();
+    Some(Arc::clone(&weak.upgrade()?.provenance))
+}
+
+impl TransitIndex {
+    fn queue(
+        &'static self,
+        destination: Address,
+        rights: LocalReceiveRights,
+    ) -> Option<QueuedReceiveRights> {
+        let queued: QueuedReceiveRights = rights
+            .into_iter()
+            .map(|(fd, address, provenance)| {
+                (
+                    fd,
+                    Arc::new(InTransit {
+                        index: self,
+                        address,
+                        destination,
+                        provenance,
+                    }),
+                )
+            })
+            .collect();
+
+        // Never acquire a receipt's pending mutex under the index lock. A
+        // discarded receipt may drop one of these guards and retire its edge.
+        let mut index = self.rights.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, right) in &queued {
+            if !right.provenance.belongs_to(self.pid)
+                || index
+                    .get(&right.address)
+                    .is_some_and(|entry| entry.strong_count() != 0)
+            {
+                return None;
+            }
+        }
+        let mut next = Some(destination);
+        // Keep upgraded guards until after the index lock is released; the
+        // last Arc's destructor takes that lock.
+        let mut ancestors = Vec::new();
+        while let Some(address) = next {
+            if queued.iter().any(|(_, right)| right.address == address) {
+                drop(index);
+                return None;
+            }
+            next = index.get(&address).and_then(Weak::upgrade).map(|right| {
+                let destination = right.destination;
+                ancestors.push(right);
+                destination
+            });
+        }
+        for (_, right) in &queued {
+            index.insert(right.address, Arc::downgrade(right));
+        }
+        drop(index);
+        Some(queued)
+    }
+}
+
 enum LocalReceipt {
     Notification,
-    ReceiveRights(LocalReceiveRights),
+    ReceiveRights(QueuedReceiveRights),
 }
 
 impl Default for LocalProvenance {
@@ -372,6 +495,7 @@ impl Default for LocalProvenance {
         Self {
             owner_pid: crate::process::host_self(),
             pending: Mutex::default(),
+            has_receipts: AtomicBool::new(false),
         }
     }
 }
@@ -382,15 +506,6 @@ const LOCAL_NOTIFICATION_TAIL: usize = 24;
 impl LocalProvenance {
     fn belongs_to(&self, host_pid: i32) -> bool {
         self.owner_pid == host_pid
-    }
-
-    fn has_pending(&self) -> bool {
-        self.belongs_to(crate::process::host_self())
-            && !self
-                .pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty()
     }
 
     fn register_notification(&self, packet: &mut Vec<u8>) -> bool {
@@ -418,39 +533,69 @@ impl LocalProvenance {
         match pending.entry(packet.to_vec()) {
             std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert(receipt);
+                self.has_receipts.store(true, Ordering::Release);
                 true
             }
             std::collections::hash_map::Entry::Occupied(_) => false,
         }
     }
 
-    fn cancel(&self, packet: &[u8]) {
+    pub(super) fn register_local_receive_rights(
+        &self,
+        destination: Address,
+        packet: &[u8],
+        rights: LocalReceiveRights,
+    ) -> bool {
+        if !self.belongs_to(crate::process::host_self()) {
+            return false;
+        }
+        let Some(rights) = transit_index(true).and_then(|index| index.queue(destination, rights))
+        else {
+            return false;
+        };
+        self.register(packet, LocalReceipt::ReceiveRights(rights))
+    }
+
+    pub(super) fn cancel(&self, packet: &[u8]) {
         if self.belongs_to(crate::process::host_self()) {
-            self.pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(packet);
+            let removed = {
+                let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                let removed = pending.remove(packet);
+                self.has_receipts
+                    .store(!pending.is_empty(), Ordering::Release);
+                removed
+            };
+            drop(removed);
         }
     }
 
     fn receipt(&self, packet: &[u8], retain: bool) -> Option<LocalReceipt> {
-        if !self.belongs_to(crate::process::host_self()) {
+        if !self.has_receipts.load(Ordering::Acquire)
+            || !self.belongs_to(crate::process::host_self())
+        {
             return None;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if retain {
-            pending.get(packet).cloned()
+            // Readiness and Mach trailer peeks don't copy out any rights.
+            matches!(pending.get(packet), Some(LocalReceipt::Notification))
+                .then_some(LocalReceipt::Notification)
         } else {
-            pending.remove(packet)
+            let receipt = pending.remove(packet);
+            self.has_receipts
+                .store(!pending.is_empty(), Ordering::Release);
+            receipt
         }
     }
 
     fn clear(&self) {
         if self.belongs_to(crate::process::host_self()) {
-            self.pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
+            let removed = {
+                let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                self.has_receipts.store(false, Ordering::Release);
+                std::mem::take(&mut *pending)
+            };
+            drop(removed);
         }
     }
 }
@@ -748,32 +893,16 @@ impl Receiver {
         result
     }
 
-    /// Attach a receipt to the exact outer message that carries local receive
-    /// rights. The sending runtime retains its own copy until send commits;
-    /// the receipt lives with the destination's queue until receive or discard.
-    pub(super) fn register_local_receive_rights(
-        &self,
-        packet: &[u8],
-        rights: LocalReceiveRights,
-    ) -> bool {
-        // A moved right is removed from the space before it can be carried;
-        // hence a local receipt cannot refer back to its own destination.
-        if !self.active.load(Ordering::Acquire)
-            || rights
-                .iter()
-                .any(|(_, state)| Arc::ptr_eq(state, &self.local_provenance))
-        {
-            return false;
-        }
-        self.local_provenance
-            .register(packet, LocalReceipt::ReceiveRights(rights))
-    }
-
-    pub(super) fn cancel_local_receipt(&self, packet: &[u8]) {
-        self.local_provenance.cancel(packet);
+    pub(super) fn local_provenance(&self) -> Option<Arc<LocalProvenance>> {
+        self.active
+            .load(Ordering::Acquire)
+            .then(|| Arc::clone(&self.local_provenance))
     }
 
     fn attest_local_receipt(&self, packet: &mut Datagram, retain: bool) {
+        if !self.local_provenance.has_receipts.load(Ordering::Acquire) {
+            return;
+        }
         // Linux also authenticates the originating process. Portable datagrams
         // have only a stated PID; the exact local receipt is the proof.
         #[cfg(target_os = "linux")]
@@ -1772,13 +1901,19 @@ mod tests {
         let destination = LocalProvenance::default();
         let carried = Arc::new(LocalProvenance::default());
         let weak = Arc::downgrade(&carried);
+        let source = fresh_address();
         // Synthetic local registry key only; no datagram is sent.
         let packet = b"local move receipt";
-        assert!(destination.register(packet, LocalReceipt::ReceiveRights(vec![(0, carried)])));
-        let peeked = destination.receipt(packet, true);
+        assert!(destination.register_local_receive_rights(
+            fresh_address(),
+            packet,
+            vec![(0, source, carried)],
+        ));
+        assert!(destination.receipt(packet, true).is_none());
+        assert!(in_transit_provenance(source).is_some());
         assert!(weak.upgrade().is_some());
-        drop(peeked);
         destination.clear();
+        assert!(in_transit_provenance(source).is_none());
         assert!(weak.upgrade().is_none());
         assert!(destination.receipt(packet, false).is_none());
     }
