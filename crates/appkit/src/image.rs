@@ -1646,6 +1646,19 @@ pub mod bitmap {
                  {bits_per_sample} bits"
             );
         }
+        let bits_per_pixel = if bits_per_pixel == 0 {
+            samples * 8
+        } else {
+            bits_per_pixel
+        };
+        // Eight-bit RGB pixels are packed, or are three RGB samples in
+        // 32 bits. AppKit rejects other padding and float samples at init.
+        if !matches!((samples, bits_per_pixel), (3, 24 | 32) | (4, 32))
+            || format & FLOATING_POINT != 0
+        {
+            objc::arc::release(receiver);
+            return std::ptr::null_mut();
+        }
         let rep = rep_of(receiver);
         rep.width = width as usize;
         rep.height = height as usize;
@@ -1653,10 +1666,7 @@ pub mod bitmap {
         rep.bits_per_sample = 8;
         rep.has_alpha = (has_alpha != 0) as usize;
         rep.format = format;
-        rep.bits_per_pixel = match bits_per_pixel > 0 {
-            true => bits_per_pixel as usize,
-            false => samples as usize * 8,
-        };
+        rep.bits_per_pixel = bits_per_pixel as usize;
         rep.bytes_per_row = match bytes_per_row > 0 {
             true => bytes_per_row as usize,
             false => rep.width * rep.bits_per_pixel / 8,
@@ -2241,6 +2251,36 @@ pub mod bitmap {
                 assert_eq!(pixel[3], 255);
                 objc::arc::pool_pop(pool);
                 objc::arc::release(rep);
+            }
+        }
+
+        #[test]
+        fn bitmap_initializer_rejects_invalid_eight_bit_rgb_layouts() {
+            crate::bootstrap();
+            let class = objc::class::lookup(c"NSBitmapImageRep").unwrap();
+            let rgb = foundation::notification::name_object("NSDeviceRGBColorSpace") as Id;
+            for (samples, bpp, flags) in [(3, 28, 0), (3, 40, ALPHA_FIRST), (4, 32, FLOATING_POINT)]
+            {
+                let rep = objc::object::create_instance(class, 0);
+                // SAFETY: fresh instances, with no supplied backing plane.
+                let result = unsafe {
+                    init_with_planes(
+                        rep,
+                        objc::sel::get("initWithBitmapDataPlanes:"),
+                        std::ptr::null_mut(),
+                        1,
+                        1,
+                        8,
+                        samples,
+                        u8::from(samples == 4),
+                        0,
+                        rgb,
+                        flags,
+                        8,
+                        bpp,
+                    )
+                };
+                assert!(result.is_null());
             }
         }
 
