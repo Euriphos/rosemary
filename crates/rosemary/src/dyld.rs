@@ -105,8 +105,6 @@ static EXECUTABLE: Mutex<Option<(String, u64)>> = Mutex::new(None);
 
 /// One image this runtime mapped, as much of it as [`guest_image_at`] needs.
 struct MappedImage {
-    /// The install name or path the link knew it by, as [`LinkedImage::name`].
-    name: String,
     /// Where the image was read from, as [`ImageReport::path`].
     path: String,
     /// The mapped `mach_header`, which is what dyld calls an image's base.
@@ -135,6 +133,8 @@ struct LinkedImage {
     /// The file it was read from, which is what is re-read: an install name
     /// can be a path on the machine that built it.
     path: String,
+    /// Slid address of the actual mapped Mach-O header.
+    header: u64,
     slide: u64,
     /// Parsed from the file on first use, and `None` if it cannot be: the image
     /// is already mapped, so re-reading it is pure cost and only a `dlopen` ever
@@ -186,14 +186,14 @@ const MAX_REEXPORT_DEPTH: usize = 16;
 impl LinkedImage {
     /// Every image of `report` but its root.
     fn of(report: &LinkReport) -> Vec<LinkedImage> {
-        let root = report.root().map(|r| r.name.as_str());
         report
             .images
             .iter()
-            .filter(|i| Some(i.name.as_str()) != root)
+            .skip(1)
             .map(|i| LinkedImage {
                 name: i.name.clone(),
                 path: i.path.clone(),
+                header: i.base,
                 slide: i.slide,
                 parsed: OnceLock::new(),
             })
@@ -205,6 +205,12 @@ impl LinkedImage {
     /// holds whatever path the file was opened from.
     fn answers_to(&self, wanted: &str) -> bool {
         leaf(&self.name) == wanted || leaf(&self.path) == wanted
+    }
+
+    /// `path` was resolved by the filesystem, not guessed from an install name.
+    fn is_file(&self, path: &str) -> bool {
+        self.path == path
+            || std::fs::canonicalize(&self.path).is_ok_and(|p| p == std::path::Path::new(path))
     }
 
     fn parsed(&self) -> Option<&LinkedExports> {
@@ -331,7 +337,6 @@ pub fn register_mapped_images(report: &LinkReport) {
         .images
         .iter()
         .map(|i| MappedImage {
-            name: i.name.clone(),
             path: i.path.clone(),
             header: i.base,
             slide: i.slide,
@@ -2050,15 +2055,26 @@ impl Scope {
         if handle != 0 && handle == MAIN_HEADER.load(Ordering::Acquire) {
             return main_exports().map(Scope::Main);
         }
-        if let Some(image) = launch_dependencies().iter().find(|i| i.header == handle) {
-            let name = &image.name;
-            let program = PROGRAM_IMAGES.get()?;
-            let linked = program.iter().find(|l| &l.name == name)?;
+        if let Some(program) = PROGRAM_IMAGES.get()
+            && let Some(linked) = program.iter().find(|l| l.header == handle)
+        {
             return Some(Scope::Linked(linked, program));
         }
         synthetic::by_handle(handle)
             .map(Scope::Synthetic)
-            .or_else(|| find(|i| (i.handle == handle).then_some(Scope::Loaded(i))))
+            .or_else(|| find(|i| Self::in_link(i, handle)))
+    }
+
+    /// A root or companion header belongs to the link that owns its mapping.
+    fn in_link(image: &'static Image, header: u64) -> Option<Scope> {
+        if image.unloading.load(Ordering::Acquire) {
+            return None;
+        }
+        if image.handle == header {
+            return Some(Scope::Loaded(image));
+        }
+        let linked = image.linked.iter().find(|l| l.header == header)?;
+        Some(Scope::Linked(linked, &image.linked))
     }
 
     /// The guest image `addr` is in.
@@ -2070,30 +2086,19 @@ impl Scope {
                 .any(|s| addr >= s.vmaddr && addr < s.vmaddr.wrapping_add(s.vmsize))
         };
         let loaded = find(|image| {
-            if image.unloading.load(Ordering::Acquire) {
-                return None;
-            }
             let hit = image.report.images.iter().find(|i| in_image(i))?;
-            if image
-                .report
-                .root()
-                .is_some_and(|root| root.name == hit.name)
-            {
-                return Some(Scope::Loaded(image));
-            }
-            let carried = image.linked.iter().find(|l| l.name == hit.name)?;
-            Some(Scope::Linked(carried, &image.linked))
+            Self::in_link(image, hit.base)
         });
         if loaded.is_some() {
             return loaded;
         }
         // The program's own link: its first image is the executable.
-        let (index, name) = match MAPPED.get() {
+        let (index, header) = match MAPPED.get() {
             Some(mapped) => mapped
                 .iter()
                 .enumerate()
                 .find(|(_, i)| i.segments.iter().any(|(lo, hi)| addr >= *lo && addr < *hi))
-                .map(|(index, i)| (index, i.name.clone()))?,
+                .map(|(index, i)| (index, i.header))?,
             None => crate::thunk::current()?
                 .program
                 .report
@@ -2101,13 +2106,13 @@ impl Scope {
                 .iter()
                 .enumerate()
                 .find(|(_, i)| in_image(i))
-                .map(|(index, i)| (index, i.name.clone()))?,
+                .map(|(index, i)| (index, i.base))?,
         };
         if index == 0 {
             return main_exports().map(Scope::Main);
         }
         let program = PROGRAM_IMAGES.get()?;
-        let linked = program.iter().find(|l| l.name == name)?;
+        let linked = program.iter().find(|l| l.header == header)?;
         Some(Scope::Linked(linked, program))
     }
 
@@ -2698,8 +2703,19 @@ fn loaded_handle(path: &str) -> Option<u64> {
     {
         return Some(main);
     }
-    find(|i| (i.path == resolved && !i.unloading.load(Ordering::Acquire)).then_some(i.handle))
-        .or_else(|| launch_dependency_named(&resolved))
+    find(|i| {
+        if i.unloading.load(Ordering::Acquire) {
+            return None;
+        }
+        if i.path == resolved {
+            return Some(i.handle);
+        }
+        i.linked
+            .iter()
+            .find(|l| l.is_file(&resolved))
+            .map(|l| l.header)
+    })
+    .or_else(|| launch_dependency_named(&resolved))
 }
 
 /// The address the Mach-O symbol `mangled` has in the image at `header`.
@@ -4509,7 +4525,17 @@ mod tests {
         assert!(config_report.segments.iter().any(
             |segment| real_dns >= segment.vmaddr && real_dns < segment.vmaddr + segment.vmsize
         ));
+        let config_header = config_report.base;
+        assert_eq!(loaded_image(path), config_header);
+        assert_eq!(loaded_image(name), config_header);
+        assert_eq!(loaded_image(real_image.to_str().unwrap()), config_header);
+        assert!(matches!(
+            Scope::of_handle(config_header),
+            Some(Scope::Linked(..))
+        ));
         release(fresh_consumer).unwrap();
+        assert_eq!(loaded_image(path), 0);
+        assert!(Scope::of_handle(config_header).is_none());
 
         let mapped = link_without_running(path).unwrap();
         assert_eq!(loaded_image(path), mapped.handle);
@@ -4730,6 +4756,7 @@ mod tests {
             name: name.to_string(),
             // Unreadable on purpose: the exports below are the whole image.
             path: format!("/nonexistent{name}"),
+            header: slide,
             slide,
             parsed: OnceLock::from(Some(LinkedExports {
                 exports: ExportTable::from_entries(exports),
