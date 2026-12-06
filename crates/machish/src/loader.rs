@@ -308,7 +308,14 @@ impl<S: MachSpec + 'static> Loader<S> {
                         .push(report(DependencyTarget::Missing));
                     continue;
                 };
-                if let Some(index) = images.iter().position(|i| i.path == fetched.path) {
+                let obj = MachObject::parse_any(&fetched.bytes, self.spec)?;
+                obj.check_not_encrypted()?;
+                let thin = fetched.bytes.narrow(obj.bytes());
+                if let Some(index) = images.iter().position(|i| {
+                    i.bytes
+                        .same_file_image(&thin)
+                        .unwrap_or_else(|| i.path == fetched.path)
+                }) {
                     // Multiple aliases can name the same concrete image. Do
                     // not let a previous unrelated install name choose it.
                     if !images[index].requested_as.contains(&install_name) {
@@ -324,8 +331,6 @@ impl<S: MachSpec + 'static> Loader<S> {
                     .dependencies
                     .push(report(DependencyTarget::Mapped(index)));
 
-                let obj = MachObject::parse_any(&fetched.bytes, self.spec)?;
-                obj.check_not_encrypted()?;
                 // The dependency's own rpaths come first, then those inherited
                 // from the image loading it - dyld's search order.
                 let mut inherited: Vec<String> = obj.rpaths().map(|r| r.to_string()).collect();
@@ -333,7 +338,7 @@ impl<S: MachSpec + 'static> Loader<S> {
 
                 images.push(Collected {
                     path: fetched.path,
-                    bytes: fetched.bytes.narrow(obj.bytes()),
+                    bytes: thin,
                     file_offset: slice_offset(&fetched.bytes, obj.bytes()),
                     requested_as: alloc::vec![install_name],
                     rpaths: inherited,
