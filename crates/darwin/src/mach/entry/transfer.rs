@@ -11,6 +11,11 @@ impl Snapshot {
     pub fn fd(&self) -> libc::c_int {
         self.object.fd()
     }
+
+    pub fn map(self) -> Result<u64, i32> {
+        let length = snapshot_length(self.offset, self.size).ok_or(KERN_INVALID_ADDRESS)?;
+        place_snapshot(self.object, self.offset, length)
+    }
 }
 
 fn snapshot_length(offset: u64, size: u64) -> Option<u64> {
@@ -66,6 +71,10 @@ pub(crate) fn map_snapshot(fd: OwnedFd, offset: u64, size: u64) -> Result<u64, i
     if access < 0 || access & libc::O_ACCMODE != libc::O_RDWR {
         return Err(MACH_RCV_BODY_ERROR);
     }
+    place_snapshot(object, offset, length)
+}
+
+fn place_snapshot(object: Arc<Object>, offset: u64, length: u64) -> Result<u64, i32> {
     let mapped = local::place(
         0,
         length,
