@@ -10,13 +10,23 @@ const SIGPIPE_SUPPRESSED: u32 = 1;
 
 pub struct Fileport {
     pub(crate) identity: u64,
+    #[cfg(not(target_os = "macos"))]
     fd: OwnedFd,
+    #[cfg(target_os = "macos")]
+    port: HostFileport,
+    metadata: Option<FileMetadata>,
     sigpipe_suppressed: bool,
 }
 
 impl Fileport {
+    #[cfg(not(target_os = "macos"))]
     pub(crate) fn fd(&self) -> libc::c_int {
         self.fd.as_raw_fd()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn materialize(&self) -> Result<OwnedFd, libc::c_int> {
+        self.port.makefd()
     }
 
     pub(crate) fn wire_flags(&self) -> u32 {
@@ -44,90 +54,88 @@ impl Fileport {
         }
 
         // FIXME (ACCURACY): older hosts cannot distinguish separate opens of one inode.
-        let identity = |fd| {
-            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-            (flags >= 0 && unsafe { libc::fstat(fd, &mut stat) } == 0).then_some((
-                stat.st_dev,
-                stat.st_ino,
-                flags & libc::O_ACCMODE,
-            ))
-        };
-        let Some((first, second)) = identity(self.fd()).zip(identity(other.fd())) else {
-            return Some(false);
-        };
-        // XNU can report zero inode numbers for distinct POSIX shm objects.
-        // Equal metadata then gives no evidence that the fileports match.
-        if cfg!(target_os = "macos") && first == second && first.1 == 0 {
-            return None;
+        match (self.metadata, other.metadata) {
+            (Some(a), Some(b)) if cfg!(target_os = "macos") && a == b && a.ino == 0 => None,
+            (Some(a), Some(b)) => Some(a == b),
+            _ => Some(false),
         }
-        Some(first == second)
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 impl Drop for Fileport {
     fn drop(&mut self) {
         crate::net::sockopt::forget(self.fd());
     }
 }
 
-#[cfg(target_os = "macos")]
-fn with_host_fileport<T>(
-    fd: libc::c_int,
-    use_port: impl FnOnce(libc::mach_port_t) -> Result<T, libc::c_int>,
-) -> Result<T, libc::c_int> {
-    unsafe extern "C" {
-        #[link_name = "fileport_makeport"]
-        fn host_fileport_makeport(fd: libc::c_int, out: *mut libc::mach_port_t) -> libc::c_int;
-        #[link_name = "mach_port_deallocate"]
-        fn host_mach_port_deallocate(
-            task: libc::mach_port_t,
-            name: libc::mach_port_t,
-        ) -> libc::c_int;
-        #[link_name = "mach_task_self_"]
-        static HOST_MACH_TASK_SELF: libc::mach_port_t;
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileMetadata {
+    dev: libc::dev_t,
+    ino: libc::ino_t,
+    file_type: libc::mode_t,
+    access: libc::c_int,
+}
 
-    // XNU checks the caller's descriptor guards, file type and confinement.
-    // POSIX shared memory can pass even when fstat has no file-type bits.
-    let _host = crate::syscall::ScopedHostSyscallContext::new();
-    let mut port = 0;
-    // SAFETY: the kernel validates fd and writes only to the live local.
-    if unsafe { host_fileport_makeport(fd, &mut port) } != 0 {
-        return Err(crate::errno::get());
-    }
-    let result = use_port(port);
+fn metadata(fd: libc::c_int) -> Option<FileMetadata> {
     let _errno = crate::errno::Held::now();
-    // SAFETY: the host call created a send right in the current host task.
-    unsafe { host_mach_port_deallocate(HOST_MACH_TASK_SELF, port) };
-    result
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    (flags >= 0 && unsafe { libc::fstat(fd, &mut stat) } == 0).then_some(FileMetadata {
+        dev: stat.st_dev,
+        ino: stat.st_ino,
+        file_type: stat.st_mode & libc::S_IFMT,
+        access: flags & libc::O_ACCMODE,
+    })
 }
 
 #[cfg(target_os = "macos")]
-fn sendable(fd: libc::c_int) -> Result<(), libc::c_int> {
-    with_host_fileport(fd, |_| Ok(()))
+struct HostFileport(libc::mach_port_t);
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    #[link_name = "fileport_makeport"]
+    fn host_fileport_makeport(fd: libc::c_int, out: *mut libc::mach_port_t) -> libc::c_int;
+    #[link_name = "fileport_makefd"]
+    fn host_fileport_makefd(port: libc::mach_port_t) -> libc::c_int;
+    #[link_name = "mach_port_deallocate"]
+    fn host_mach_port_deallocate(task: libc::mach_port_t, name: libc::mach_port_t) -> libc::c_int;
+    #[link_name = "mach_task_self_"]
+    static HOST_MACH_TASK_SELF: libc::mach_port_t;
 }
 
 #[cfg(target_os = "macos")]
-fn copy_accepted_file(fd: libc::c_int) -> Result<OwnedFd, libc::c_int> {
-    unsafe extern "C" {
-        #[link_name = "fileport_makefd"]
-        fn host_fileport_makefd(port: libc::mach_port_t) -> libc::c_int;
+impl HostFileport {
+    fn new(fd: libc::c_int) -> Result<Self, libc::c_int> {
+        // XNU checks descriptor guards, file type, and confinement. Keeping
+        // the accepted send right does not consume another descriptor slot.
+        let _host = crate::syscall::ScopedHostSyscallContext::new();
+        let mut port = 0;
+        if unsafe { host_fileport_makeport(fd, &mut port) } != 0 {
+            return Err(crate::errno::get());
+        }
+        Ok(Self(port))
     }
 
-    with_host_fileport(fd, |port| {
-        // SAFETY: the live send right refers to the accepted file description.
-        // XNU installs the returned descriptor with FP_CLOEXEC.
-        let copied = unsafe { host_fileport_makefd(port) };
-        if copied < 0 {
-            return Err(match crate::errno::get() {
-                libc::EMFILE | libc::ENFILE | libc::ENOMEM => libc::EAGAIN,
-                error => error,
-            });
+    fn makefd(&self) -> Result<OwnedFd, libc::c_int> {
+        let _host = crate::syscall::ScopedHostSyscallContext::new();
+        // XNU returns a newly owned descriptor with FP_CLOEXEC.
+        let fd = unsafe { host_fileport_makefd(self.0) };
+        if fd < 0 {
+            return Err(crate::errno::get());
         }
-        // SAFETY: the kernel returned a new descriptor owned by this process.
-        Ok(unsafe { OwnedFd::from_raw_fd(copied) })
-    })
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for HostFileport {
+    fn drop(&mut self) {
+        let _host = crate::syscall::ScopedHostSyscallContext::new();
+        let _errno = crate::errno::Held::now();
+        // SAFETY: the host call created a send right in the current host task.
+        unsafe { host_mach_port_deallocate(HOST_MACH_TASK_SELF, self.0) };
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -147,6 +155,7 @@ fn sendable(fd: libc::c_int) -> Result<(), libc::c_int> {
     }
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn duplicate_fd(fd: libc::c_int) -> Result<OwnedFd, libc::c_int> {
     let copied = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
     if copied < 0 {
@@ -155,6 +164,7 @@ fn duplicate_fd(fd: libc::c_int) -> Result<OwnedFd, libc::c_int> {
     Ok(unsafe { OwnedFd::from_raw_fd(copied) })
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn duplicate(fd: libc::c_int) -> Result<OwnedFd, libc::c_int> {
     let file = duplicate_fd(fd)?;
     crate::net::sockopt::inherit(fd, file.as_raw_fd());
@@ -163,7 +173,7 @@ fn duplicate(fd: libc::c_int) -> Result<OwnedFd, libc::c_int> {
 
 fn created(fd: libc::c_int) -> Result<Arc<Fileport>, libc::c_int> {
     #[cfg(target_os = "macos")]
-    let file = copy_accepted_file(fd)?;
+    let port = HostFileport::new(fd)?;
     #[cfg(not(target_os = "macos"))]
     let file = {
         sendable(fd)?;
@@ -172,25 +182,39 @@ fn created(fd: libc::c_int) -> Result<Arc<Fileport>, libc::c_int> {
             _ => libc::EAGAIN,
         })?
     };
+    #[cfg(not(target_os = "macos"))]
     crate::net::sockopt::inherit(fd, file.as_raw_fd());
     Ok(Arc::new(Fileport {
         identity: super::wire::fresh_address(),
-        sigpipe_suppressed: crate::net::sockopt::suppresses_sigpipe(file.as_raw_fd()),
+        sigpipe_suppressed: crate::net::sockopt::suppresses_sigpipe(fd),
+        metadata: metadata(fd),
+        #[cfg(not(target_os = "macos"))]
         fd: file,
+        #[cfg(target_os = "macos")]
+        port,
     }))
 }
 
 pub(crate) fn adopt(identity: u64, fd: OwnedFd, flags: u32) -> Result<Arc<Fileport>, i32> {
     let _errno = crate::errno::Held::now();
-    if identity == 0 || flags & !SIGPIPE_SUPPRESSED != 0 || sendable(fd.as_raw_fd()).is_err() {
+    if identity == 0 || flags & !SIGPIPE_SUPPRESSED != 0 {
         return Err(MACH_RCV_BODY_ERROR);
     }
+    #[cfg(target_os = "macos")]
+    let port = HostFileport::new(fd.as_raw_fd()).map_err(|_| MACH_RCV_BODY_ERROR)?;
+    #[cfg(not(target_os = "macos"))]
+    sendable(fd.as_raw_fd()).map_err(|_| MACH_RCV_BODY_ERROR)?;
     let sigpipe_suppressed = flags & SIGPIPE_SUPPRESSED != 0;
+    #[cfg(not(target_os = "macos"))]
     crate::net::sockopt::set_sigpipe_suppression(fd.as_raw_fd(), sigpipe_suppressed);
     Ok(Arc::new(Fileport {
         identity,
-        fd,
+        metadata: metadata(fd.as_raw_fd()),
         sigpipe_suppressed,
+        #[cfg(not(target_os = "macos"))]
+        fd,
+        #[cfg(target_os = "macos")]
+        port,
     }))
 }
 
@@ -233,7 +257,13 @@ pub extern "C" fn fileport_makefd(port: Name) -> libc::c_int {
     let Some(fileport) = lookup(port) else {
         return fail(libc::EINVAL);
     };
-    match duplicate(fileport.fd()) {
+    #[cfg(target_os = "macos")]
+    let fd = fileport.materialize().inspect(|fd| {
+        crate::net::sockopt::set_sigpipe_suppression(fd.as_raw_fd(), fileport.sigpipe_suppressed);
+    });
+    #[cfg(not(target_os = "macos"))]
+    let fd = duplicate(fileport.fd());
+    match fd {
         Ok(fd) => fd.into_raw_fd(),
         Err(error) => fail(error),
     }
@@ -337,6 +367,61 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn fileport_makeport_does_not_require_a_free_descriptor() {
+        const CHILD: &str = "ROSEMARY_FILEPORT_RLIMIT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "mach::fileport::tests::fileport_makeport_does_not_require_a_free_descriptor",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(result.success());
+            return;
+        }
+        let source = regular_file();
+        let mut limit: libc::rlimit = unsafe { core::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        limit.rlim_cur = limit.rlim_cur.min(64);
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        let mut fillers = Vec::new();
+        loop {
+            match duplicate_fd(source.as_raw_fd()) {
+                Ok(fd) => fillers.push(fd),
+                Err(error) => {
+                    assert_eq!(error, libc::EMFILE);
+                    break;
+                }
+            }
+        }
+        assert!(!fillers.is_empty());
+        let mut port = MACH_PORT_NULL;
+        assert_eq!(
+            unsafe { fileport_makeport(source.as_raw_fd(), &mut port) },
+            0
+        );
+        assert_ne!(port, MACH_PORT_NULL);
+        assert_eq!(fileport_makefd(port), -1);
+        assert_eq!(crate::errno::get(), libc::EMFILE);
+        drop(fillers.pop());
+        let fd = fileport_makefd(port);
+        assert!(fd >= 0);
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        assert_ne!(
+            unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
+            0
+        );
+        assert_eq!(space::mach_port_deallocate(space::TASK_SELF, port), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn posix_shared_memory_can_round_trip_through_a_fileport() {
         let source = starnix::memory::object(4096).unwrap();
         let mut port = MACH_PORT_NULL;
@@ -347,10 +432,11 @@ mod tests {
         );
         let fileport = lookup(port).unwrap();
         assert_ne!(
-            unsafe { libc::fcntl(fileport.fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
+            unsafe { libc::fcntl(fileport.materialize().unwrap().as_raw_fd(), libc::F_GETFD) }
+                & libc::FD_CLOEXEC,
             0
         );
-        let carried = duplicate(fileport.fd()).unwrap();
+        let carried = fileport.materialize().unwrap();
         let adopted = adopt(fileport.identity, carried, fileport.wire_flags()).unwrap();
         let received_port = space::insert_fileport(adopted).unwrap();
         let fd = fileport_makefd(received_port);
