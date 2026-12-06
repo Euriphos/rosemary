@@ -204,6 +204,11 @@ fn wake_main() {
     }
 }
 
+/// Whether this thread is already executing work on the main queue.
+pub fn servicing_main() -> bool {
+    inside(main_queue())
+}
+
 /// Run everything the main queue is holding; true if anything ran.
 ///
 /// Called from whatever turns the main thread's run loop. Only the work already
