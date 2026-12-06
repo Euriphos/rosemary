@@ -189,6 +189,17 @@ fn complete_frames(
 /// The two times go on the stack and take no registers, so the last three
 /// arguments are in `rdx`, `rcx` and `r8`.
 fn encode_frame(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemory) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let builtin = crate::frameworks::using_builtin();
+    #[cfg(target_os = "macos")]
+    if builtin
+        && (!corefoundation::foreign::forwarding()
+            || !host_encoder_argument(ctx.rdi)
+            || !host_encoder_argument(ctx.rdx))
+    {
+        super::set_int_return(ctx, videotoolbox::constants::kVTParameterErr);
+        return Ok(());
+    }
     type EncodeFrame = extern "C" fn(u64, u64, CmTime, CmTime, u64, u64, u64) -> i32;
     // SAFETY: the declaration from VTCompressionSession.h. The output callback
     // was substituted when the session was created.
@@ -198,23 +209,12 @@ fn encode_frame(symbol: &str, ctx: &mut RegisterContext, mem: &mut dyn GuestMemo
     // Apple cannot read builtin objects. Copy the pixel buffer through the
     // existing CoreVideo bridge, or fail before calling the encoder.
     #[cfg(target_os = "macos")]
-    let copy = if crate::frameworks::using_builtin() {
-        if !corefoundation::foreign::forwarding()
-            || !host_encoder_argument(ctx.rdi)
-            || !host_encoder_argument(ctx.rdx)
-        {
+    let copy = if builtin && !host_encoder_argument(ctx.rsi) {
+        let Some(copy) = corevideo::pixel_buffer::host_copy(ctx.rsi as *const c_void) else {
             super::set_int_return(ctx, videotoolbox::constants::kVTParameterErr);
             return Ok(());
-        }
-        if host_encoder_argument(ctx.rsi) {
-            None
-        } else {
-            let Some(copy) = corevideo::pixel_buffer::host_copy(ctx.rsi as *const c_void) else {
-                super::set_int_return(ctx, videotoolbox::constants::kVTParameterErr);
-                return Ok(());
-            };
-            Some(copy)
-        }
+        };
+        Some(copy)
     } else {
         None
     };
@@ -428,6 +428,53 @@ mod tests {
             "CMSampleBufferGetDuration",
         ] {
             assert!(shim_for(name).is_some(), "{name}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn disabled_host_encoder_returns_before_lookup_or_argument_reads() {
+        const CHILD: &str = "ROSEMARY_ENCODER_GUARD_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "shims::coremedia::tests::disabled_host_encoder_returns_before_lookup_or_argument_reads"])
+                .env(CHILD, "1")
+                .env("ROSEMARY_OBJC", "builtin")
+                .env("ROSEMARY_NO_FOREIGN", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        assert!(crate::frameworks::using_builtin());
+        assert!(!corefoundation::foreign::forwarding());
+
+        struct UnusedMemory;
+        impl GuestMemory for UnusedMemory {
+            fn read(&self, _: u64, _: &mut [u8]) -> core::result::Result<(), machish::Error> {
+                panic!("disabled forwarding must finish before reading the guest stack");
+            }
+            fn write(&mut self, _: u64, _: &[u8]) -> core::result::Result<(), machish::Error> {
+                panic!("disabled forwarding has no output pointer");
+            }
+        }
+
+        // A missing host entry makes an early lookup observable even when
+        // VideoToolbox is loaded into the test process by another library.
+        let unavailable = "VTCompressionUnavailableGuardTest";
+        let mut ctx = RegisterContext::default();
+        for shim in [
+            encode_frame as fn(&str, &mut RegisterContext, &mut dyn GuestMemory) -> Result<()>,
+            complete_frames,
+        ] {
+            shim(unavailable, &mut ctx, &mut UnusedMemory).unwrap();
+            assert_eq!(ctx.rax as i32, videotoolbox::constants::kVTParameterErr);
         }
     }
 
