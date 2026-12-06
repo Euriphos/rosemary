@@ -106,7 +106,7 @@ impl<'a> Segment<'a> {
 }
 
 /// The result of mapping an image.
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct MappedImage {
     /// Address the image actually landed at.
     pub base: Word,
@@ -116,6 +116,8 @@ pub struct MappedImage {
     pub slide: Word,
     /// Total bytes reserved, across every run of contiguous segments.
     pub span: usize,
+    /// Exact ranges returned by the address space, including page padding.
+    pub reservations: Vec<Range<Word>>,
     /// Absolute entry point, if the image declares one.
     pub entry: Option<Word>,
     /// The entry-point command as declared, kept alongside the resolved address
@@ -184,6 +186,7 @@ pub fn map_segments_from<S: MachSpec, M: AddressSpace>(
         .unwrap_or(0);
     let mut span = 0;
     let mut slide: Word = 0;
+    let mut reservations = Vec::with_capacity(runs.len());
     for i in core::iter::once(first).chain((0..runs.len()).filter(|&i| i != first)) {
         let run = &runs[i];
         let len = usize::try_from(run.end - run.start)
@@ -199,6 +202,10 @@ pub fn map_segments_from<S: MachSpec, M: AddressSpace>(
         if i == first {
             slide = got.wrapping_sub(run.start);
         }
+        let end = got
+            .checked_add(len as Word)
+            .ok_or(Error::Memory("segment reservation address overflow"))?;
+        reservations.push(got..end);
         span += len;
     }
     let base = preferred.wrapping_add(slide);
@@ -228,6 +235,7 @@ pub fn map_segments_from<S: MachSpec, M: AddressSpace>(
         base,
         slide,
         span,
+        reservations,
         entry: obj.entry().map(|e| e.address(base, slide)),
         entry_command: obj.entry(),
     })

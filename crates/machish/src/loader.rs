@@ -1,5 +1,6 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use crate::error::{Error, Result};
 use crate::exports::ExportTable;
@@ -86,6 +87,7 @@ struct Mapped<'a, S: MachSpec> {
     exports: ExportTable,
     base: crate::raw::Word,
     slide: crate::raw::Word,
+    reservations: Vec<Range<crate::raw::Word>>,
     entry: Option<crate::raw::Word>,
     entry_command: Option<crate::image::EntryPoint>,
 }
@@ -346,6 +348,7 @@ impl<S: MachSpec + 'static> Loader<S> {
                 exports,
                 base: mapped.base,
                 slide: mapped.slide,
+                reservations: mapped.reservations,
                 entry: mapped.entry,
                 entry_command: mapped.entry_command,
             });
@@ -449,6 +452,7 @@ impl<S: MachSpec + 'static> Loader<S> {
                 #[cfg(feature = "ext-objc")]
                 objc: None,
                 segments,
+                reservations: m.reservations.clone(),
                 entry: m.entry,
                 entry_command: m.entry_command,
             };

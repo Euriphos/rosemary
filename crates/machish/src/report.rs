@@ -1,5 +1,6 @@
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use crate::error::{Error, Result};
 use crate::fixups::BindKind;
@@ -131,6 +132,8 @@ pub struct ImageReport {
     /// Where each segment landed, with the file bytes backing it, so a driver
     /// can hand exact ranges to a recompiler without re-reading memory.
     pub segments: Vec<SegmentReport>,
+    /// Whole reservations owned by this image, including host-page padding.
+    pub reservations: Vec<Range<Word>>,
     /// Entry point, if the image declares one.
     pub entry: Option<Word>,
     /// Which of the two entry-point commands declared it. Kept because the
