@@ -1,10 +1,13 @@
 //! `CATransaction`: nested groups of layer changes, one stack per thread.
 //!
 //! Layer changes here apply as they are made and nothing animates implicitly,
-//! so a transaction only keeps its settings and its completion block.
+//! so transactions group settings and callbacks while layer changes are applied.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
+use std::ffi::c_void;
+use std::sync::Arc;
 
+use corefoundation::{base::CFTypeRef, runloop};
 use objc::object::Id;
 use objc::sel::Sel;
 
@@ -12,6 +15,60 @@ use crate::define::class_methods;
 
 /// `+animationDuration`'s default.
 const DEFAULT_DURATION: f64 = 0.25;
+
+/// QuartzCore's commit order differs from the values of CATransactionPhase.
+const COMMIT_PHASES: [usize; 6] = [4, 0, 3, 1, 2, 5];
+const COMMIT_OBSERVER_ORDER: i32 = 2_000_000;
+
+/// An owned `void (^)(void)` block.
+struct Callback(Id);
+
+impl Callback {
+    fn copy(block: Id) -> Option<Self> {
+        if block.is_null() {
+            return None;
+        }
+        let copied = darwin::call_as_darwin!(objc::block::copy(block));
+        (!copied.is_null()).then(|| Self(copied))
+    }
+
+    fn call(&self) {
+        // SAFETY: this block was copied from a transaction callback setter.
+        unsafe {
+            if let Some(invoke) = objc::block::invoke(self.0) {
+                let call: unsafe extern "C" fn(Id) = std::mem::transmute(invoke);
+                darwin::call_as_darwin!(call(self.0));
+            }
+        }
+    }
+
+    fn complete_on_main(self) {
+        unsafe extern "C" fn complete(context: *mut c_void) {
+            let pool = objc::arc::pool_push();
+            // SAFETY: this is the unique owner passed to the main queue below.
+            let callback = unsafe { Box::from_raw(context.cast::<Callback>()) };
+            callback.call();
+            drop(callback);
+            objc::arc::pool_pop(pool);
+        }
+
+        use darwin::dispatch::queue;
+        // SAFETY: the main queue owns this copied block until `complete` runs.
+        unsafe {
+            queue::async_f(
+                queue::main_queue(),
+                Box::into_raw(Box::new(self)) as u64,
+                complete as *const () as u64,
+            );
+        }
+    }
+}
+
+impl Drop for Callback {
+    fn drop(&mut self) {
+        darwin::call_as_darwin!(objc::block::release(self.0));
+    }
+}
 
 /// One level of the stack. A setting left unset is the enclosing level's, as
 /// Core Animation looks a key up from the innermost transaction outwards.
@@ -21,83 +78,214 @@ struct Transaction {
     implicit: bool,
     disable_actions: Option<bool>,
     duration: Option<f64>,
-    /// A copied `void (^)(void)`, run when the transaction commits.
-    completion: Option<Id>,
+    completion: Option<Callback>,
+}
+
+#[derive(Default)]
+struct State {
+    /// The innermost transaction last.
+    stack: Vec<Transaction>,
+    /// Commit handlers belong to the outermost transaction.
+    handlers: [Vec<Callback>; COMMIT_PHASES.len()],
+    active_phase: Option<usize>,
+    flush_pending: bool,
 }
 
 thread_local! {
-    /// The innermost transaction last.
-    static STACK: RefCell<Vec<Transaction>> = const { RefCell::new(Vec::new()) };
+    static STATE: RefCell<State> = RefCell::new(State::default());
+    static COMMIT_OBSERVER: OnceCell<Arc<runloop::Observer>> = const { OnceCell::new() };
 }
 
 /// The innermost transaction, opening the implicit one if nothing is begun.
-fn with_current<T>(f: impl FnOnce(&mut Transaction) -> T) -> T {
-    STACK.with(|stack| {
-        let mut stack = stack.borrow_mut();
-        if stack.is_empty() {
-            stack.push(Transaction {
-                implicit: true,
-                ..Transaction::default()
-            });
-        }
-        f(stack.last_mut().expect("just pushed"))
-    })
+fn with_current<T>(f: impl FnOnce(&mut Transaction) -> T) -> Option<T> {
+    let (answer, implicit) = STATE
+        .try_with(|state| {
+            let mut state = state.borrow_mut();
+            if state.stack.is_empty() {
+                state.stack.push(Transaction {
+                    implicit: true,
+                    ..Transaction::default()
+                });
+            }
+            let implicit = state.stack[0].implicit;
+            (f(state.stack.last_mut().expect("just pushed")), implicit)
+        })
+        .ok()?;
+    if implicit {
+        observe_implicit_commit();
+    }
+    Some(answer)
 }
 
 /// The innermost value of a setting, or `default` if no level set it.
 fn lookup<T>(setting: impl Fn(&Transaction) -> Option<T>, default: T) -> T {
-    STACK.with(|stack| {
-        stack
-            .borrow()
-            .iter()
-            .rev()
-            .find_map(setting)
-            .unwrap_or(default)
-    })
+    STATE
+        .try_with(|state| state.borrow().stack.iter().rev().find_map(setting))
+        .ok()
+        .flatten()
+        .unwrap_or(default)
 }
 
 unsafe extern "C" fn begin(_class: Id, _sel: Sel) {
-    STACK.with(|stack| stack.borrow_mut().push(Transaction::default()));
+    let _ = STATE.try_with(|state| state.borrow_mut().stack.push(Transaction::default()));
 }
 
-/// Pop the innermost transaction and run its completion block.
-///
-/// FIXME (ACCURACY): Core Animation runs a completion block once the
-/// animations added inside its transaction finish; this runs it at commit.
+/// Run callbacks after returning the thread-local borrow, including release
+/// helpers that can themselves call transaction methods.
 fn commit_innermost() {
-    let Some(done) = STACK.with(|stack| stack.borrow_mut().pop()) else {
+    let Ok((outermost, nested)) = STATE.try_with(|state| {
+        let mut state = state.borrow_mut();
+        match state.stack.len() {
+            0 => (false, None),
+            1 if state.active_phase.is_some() => (false, None),
+            1 => {
+                state.active_phase = Some(0);
+                (true, None)
+            }
+            _ => (false, state.stack.pop()),
+        }
+    }) else {
         return;
     };
-    let Some(block) = done.completion else {
+    if let Some(done) = nested {
+        if let Some(callback) = done.completion {
+            callback.complete_on_main();
+        }
+        if STATE.with(|state| state.borrow().flush_pending) {
+            commit_implicit();
+        }
         return;
-    };
-    // SAFETY: a `void (^)(void)` copied by `+setCompletionBlock:`, whose
-    // `invoke` takes the block alone.
-    unsafe {
-        if let Some(invoke) = objc::block::invoke(block) {
-            let f: unsafe extern "C" fn(Id) = std::mem::transmute(invoke);
-            f(block);
+    }
+    if !outermost {
+        return;
+    }
+    for (position, phase) in COMMIT_PHASES.into_iter().enumerate() {
+        let callbacks = STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            state.active_phase = Some(position);
+            std::mem::take(&mut state.handlers[phase])
+        });
+        // QuartzCore prepends new handlers to its list for the phase.
+        for callback in callbacks.into_iter().rev() {
+            callback.call();
         }
     }
-    objc::block::release(block);
+    let done = STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.active_phase = None;
+        state.flush_pending = false;
+        state.stack.remove(0)
+    });
+    // Intel QuartzCore defers completions until the main loop, even when the
+    // committed transaction had no animations to wait for.
+    if let Some(callback) = done.completion {
+        callback.complete_on_main();
+    }
 }
 
 unsafe extern "C" fn commit(_class: Id, _sel: Sel) {
     commit_innermost();
 }
 
-/// `+flush`: commit the implicit transaction, unless an explicit one is open.
-///
-/// FIXME (ACCURACY): Core Animation also commits the implicit transaction at
-/// the end of the run loop's pass; here only `+flush` does.
-unsafe extern "C" fn flush(_class: Id, _sel: Sel) {
-    let only_implicit = STACK.with(|stack| {
-        let stack = stack.borrow();
-        stack.len() == 1 && stack[0].implicit
+fn commit_implicit() {
+    let ready = STATE.try_with(|state| {
+        let mut state = state.borrow_mut();
+        if state.active_phase.is_some() || !state.stack.first().is_some_and(|root| root.implicit) {
+            return false;
+        }
+        state.flush_pending = state.stack.len() > 1;
+        !state.flush_pending
     });
-    if only_implicit {
+    if matches!(ready, Ok(true)) {
         commit_innermost();
     }
+}
+
+unsafe extern "C" fn flush(_class: Id, _sel: Sel) {
+    commit_implicit();
+}
+
+unsafe extern "C" fn commit_observer(_observer: CFTypeRef, _activity: u32, _info: *mut c_void) {
+    let pool = objc::arc::pool_push();
+    commit_implicit();
+    objc::arc::pool_pop(pool);
+}
+
+fn observe_implicit_commit() {
+    let loop_ = runloop::current();
+    let _ = COMMIT_OBSERVER.try_with(|slot| {
+        let observer = slot.get_or_init(|| {
+            let observer = runloop::new_observer(
+                runloop::activity::BEFORE_WAITING | runloop::activity::EXIT,
+                true,
+                COMMIT_OBSERVER_ORDER,
+                Some(commit_observer),
+                0,
+            );
+            loop_.add_observer(&observer, runloop::COMMON_MODES);
+            observer
+        });
+        if let Some(mode) = loop_
+            .current_mode()
+            .filter(|mode| mode != runloop::DEFAULT_MODE)
+        {
+            loop_.add_observer(observer, &mode);
+        }
+    });
+}
+
+unsafe extern "C" fn add_commit_handler(_class: Id, _sel: Sel, block: Id, phase: i32) -> u8 {
+    let Some(position) = COMMIT_PHASES
+        .iter()
+        .position(|&value| value as i32 == phase)
+    else {
+        return 0;
+    };
+    // A handler targeting a phase we've passed can still be saved for the
+    // next transaction. Registration from phase 2 reports success for those
+    // callbacks; earlier phases report NO even though they retain the block.
+    let admission = |state: &State| match state.active_phase {
+        None => Some(true),
+        Some(active) if active == position => None,
+        // QuartzCore raises CATransaction here. A native guest cannot unwind
+        // a host IMP, so refuse the late registration instead.
+        Some(active) if COMMIT_PHASES[active] == 2 => (phase != 5).then_some(true),
+        Some(active) => Some(active < position),
+    };
+    if block.is_null()
+        || STATE
+            .try_with(|state| admission(&state.borrow()))
+            .ok()
+            .flatten()
+            .is_none()
+    {
+        return 0;
+    }
+    let Some(callback) = Callback::copy(block) else {
+        return 0;
+    };
+    // A copy helper may enter CATransaction, so check the phase again after it.
+    let mut callback = Some(callback);
+    let accepted = STATE
+        .try_with(|state| {
+            let mut state = state.borrow_mut();
+            let accepted = admission(&state)?;
+            state.handlers[phase as usize].push(callback.take().expect("copied callback"));
+            // Registering a handler does not itself open a transaction level.
+            Some((
+                accepted,
+                state.stack.first().is_some_and(|root| root.implicit),
+            ))
+        })
+        .ok()
+        .flatten();
+    let Some((accepted, implicit)) = accepted else {
+        return 0;
+    };
+    if implicit {
+        observe_implicit_commit();
+    }
+    u8::from(accepted)
 }
 
 unsafe extern "C" fn disable_actions(_class: Id, _sel: Sel) -> u8 {
@@ -105,7 +293,7 @@ unsafe extern "C" fn disable_actions(_class: Id, _sel: Sel) -> u8 {
 }
 
 unsafe extern "C" fn set_disable_actions(_class: Id, _sel: Sel, flag: u8) {
-    with_current(|t| t.disable_actions = Some(flag != 0));
+    let _ = with_current(|t| t.disable_actions = Some(flag != 0));
 }
 
 unsafe extern "C" fn animation_duration(_class: Id, _sel: Sel) -> f64 {
@@ -113,16 +301,15 @@ unsafe extern "C" fn animation_duration(_class: Id, _sel: Sel) -> f64 {
 }
 
 unsafe extern "C" fn set_animation_duration(_class: Id, _sel: Sel, duration: f64) {
-    with_current(|t| t.duration = Some(duration));
+    let _ = with_current(|t| t.duration = Some(duration));
 }
 
 /// `+setCompletionBlock:` replaces the transaction's block; nil clears it.
 unsafe extern "C" fn set_completion_block(_class: Id, _sel: Sel, block: Id) {
-    let block = Some(objc::block::copy(block)).filter(|block| !block.is_null());
-    let replaced = with_current(|t| std::mem::replace(&mut t.completion, block));
-    if let Some(replaced) = replaced {
-        objc::block::release(replaced);
-    }
+    let mut block = Callback::copy(block);
+    drop(with_current(|t| {
+        std::mem::replace(&mut t.completion, block.take())
+    }));
 }
 
 pub(crate) fn install() {
@@ -135,6 +322,7 @@ pub(crate) fn install() {
         "setDisableActions:" => set_disable_actions, c"v20@0:8c16";
         "animationDuration" => animation_duration, c"d16@0:8";
         "setAnimationDuration:" => set_animation_duration, c"v24@0:8d16";
+        "addCommitHandler:forPhase:" => add_commit_handler, c"c28@0:8@?16i24";
         "setCompletionBlock:" => set_completion_block, c"v24@0:8@?16";
     });
 }
@@ -142,6 +330,243 @@ pub(crate) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Trace {
+        calls: Mutex<Vec<u8>>,
+        copies: AtomicUsize,
+        disposals: AtomicUsize,
+    }
+
+    impl Trace {
+        fn calls(&self) -> Vec<u8> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn copies(&self) -> usize {
+            self.copies.load(Ordering::Relaxed)
+        }
+
+        fn disposals(&self) -> usize {
+            self.disposals.load(Ordering::Relaxed)
+        }
+    }
+
+    #[repr(C)]
+    struct Descriptor {
+        reserved: usize,
+        size: usize,
+        copy: unsafe extern "C" fn(*mut c_void, *const c_void),
+        dispose: unsafe extern "C" fn(*mut c_void),
+    }
+
+    #[repr(C)]
+    struct Literal {
+        isa: *const objc::class::Class,
+        flags: i32,
+        reserved: i32,
+        invoke: unsafe extern "C" fn(Id),
+        descriptor: &'static Descriptor,
+        trace: Arc<Trace>,
+        label: u8,
+    }
+
+    impl Literal {
+        fn new(trace: &Arc<Trace>, label: u8, invoke: unsafe extern "C" fn(Id)) -> Self {
+            let stack = objc::class::lookup(c"__NSStackBlock__").unwrap();
+            Self {
+                isa: objc::class::ptr(stack),
+                flags: 1 << 25, // BLOCK_HAS_COPY_DISPOSE
+                reserved: 0,
+                invoke,
+                descriptor: &DESCRIPTOR,
+                trace: Arc::clone(trace),
+                label,
+            }
+        }
+
+        fn id(&mut self) -> Id {
+            (self as *mut Self).cast()
+        }
+    }
+
+    static DESCRIPTOR: Descriptor = Descriptor {
+        reserved: 0,
+        size: size_of::<Literal>(),
+        copy: count_copy,
+        dispose: count_disposal,
+    };
+
+    unsafe extern "C" fn count_copy(dest: *mut c_void, source: *const c_void) {
+        // SAFETY: the source is the Literal this descriptor belongs to.
+        let trace = unsafe { &(*source.cast::<Literal>()).trace };
+        trace.copies.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: libclosure byte-copied the capture. Give the copy its own
+        // Arc without dropping those bytes as though they owned a reference.
+        unsafe { (&raw mut (*dest.cast::<Literal>()).trace).write(Arc::clone(trace)) };
+    }
+
+    unsafe extern "C" fn count_disposal(block: *mut c_void) {
+        // Read a transaction setting from the release helper to exercise the
+        // same reentrancy as a compiler-generated capture destructor.
+        unsafe { disable_actions(std::ptr::null_mut(), objc::sel::get("disableActions")) };
+        // SAFETY: the block is the Literal this descriptor belongs to.
+        let trace = unsafe { &(*block.cast::<Literal>()).trace };
+        trace.disposals.fetch_add(1, Ordering::Relaxed);
+        unsafe { std::ptr::drop_in_place(&raw mut (*block.cast::<Literal>()).trace) };
+    }
+
+    unsafe extern "C" fn record(block: Id) {
+        // SAFETY: the caller passes this Literal as its hidden block argument.
+        let literal = unsafe { &*block.cast::<Literal>() };
+        literal.trace.calls.lock().unwrap().push(literal.label);
+    }
+
+    fn add(trace: &Arc<Trace>, phase: i32, label: u8, invoke: unsafe extern "C" fn(Id)) -> u8 {
+        let mut block = Literal::new(trace, label, invoke);
+        let class = objc::class::ptr(objc::class::lookup(c"CATransaction").unwrap()) as Id;
+        // SAFETY: the installed selector takes a block and a signed int.
+        unsafe {
+            let send: unsafe extern "C" fn(Id, Sel, Id, i32) -> u8 =
+                std::mem::transmute(objc::msg::entry());
+            darwin::call_as_darwin!(send(
+                class,
+                objc::sel::get("addCommitHandler:forPhase:"),
+                block.id(),
+                phase
+            ))
+        }
+    }
+
+    #[test]
+    fn outer_commit_runs_the_phases_in_order_and_releases_copied_handlers() {
+        crate::bootstrap();
+        let trace = Arc::new(Trace::default());
+        let nil = std::ptr::null_mut();
+        let sel = objc::sel::get("commit");
+        unsafe { begin(nil, sel) };
+        for phase in 0..=5 {
+            assert_eq!(add(&trace, phase, b'0' + phase as u8, record), 1);
+        }
+        unsafe { begin(nil, sel) };
+        assert_eq!(add(&trace, 1, b'X', record), 1);
+        unsafe { commit(nil, sel) };
+        assert!(trace.calls().is_empty());
+        assert_eq!(trace.copies(), 7);
+        assert_eq!(trace.disposals(), 0);
+        unsafe { commit(nil, sel) };
+        assert_eq!(trace.calls(), b"403X125");
+        assert_eq!(trace.disposals(), 7);
+    }
+
+    #[test]
+    fn an_implicit_transaction_commits_at_the_existing_run_loop_observer() {
+        crate::bootstrap();
+        let trace = Arc::new(Trace::default());
+        let nil = std::ptr::null_mut();
+        unsafe { set_disable_actions(nil, objc::sel::get("setDisableActions:"), 1) };
+        assert_eq!(add(&trace, 4, b'R', record), 1);
+        assert!(trace.calls().is_empty());
+        runloop::current().run_in_mode(runloop::DEFAULT_MODE, 0.0, false);
+        assert_eq!(trace.calls(), b"R");
+        assert_eq!(trace.disposals(), 1);
+        runloop::current().run_in_mode(runloop::DEFAULT_MODE, 0.0, false);
+        assert_eq!(trace.calls(), b"R");
+    }
+
+    #[test]
+    fn a_reentrant_handler_can_begin_a_level_and_add_to_a_later_phase() {
+        unsafe extern "C" fn reenter(block: Id) {
+            // SAFETY: this is a Literal copied by add below.
+            let trace = unsafe { &(*block.cast::<Literal>()).trace };
+            let nil = std::ptr::null_mut();
+            let sel = objc::sel::get("commit");
+            unsafe { begin(nil, sel) };
+            assert_eq!(add(trace, 4, b'-', record), 0);
+            assert_eq!(add(trace, 3, b'B', record), 1);
+            unsafe { commit(nil, sel) };
+            unsafe { record(block) };
+        }
+
+        crate::bootstrap();
+        let trace = Arc::new(Trace::default());
+        let nil = std::ptr::null_mut();
+        let sel = objc::sel::get("commit");
+        unsafe { begin(nil, sel) };
+        assert_eq!(add(&trace, 4, b'A', reenter), 1);
+        unsafe { commit(nil, sel) };
+        assert_eq!(trace.calls(), b"AB");
+        assert_eq!(trace.disposals(), 2);
+    }
+
+    #[test]
+    fn a_handler_registration_alone_does_not_open_a_transaction() {
+        crate::bootstrap();
+        let trace = Arc::new(Trace::default());
+        let nil = std::ptr::null_mut();
+        let sel = objc::sel::get("commit");
+        assert_eq!(add(&trace, 1, b'R', record), 1);
+        unsafe {
+            commit(nil, sel);
+            flush(nil, sel);
+        }
+        runloop::current().run_in_mode(runloop::DEFAULT_MODE, 0.0, false);
+        assert!(trace.calls().is_empty());
+        assert_eq!(trace.copies(), 1);
+        assert_eq!(trace.disposals(), 0);
+    }
+
+    #[test]
+    fn active_phase_controls_reentrant_handler_admission() {
+        unsafe extern "C" fn phase_one(block: Id) {
+            let trace = unsafe { &(*block.cast::<Literal>()).trace };
+            assert_eq!(add(trace, 0, b'A', record), 0);
+            assert_eq!(add(trace, 1, b'-', record), 0);
+            assert_eq!(add(trace, 2, b'C', record), 1);
+            unsafe { record(block) };
+        }
+
+        unsafe extern "C" fn phase_two(block: Id) {
+            let trace = unsafe { &(*block.cast::<Literal>()).trace };
+            assert_eq!(add(trace, 0, b'B', record), 1);
+            assert_eq!(add(trace, 2, b'-', record), 0);
+            unsafe { record(block) };
+        }
+
+        crate::bootstrap();
+        let trace = Arc::new(Trace::default());
+        let nil = std::ptr::null_mut();
+        let sel = objc::sel::get("commit");
+        unsafe { begin(nil, sel) };
+        assert_eq!(add(&trace, 2, b'Y', phase_two), 1);
+        assert_eq!(add(&trace, 1, b'X', phase_one), 1);
+        unsafe { commit(nil, sel) };
+        assert_eq!(trace.calls(), b"XCY");
+        unsafe { flush(nil, sel) };
+        assert_eq!(trace.calls(), b"XCY");
+    }
+
+    #[test]
+    fn the_completion_follows_handlers_on_the_main_queue() {
+        crate::bootstrap();
+        let trace = Arc::new(Trace::default());
+        let nil = std::ptr::null_mut();
+        let sel = objc::sel::get("commit");
+        unsafe { begin(nil, sel) };
+        {
+            let mut completion = Literal::new(&trace, b'C', record);
+            unsafe { set_completion_block(nil, sel, completion.id()) };
+        }
+        assert_eq!(add(&trace, 1, b'H', record), 1);
+        unsafe { commit(nil, sel) };
+        assert_eq!(trace.calls(), b"H");
+        assert_eq!(trace.disposals(), 1);
+        assert!(darwin::dispatch::queue::drain_main());
+        assert_eq!(trace.calls(), b"HC");
+        assert_eq!(trace.disposals(), 2);
+    }
 
     #[test]
     fn a_nested_transaction_inherits_settings_until_it_sets_its_own() {
