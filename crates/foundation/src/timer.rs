@@ -325,7 +325,7 @@ fn add_to_current_loop(object: Id) {
 /// Schedule on the receiver's CF loop. A timer may be in several modes of
 /// that loop, but it does not migrate to, or fire on, a different loop.
 pub(crate) fn add_to_loop(object: Id, owner: &runloop::State, mode: &str) {
-    let loop_ = &owner.cf;
+    let loop_ = owner.cf();
     let timer = timer_of(object);
     let Some(mut state) = timer.state() else {
         return;
