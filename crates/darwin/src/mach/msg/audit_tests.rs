@@ -244,7 +244,7 @@ fn a_snapshot_cannot_claim_a_different_kernel_sender_pid() {
     assert_eq!(space::mach_port_destroy(space::TASK_SELF, port), 0);
 }
 
-fn queued_local_no_senders() -> (Name, Name) {
+fn local_no_senders_ports() -> (Name, Name) {
     let monitored = port();
     let notify = port();
     assert_eq!(
@@ -261,6 +261,11 @@ fn queued_local_no_senders() -> (Name, Name) {
         },
         KERN_SUCCESS,
     );
+    (monitored, notify)
+}
+
+fn queued_local_no_senders() -> (Name, Name) {
+    let (monitored, notify) = local_no_senders_ports();
     assert_eq!(
         space::mach_port_deallocate(space::TASK_SELF, monitored),
         KERN_SUCCESS
@@ -492,6 +497,64 @@ fn local_no_senders_notification_survives_move_to_mailbox_in_transit() {
         );
     }
     for name in [monitored, outer, new_mailbox, new_notify] {
+        assert_eq!(
+            space::mach_port_destroy(space::TASK_SELF, name),
+            KERN_SUCCESS
+        );
+    }
+}
+
+#[test]
+fn local_no_senders_notification_is_attested_when_generated_during_transit() {
+    let (monitored, notify) = local_no_senders_ports();
+    let mailbox = port();
+    // The old handle cannot consume after the move, but its duplicate
+    // transport fd lets us wait for delivery before adopting the right.
+    let old_receiver = space::receiver(notify).unwrap();
+    assert_eq!(move_message(mailbox, &[notify], false), KERN_SUCCESS);
+    assert_eq!(wire::poll_any(&[old_receiver.fd()], 0), None);
+    assert_eq!(
+        space::mach_port_deallocate(space::TASK_SELF, monitored),
+        KERN_SUCCESS
+    );
+    assert_eq!(wire::poll_any(&[old_receiver.fd()], 2000), Some(0));
+    let adopted = take_moved_receive(mailbox);
+    assert_local_kernel_notification(adopted);
+    assert_eq!(
+        space::mach_port_deallocate(space::TASK_SELF, notify),
+        KERN_SUCCESS
+    );
+    for name in [monitored, mailbox, adopted] {
+        assert_eq!(
+            space::mach_port_destroy(space::TASK_SELF, name),
+            KERN_SUCCESS
+        );
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_forked_child_cannot_look_up_its_parents_live_transit() {
+    let notify = port();
+    let mailbox = port();
+    let address = space::address_of(notify).unwrap();
+    assert_eq!(move_message(mailbox, &[notify], false), KERN_SUCCESS);
+    assert!(wire::in_transit_provenance(address).is_some());
+    // SAFETY: the PID mismatch takes the lock-free lookup path in the child.
+    // The child exits without entering the test harness or touching the queue.
+    let child = unsafe { libc::fork() };
+    if child == 0 {
+        let leaked = wire::in_transit_provenance(address).is_some();
+        unsafe { libc::_exit(i32::from(leaked)) };
+    }
+    assert!(child > 0);
+    let mut status = 0;
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert_eq!(status, 0);
+    assert!(wire::in_transit_provenance(address).is_some());
+    let adopted = take_moved_receive(mailbox);
+    assert!(wire::in_transit_provenance(address).is_none());
+    for name in [mailbox, adopted] {
         assert_eq!(
             space::mach_port_destroy(space::TASK_SELF, name),
             KERN_SUCCESS

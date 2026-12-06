@@ -492,6 +492,19 @@ impl LocalProvenance {
         self.owner_pid == host_pid
     }
 
+    pub(super) fn send_notification(
+        &self,
+        destination: Address,
+        mut packet: Vec<u8>,
+    ) -> std::io::Result<()> {
+        let registered = self.register_notification(&mut packet);
+        let result = send_with_options(destination, &packet, &[], Some(0), true);
+        if registered && result.is_err() {
+            self.cancel(&packet);
+        }
+        result
+    }
+
     fn register_notification(&self, packet: &mut Vec<u8>) -> bool {
         let mut nonce = [0u8; 16];
         // Never use a predictable fallback for a provenance token.
@@ -862,19 +875,6 @@ impl Receiver {
             #[cfg(not(target_os = "linux"))]
             context: std::sync::atomic::AtomicU64::new(context),
         })
-    }
-
-    /// Send a runtime-generated notification with local provenance if its
-    /// receive right is still in this process. Without a registration the
-    /// ordinary notification body is still delivered.
-    pub(super) fn send_local_notification(&self, mut packet: Vec<u8>) -> std::io::Result<()> {
-        let registered = self.active.load(Ordering::Acquire)
-            && self.local_provenance.register_notification(&mut packet);
-        let result = send_with_options(self.address, &packet, &[], Some(0), true);
-        if registered && result.is_err() {
-            self.local_provenance.cancel(&packet);
-        }
-        result
     }
 
     pub(super) fn local_provenance(&self) -> Option<Arc<LocalProvenance>> {
