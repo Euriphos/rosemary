@@ -177,6 +177,22 @@ impl Drop for ApiGuard {
 
 /// Every image `dlopen` has produced and `dlclose` has not unloaded, in load order.
 static IMAGES: Mutex<Vec<&'static Image>> = Mutex::new(Vec::new());
+
+pub(crate) struct ForkHold {
+    // Drop the registry before the API gate.
+    _images: std::sync::MutexGuard<'static, Vec<&'static Image>>,
+    _api: ApiGuard,
+}
+
+pub(crate) fn hold_for_fork() -> ForkHold {
+    let api = lock_api();
+    // NOLOAD can take IMAGES without entering the API gate.
+    let images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+    ForkHold {
+        _images: images,
+        _api: api,
+    }
+}
 static NEXT_INITIALIZATION: AtomicU64 = AtomicU64::new(1);
 
 /// The published, immutable view of [`IMAGES`]: a leaked slice, swapped whole.

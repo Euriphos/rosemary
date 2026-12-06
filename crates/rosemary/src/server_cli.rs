@@ -68,11 +68,9 @@ pub fn configure() {
     }
 }
 
-/// Point this process at its prefix's server and check in as the guest at
-/// `guest`, before the program's first instruction. Without a server the
-/// check-in still settles who the guest is, from its image alone.
+/// Check in as `guest` before the program's first instruction.
+/// Without a server the check-in still identifies the guest from its image.
 pub fn join(guest: &str, argv: &[OsString]) {
-    configure();
     let argv = argv
         .iter()
         .map(|arg| arg.as_encoded_bytes().to_vec())

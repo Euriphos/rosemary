@@ -71,6 +71,13 @@ fn run(
         Engine::Emulated => "x86_64",
     });
 
+    let builtin_libc = darwin::libc_backend::using_builtin();
+    if builtin_libc {
+        // Fork prepares handlers in reverse registration order. Register
+        // the server before the loader so a constructor can still use it
+        // while a foreign thread waits for the loader gate in fork.
+        server_cli::configure();
+    }
     let exec: &'static dyn Execution = match engine {
         // Deliberately leaked: the program's mappings must outlive `main`.
         Engine::Native => match Native::load(path, &argv) {
@@ -91,7 +98,7 @@ fn run(
     rosemary::exec::publish(exec);
     // After loading, which settles the CPU type the guest is listed with, and
     // before its first instruction, so it is listed from the start.
-    if darwin::libc_backend::using_builtin() {
+    if builtin_libc {
         server_cli::join(guest, &argv);
     }
     desktop_cli::configure();
