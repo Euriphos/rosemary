@@ -290,6 +290,7 @@ pub(crate) mod piped {
     /// # Safety
     ///
     /// As [`super::write`].
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub unsafe fn write(address: usize, data: &[u8]) -> usize {
         let Some(pipe) = Pipe::new() else {
             return 0;
@@ -386,6 +387,94 @@ mod tests {
         let mut out = [1u8; 4];
         read(at as usize, &mut out).unwrap();
         assert_eq!(out, [0; 4]);
+        unsafe { libc::munmap(at.cast(), 2 * page) };
+    }
+
+    #[test]
+    fn a_write_stops_at_a_protected_destination_without_modifying_it() {
+        let (at, page) = map(libc::PROT_READ | libc::PROT_WRITE);
+        unsafe {
+            assert_eq!(
+                libc::mprotect(at.add(page).cast(), page, libc::PROT_READ),
+                0
+            );
+            let start = at as usize + page - 3;
+            assert_eq!(
+                write(start, b"rosemary").unwrap_err(),
+                Fault {
+                    offset: 3,
+                    kind: FaultKind::Protection
+                }
+            );
+            let mut back = [0xff; 8];
+            read(start, &mut back).unwrap();
+            assert_eq!(&back, b"ros\0\0\0\0\0");
+            libc::munmap(at.cast(), 2 * page);
+        }
+    }
+
+    #[test]
+    fn a_write_stops_at_an_unmapped_destination() {
+        let (at, page) = map(libc::PROT_READ | libc::PROT_WRITE);
+        unsafe {
+            libc::munmap(at.add(page).cast(), page);
+            let start = at as usize + page - 3;
+            assert_eq!(
+                write(start, b"rosemary").unwrap_err(),
+                Fault {
+                    offset: 3,
+                    kind: FaultKind::Unmapped
+                }
+            );
+            let mut back = [0xff; 3];
+            read(start, &mut back).unwrap();
+            assert_eq!(&back, b"ros");
+            libc::munmap(at.cast(), page);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_copyout_does_not_require_file_descriptors() {
+        use std::os::fd::FromRawFd;
+        const CHILD: &str = "ROSEMARY_STARNIX_COPYOUT_RLIMIT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "memory::tests::macos_copyout_does_not_require_file_descriptors",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let (at, page) = map(libc::PROT_READ | libc::PROT_WRITE);
+        let source = std::fs::File::open("/dev/null").unwrap();
+        let mut limit: libc::rlimit = unsafe { core::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        limit.rlim_cur = limit.rlim_cur.min(64);
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        let mut fillers = Vec::new();
+        loop {
+            let fd = unsafe { libc::fcntl(source.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+            if fd < 0 {
+                assert_eq!(crate::errno::get(), libc::EMFILE);
+                break;
+            }
+            fillers.push(unsafe { OwnedFd::from_raw_fd(fd) });
+        }
+        assert!(!fillers.is_empty());
+        let start = at as usize + page - 3;
+        unsafe { write(start, b"rosemary").unwrap() };
+        let mut back = [0u8; 8];
+        read(start, &mut back).unwrap();
+        assert_eq!(&back, b"rosemary");
         unsafe { libc::munmap(at.cast(), 2 * page) };
     }
 
