@@ -264,7 +264,8 @@ impl Right {
 struct Space {
     names: HashMap<Name, Right>,
     next: Name,
-    transferring: HashMap<Name, (Address, usize)>,
+    transferring: HashMap<Name, Vec<Arc<wire::ReceiveTransferState>>>,
+    next_transfer: u64,
     moving: HashMap<Name, u32>,
 }
 
@@ -299,6 +300,7 @@ fn space() -> &'static RwLock<Space> {
             names,
             next: FIRST_DYNAMIC,
             transferring: HashMap::new(),
+            next_transfer: 0,
             moving: HashMap::new(),
         })
     })
@@ -347,15 +349,29 @@ pub fn receiver(name: Name) -> Option<Arc<Receiver>> {
 /// Find the receive-side provenance for a destination owned by this process,
 /// including a receive right carried by an outstanding local message.
 pub(super) fn local_destination_provenance(address: Address) -> Option<Arc<wire::LocalProvenance>> {
-    wire::in_transit_provenance(address).or_else(|| {
-        let guard = space().read().unwrap_or_else(|e| e.into_inner());
-        guard.names.values().find_map(|right| match right {
+    // Named publication, detached reservations and reservation removal
+    // all take the write lock. Queued handoff publishes its weak entry
+    // before relinquishing the detached reservation.
+    let guard = space().read().unwrap_or_else(|e| e.into_inner());
+    guard
+        .names
+        .values()
+        .find_map(|right| match right {
             Right::Receive(port) if port.receiver.address() == address => {
                 port.receiver.local_provenance()
             }
             _ => None,
         })
-    })
+        .or_else(|| wire::in_transit_provenance(address))
+        .or_else(|| {
+            guard
+                .transferring
+                .values()
+                .flatten()
+                .filter(|transfer| transfer.address == address && transfer.provenance.is_local())
+                .max_by_key(|transfer| transfer.generation)
+                .map(|transfer| Arc::clone(&transfer.provenance))
+        })
 }
 
 /// XNU `ipc_port_translate_receive`: resolves `name` in `task` to a receive
@@ -472,6 +488,7 @@ pub fn move_receive(name: Name) -> Result<Receiver, i32> {
 
 pub(crate) struct ReceiveTransfer {
     name: Name,
+    pub(super) state: Arc<wire::ReceiveTransferState>,
     guard: Option<ReceiveGuard>,
     memberships: Vec<Arc<PortSet>>,
 }
@@ -479,9 +496,9 @@ pub(crate) struct ReceiveTransfer {
 impl Drop for ReceiveTransfer {
     fn drop(&mut self) {
         with(|space| {
-            if let Some((_, pending)) = space.transferring.get_mut(&self.name) {
-                *pending -= 1;
-                if *pending == 0 {
+            if let Some(pending) = space.transferring.get_mut(&self.name) {
+                pending.retain(|candidate| !Arc::ptr_eq(candidate, &self.state));
+                if pending.is_empty() {
                     space.transferring.remove(&self.name);
                 }
             }
@@ -560,12 +577,25 @@ fn transfer_receive<T>(
                         memberships.push(Arc::clone(set));
                     }
                 }
-                space.transferring.entry(name).or_insert((address, 0)).1 += 1;
+                // Keep the reservation through registration and rollback.
+                // A received name can be moved again before its sender returns.
+                let state = Arc::new(wire::ReceiveTransferState::new(
+                    address,
+                    space.next_transfer,
+                    moved.transfer_provenance(),
+                ));
+                space.next_transfer += 1;
+                space
+                    .transferring
+                    .entry(name)
+                    .or_default()
+                    .push(Arc::clone(&state));
                 Ok((
                     result,
                     moved,
                     ReceiveTransfer {
                         name,
+                        state,
                         guard,
                         memberships,
                     },
@@ -630,7 +660,10 @@ pub fn insert_send_with(address: Address, carried: Option<OwnedFd>) -> Name {
         let pending = space
             .transferring
             .iter()
-            .find_map(|(&name, &(held, _))| (held == address).then_some(name));
+            .flat_map(|(&name, transfers)| transfers.iter().map(move |transfer| (name, transfer)))
+            .filter(|(_, transfer)| transfer.address == address)
+            .max_by_key(|(_, transfer)| transfer.generation)
+            .map(|(name, _)| name);
         let name = pending.unwrap_or_else(|| space.fresh_name());
         space.names.insert(
             name,
@@ -888,7 +921,7 @@ pub(super) fn insert_receive_from_message(
         }
         space.names.insert(name, Right::Receive(receive));
         if let Some(transit) = transit {
-            transit.retire();
+            transit.adopt();
         }
         name
     })

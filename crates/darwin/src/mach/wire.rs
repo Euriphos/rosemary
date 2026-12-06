@@ -5,7 +5,7 @@ use std::ffi::c_int;
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 #[cfg(not(target_os = "linux"))]
 use std::os::{fd::AsRawFd, unix::net::UnixDatagram};
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 #[cfg(target_os = "linux")]
@@ -223,8 +223,6 @@ pub struct Moved {
     pub claims: Vec<c_int>,
     pub complete: bool,
     pub queue: Vec<c_int>,
-    // The local rollback path owns this state even after detaching descriptors.
-    pub(super) local_provenance: Arc<LocalProvenance>,
 }
 
 /// A persistent wakeup for every thread waiting through an old Mach owner or
@@ -346,10 +344,51 @@ pub(super) struct LocalProvenance {
     owner_pid: i32,
     pending: Mutex<HashMap<Vec<u8>, LocalReceipt>>,
     has_receipts: AtomicBool,
+    retired: AtomicBool,
 }
 
 /// Each entry is identified by the carried receive right's descriptor index.
-pub(super) type LocalReceiveRights = Vec<(usize, Address, Arc<LocalProvenance>)>;
+pub(super) type LocalReceiveRights = Vec<(usize, Arc<ReceiveTransferState>)>;
+
+/// The pending sender and any local copyout receipt share this transfer.
+pub(super) struct ReceiveTransferState {
+    pub(super) address: Address,
+    pub(super) generation: u64,
+    pub(super) provenance: Arc<LocalProvenance>,
+    outcome: AtomicU8,
+}
+
+const SENT: u8 = 1;
+const DISCARDED: u8 = 2;
+
+impl ReceiveTransferState {
+    pub(super) fn new(address: Address, generation: u64, provenance: Arc<LocalProvenance>) -> Self {
+        Self {
+            address,
+            generation,
+            provenance,
+            outcome: AtomicU8::new(0),
+        }
+    }
+
+    pub(super) fn complete(&self, queued_locally: bool) {
+        let flags = if queued_locally {
+            SENT
+        } else {
+            SENT | DISCARDED
+        };
+        let previous = self.outcome.fetch_or(flags, Ordering::AcqRel);
+        if (previous | flags) == SENT | DISCARDED {
+            self.provenance.retire();
+        }
+    }
+
+    // A discarded receipt may precede the sender's rollback or successful
+    // enqueue. Retire only once both success and loss of local custody hold.
+    fn discard(&self) -> bool {
+        self.outcome.fetch_or(DISCARDED, Ordering::AcqRel) == SENT
+    }
+}
 type QueuedReceiveRights = Vec<(usize, Arc<InTransit>)>;
 
 /// The index has no ownership: the exact queued local receipt owns each
@@ -364,11 +403,26 @@ pub(super) struct InTransit {
     index: &'static TransitIndex,
     address: Address,
     destination: Address,
-    pub(super) provenance: Arc<LocalProvenance>,
+    transfer: Arc<ReceiveTransferState>,
+    adopted: AtomicBool,
 }
 
 impl InTransit {
-    pub(super) fn retire(&self) {
+    pub(super) fn provenance(&self) -> &Arc<LocalProvenance> {
+        &self.transfer.provenance
+    }
+
+    pub(super) fn adopt(&self) {
+        self.adopted.store(true, Ordering::Release);
+        self.unlink();
+    }
+
+    fn discard(&self) -> bool {
+        self.unlink();
+        !self.adopted.load(Ordering::Acquire) && self.transfer.discard()
+    }
+
+    fn unlink(&self) {
         if self.index.pid != crate::process::host_self() {
             return;
         }
@@ -384,7 +438,9 @@ impl InTransit {
 
 impl Drop for InTransit {
     fn drop(&mut self) {
-        self.retire();
+        if self.discard() {
+            self.transfer.provenance.retire();
+        }
     }
 }
 
@@ -426,7 +482,11 @@ pub(super) fn in_transit_provenance(address: Address) -> Option<Arc<LocalProvena
         .unwrap_or_else(|e| e.into_inner())
         .get(&address)?
         .clone();
-    Some(Arc::clone(&weak.upgrade()?.provenance))
+    let transit = weak.upgrade()?;
+    transit
+        .provenance()
+        .is_local()
+        .then(|| Arc::clone(transit.provenance()))
 }
 
 impl TransitIndex {
@@ -437,14 +497,15 @@ impl TransitIndex {
     ) -> Option<QueuedReceiveRights> {
         let queued: QueuedReceiveRights = rights
             .into_iter()
-            .map(|(fd, address, provenance)| {
+            .map(|(fd, transfer)| {
                 (
                     fd,
                     Arc::new(InTransit {
                         index: self,
-                        address,
+                        address: transfer.address,
                         destination,
-                        provenance,
+                        transfer,
+                        adopted: AtomicBool::new(false),
                     }),
                 )
             })
@@ -454,7 +515,7 @@ impl TransitIndex {
         // discarded receipt may drop one of these guards and retire its edge.
         let mut index = self.rights.lock().unwrap_or_else(|e| e.into_inner());
         for (_, right) in &queued {
-            if !right.provenance.belongs_to(self.pid)
+            if !right.provenance().is_local()
                 || index
                     .get(&right.address)
                     .is_some_and(|entry| entry.strong_count() != 0)
@@ -496,6 +557,7 @@ impl Default for LocalProvenance {
             owner_pid: crate::process::host_self(),
             pending: Mutex::default(),
             has_receipts: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         }
     }
 }
@@ -506,6 +568,10 @@ const LOCAL_NOTIFICATION_TAIL: usize = 24;
 impl LocalProvenance {
     fn belongs_to(&self, host_pid: i32) -> bool {
         self.owner_pid == host_pid
+    }
+
+    pub(super) fn is_local(&self) -> bool {
+        self.belongs_to(crate::process::host_self()) && !self.retired.load(Ordering::Acquire)
     }
 
     pub(super) fn send_notification(
@@ -543,6 +609,9 @@ impl LocalProvenance {
             return false;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if self.retired.load(Ordering::Relaxed) {
+            return false;
+        }
         match pending.entry(packet.to_vec()) {
             std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert(receipt);
@@ -578,7 +647,13 @@ impl LocalProvenance {
                     .store(!pending.is_empty(), Ordering::Release);
                 removed
             };
-            drop(removed);
+            if let Some(LocalReceipt::ReceiveRights(rights)) = removed {
+                for (_, right) in rights {
+                    if right.discard() {
+                        right.provenance().retire();
+                    }
+                }
+            }
         }
     }
 
@@ -601,14 +676,32 @@ impl LocalProvenance {
         }
     }
 
-    fn clear(&self) {
-        if self.belongs_to(crate::process::host_self()) {
-            let removed = {
-                let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-                self.has_receipts.store(false, Ordering::Release);
-                std::mem::take(&mut *pending)
-            };
-            drop(removed);
+    fn retire(&self) {
+        let mut carried = Vec::new();
+        self.retire_receipts(&mut carried);
+        while let Some(provenance) = carried.pop() {
+            provenance.retire_receipts(&mut carried);
+        }
+    }
+
+    fn retire_receipts(&self, carried: &mut Vec<Arc<Self>>) {
+        if !self.belongs_to(crate::process::host_self()) {
+            return;
+        }
+        let removed = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            self.retired.store(true, Ordering::Release);
+            self.has_receipts.store(false, Ordering::Release);
+            std::mem::take(&mut *pending)
+        };
+        for receipt in removed.into_values() {
+            if let LocalReceipt::ReceiveRights(rights) = receipt {
+                for (_, right) in rights {
+                    if right.discard() {
+                        carried.push(Arc::clone(right.provenance()));
+                    }
+                }
+            }
         }
     }
 }
@@ -894,9 +987,12 @@ impl Receiver {
     }
 
     pub(super) fn local_provenance(&self) -> Option<Arc<LocalProvenance>> {
-        self.active
-            .load(Ordering::Acquire)
-            .then(|| Arc::clone(&self.local_provenance))
+        (self.active.load(Ordering::Acquire) && self.local_provenance.is_local())
+            .then(|| self.transfer_provenance())
+    }
+
+    pub(super) fn transfer_provenance(&self) -> Arc<LocalProvenance> {
+        Arc::clone(&self.local_provenance)
     }
 
     fn attest_local_receipt(&self, packet: &mut Datagram, retain: bool) {
@@ -1017,7 +1113,6 @@ impl Receiver {
         if !self.active.swap(false, Ordering::AcqRel) {
             return;
         }
-        self.local_provenance.clear();
         #[cfg(target_os = "linux")]
         if let Some(queue) = &self.queue {
             queue.revoke();
@@ -1034,6 +1129,7 @@ impl Receiver {
                 let _ = std::fs::remove_file(path);
             }
         }
+        self.local_provenance.retire();
         if self.senders >= 0 {
             if let Some(taken) = super::senders::untrack(self.address) {
                 for claim in taken.claims {
@@ -1087,7 +1183,6 @@ impl Receiver {
             complete: taken.as_ref().is_some_and(|t| t.complete),
             claims: taken.map(|t| t.claims).unwrap_or_default(),
             queue,
-            local_provenance: Arc::clone(&self.local_provenance),
         })
     }
 
@@ -1159,21 +1254,12 @@ impl Receiver {
 
     /// Inspect an absolute receive sequence, counting zero as the head.
     pub fn peek(&self, sequence: u32) -> std::io::Result<Option<Datagram>> {
-        self.peek_inner(sequence).map(|packet| {
-            packet.map(|mut packet| {
-                self.attest_local_receipt(&mut packet, true);
-                packet
-            })
-        })
-    }
-
-    fn peek_inner(&self, sequence: u32) -> std::io::Result<Option<Datagram>> {
         #[cfg(target_os = "linux")]
-        return self
-            .queue
-            .as_ref()
-            .expect("live receive queue")
-            .peek(self.fd, sequence);
+        return self.queue.as_ref().expect("live receive queue").peek(
+            self.fd,
+            sequence,
+            &|packet| self.attest_local_receipt(packet, true),
+        );
         #[cfg(not(target_os = "linux"))]
         {
             let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -1193,6 +1279,7 @@ impl Receiver {
             }
             held[offset].try_clone().map(|mut packet| {
                 packet.sequence = sequence;
+                self.attest_local_receipt(&mut packet, true);
                 Some(packet)
             })
         }
@@ -1200,24 +1287,6 @@ impl Receiver {
 
     /// A retained packet stays in the kernel, including its carried rights.
     pub fn receive_filtered(
-        &self,
-        timeout_ms: i32,
-        retain: &impl Fn(&[u8]) -> bool,
-    ) -> std::io::Result<Option<Datagram>> {
-        let retained = std::cell::Cell::new(false);
-        self.receive_filtered_inner(timeout_ms, &|packet| {
-            retained.set(retain(packet));
-            retained.get()
-        })
-        .map(|packet| {
-            packet.map(|mut packet| {
-                self.attest_local_receipt(&mut packet, retained.get());
-                packet
-            })
-        })
-    }
-
-    fn receive_filtered_inner(
         &self,
         timeout_ms: i32,
         retain: &impl Fn(&[u8]) -> bool,
@@ -1231,6 +1300,7 @@ impl Receiver {
             self.cancellation.read,
             timeout_ms,
             retain,
+            &|packet, retained| self.attest_local_receipt(packet, retained),
         );
         #[cfg(not(target_os = "linux"))]
         {
@@ -1269,6 +1339,7 @@ impl Receiver {
                 if retain(&message.bytes) {
                     return message.try_clone().map(|mut message| {
                         message.sequence = self.sequence.load(std::sync::atomic::Ordering::Relaxed);
+                        self.attest_local_receipt(&mut message, true);
                         Some(message)
                     });
                 }
@@ -1276,6 +1347,7 @@ impl Receiver {
                     message.sequence = self
                         .sequence
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.attest_local_receipt(&mut message, false);
                     message
                 }));
             }
@@ -1892,7 +1964,8 @@ mod tests {
         assert!(local.receipt(&second, true).is_none());
         assert!(local.pending.lock().unwrap().is_empty());
         assert!(local.register_notification(&mut Vec::new()));
-        local.clear();
+        local.retire();
+        assert!(!local.register_notification(&mut Vec::new()));
         assert!(local.pending.lock().unwrap().is_empty());
     }
 
@@ -1907,12 +1980,12 @@ mod tests {
         assert!(destination.register_local_receive_rights(
             fresh_address(),
             packet,
-            vec![(0, source, carried)],
+            vec![(0, Arc::new(ReceiveTransferState::new(source, 0, carried)))],
         ));
         assert!(destination.receipt(packet, true).is_none());
         assert!(in_transit_provenance(source).is_some());
         assert!(weak.upgrade().is_some());
-        destination.clear();
+        destination.retire();
         assert!(in_transit_provenance(source).is_none());
         assert!(weak.upgrade().is_none());
         assert!(destination.receipt(packet, false).is_none());
