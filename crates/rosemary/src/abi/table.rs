@@ -637,6 +637,7 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     sig!("CFEqual", BOOL, P, P),
     sig!("CFGetTypeID", U64, P),
     sig!("CFGetRetainCount", I64, P),
+    sig!("CFAutorelease", P, P),
     sig!("CFHTTPAuthenticationCopyMethod", P, P),
     sig!("CFHTTPAuthenticationCopyRealm", P, P),
     sig!("CFHTTPAuthenticationCreateFromResponse", P, P, P),
@@ -4866,6 +4867,10 @@ pub static REFUSED: &[(&str, &str)] = &[
     (
         "CFRunLoopTimerCreate",
         "its context structure holds guest function pointers the host would call as arm64",
+    ),
+    (
+        "CFRunLoopObserverCreate",
+        "its callback and context may hold guest function pointers a foreign framework cannot call",
     ),
     // `CFUUIDBytes CFUUIDGetUUIDBytes(CFUUIDRef)` returns sixteen bytes by
     // value, in two integer registers, and the marshaller has no type wider
