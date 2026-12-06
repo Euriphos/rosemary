@@ -23,9 +23,13 @@ impl Fileport {
         u32::from(self.sigpipe_suppressed) * SIGPIPE_SUPPRESSED
     }
 
-    pub(crate) fn same_capability(&self, other: &Self) -> bool {
+    /// Compare what the host can identify about these open descriptions.
+    pub(crate) fn same_capability(&self, other: &Self) -> Option<bool> {
+        if std::ptr::eq(self, other) {
+            return Some(true);
+        }
         if self.wire_flags() != other.wire_flags() {
-            return false;
+            return Some(false);
         }
         let _host = crate::syscall::ScopedHostSyscallContext::new();
         #[cfg(target_os = "linux")]
@@ -35,7 +39,7 @@ impl Fileport {
             // SAFETY: both fileports own live descriptors.
             let same = unsafe { libc::fcntl(self.fd(), F_DUPFD_QUERY, other.fd()) };
             if same >= 0 {
-                return same == 1;
+                return Some(same == 1);
             }
         }
 
@@ -49,9 +53,15 @@ impl Fileport {
                 flags & libc::O_ACCMODE,
             ))
         };
-        identity(self.fd())
-            .zip(identity(other.fd()))
-            .is_some_and(|(first, second)| first == second)
+        let Some((first, second)) = identity(self.fd()).zip(identity(other.fd())) else {
+            return Some(false);
+        };
+        // XNU can report zero inode numbers for distinct POSIX shm objects.
+        // Equal metadata then gives no evidence that the fileports match.
+        if cfg!(target_os = "macos") && first == second && first.1 == 0 {
+            return None;
+        }
+        Some(first == second)
     }
 }
 
@@ -110,7 +120,10 @@ fn copy_accepted_file(fd: libc::c_int) -> Result<OwnedFd, libc::c_int> {
         // XNU installs the returned descriptor with FP_CLOEXEC.
         let copied = unsafe { host_fileport_makefd(port) };
         if copied < 0 {
-            return Err(crate::errno::get());
+            return Err(match crate::errno::get() {
+                libc::EMFILE | libc::ENFILE | libc::ENOMEM => libc::EAGAIN,
+                error => error,
+            });
         }
         // SAFETY: the kernel returned a new descriptor owned by this process.
         Ok(unsafe { OwnedFd::from_raw_fd(copied) })
@@ -333,10 +346,14 @@ mod tests {
             0
         );
         let fileport = lookup(port).unwrap();
+        assert_ne!(
+            unsafe { libc::fcntl(fileport.fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
+            0
+        );
         let carried = duplicate(fileport.fd()).unwrap();
         let adopted = adopt(fileport.identity, carried, fileport.wire_flags()).unwrap();
-        assert_eq!(space::insert_fileport(adopted).unwrap(), port);
-        let fd = fileport_makefd(port);
+        let received_port = space::insert_fileport(adopted).unwrap();
+        let fd = fileport_makefd(received_port);
         assert!(fd >= 0);
         // SAFETY: fileport_makefd returned a newly owned descriptor.
         let received = unsafe { OwnedFd::from_raw_fd(fd) };
@@ -361,7 +378,20 @@ mod tests {
             libc::munmap(original, 4096);
             libc::munmap(copied, 4096);
         }
-        space::destroy(port);
+        for name in [port, received_port] {
+            assert_eq!(space::mach_port_deallocate(space::TASK_SELF, name), 0);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn distinct_unnamed_shared_memory_objects_do_not_compare_equal() {
+        let first = starnix::memory::object(4096).unwrap();
+        let second = starnix::memory::object(4096).unwrap();
+        let first = created(first.as_raw_fd()).unwrap();
+        let second = created(second.as_raw_fd()).unwrap();
+        assert_eq!(first.same_capability(&first), Some(true));
+        assert_ne!(first.same_capability(&second), Some(true));
     }
 
     #[cfg(target_os = "macos")]
