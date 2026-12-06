@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
 #include <sys/fileport.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -66,5 +67,21 @@ int main(void) {
     int null = open("/dev/null", O_RDWR);
     probe("dev-null", null);
     assert(close(null) == 0);
+    int queue = kqueue();
+    assert(queue >= 0);
+    struct stat status = {0};
+    errno = 0;
+    int stat_result = fstat(queue, &status);
+    int stat_errno = errno;
+    mach_port_t queue_port = MACH_PORT_NULL;
+    errno = 0;
+    int rc = fileport_makeport(queue, &queue_port);
+    int err = errno;
+    printf("kqueue fstat_rc=%d fstat_errno=%d type=%#o makeport_rc=%d errno=%d (%s)\n",
+        stat_result, stat_errno, status.st_mode & S_IFMT, rc, err, err ? strerror(err) : "-");
+    if (rc == 0) {
+        assert(mach_port_deallocate(mach_task_self(), queue_port) == KERN_SUCCESS);
+    }
+    assert(close(queue) == 0);
     return 0;
 }
