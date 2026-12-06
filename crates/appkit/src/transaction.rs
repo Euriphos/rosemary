@@ -226,11 +226,11 @@ fn observe_implicit_commit() {
     let loop_ = runloop::current();
     let _ = COMMIT_OBSERVER.try_with(|slot| {
         let observer = slot.get_or_init(|| {
-            let observer = runloop::new_observer(
+            let observer = runloop::new_passive_observer(
                 runloop::activity::BEFORE_WAITING | runloop::activity::EXIT,
                 true,
                 COMMIT_OBSERVER_ORDER,
-                Some(commit_observer),
+                commit_observer,
                 0,
             );
             loop_.add_observer(&observer, runloop::COMMON_MODES);
@@ -502,7 +502,15 @@ mod tests {
         unsafe { set_disable_actions(nil, objc::sel::get("setDisableActions:"), 1) };
         assert_eq!(add(&trace, 4, b'R', record), 1);
         assert!(trace.calls().is_empty());
-        runloop::current().run_in_mode(runloop::DEFAULT_MODE, 0.0, false);
+        let run_loop = runloop::current();
+        assert_eq!(
+            run_loop.run_in_mode(runloop::DEFAULT_MODE, 0.02, false),
+            runloop::result::FINISHED,
+        );
+        assert!(trace.calls().is_empty());
+        let source = runloop::new_source(None, 0);
+        run_loop.add_source(&source, runloop::DEFAULT_MODE);
+        run_loop.run_in_mode(runloop::DEFAULT_MODE, 0.0, false);
         assert_eq!(trace.calls(), b"R");
         assert_eq!(trace.disposals(), 1);
         runloop::current().run_in_mode(runloop::DEFAULT_MODE, 0.0, false);
