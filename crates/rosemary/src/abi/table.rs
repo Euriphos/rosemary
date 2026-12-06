@@ -695,6 +695,8 @@ pub static SIGNATURES: &[FunctionAbi] = &[
     // CFOptionFlags, CFErrorRef *)`.
     sig!("CFPropertyListCreateData", P, P, P, I64, U64, P),
     sig!("CFPreferencesCopyValue", P, P, P, P, P),
+    sig!("CFPreferencesSetValue", V, P, P, P, P, P),
+    sig!("CFPreferencesSynchronize", U8, P, P, P),
     sig!("CFPreferencesCopyKeyList", P, P, P, P),
     sig!("CFPreferencesCopyMultiple", P, P, P, P, P),
     sig!("CFPreferencesGetAppBooleanValue", U8, P, P, P),
