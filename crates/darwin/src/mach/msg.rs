@@ -646,7 +646,7 @@ fn attach(
     held: Option<&Pending>,
     fds: &mut Vec<std::ffi::c_int>,
     claims: &mut Vec<std::os::fd::OwnedFd>,
-) {
+) -> Result<(), i32> {
     use std::os::fd::AsRawFd;
     match reference.kind {
         refkind::MEMORY => {
@@ -664,7 +664,14 @@ fn attach(
         refkind::FILEPORT => {
             if let Some(Pending::Fileport { fileport, .. }) = held {
                 reference.fd_index = fds.len() as i16;
+                #[cfg(not(target_os = "macos"))]
                 fds.push(fileport.fd());
+                #[cfg(target_os = "macos")]
+                {
+                    let fd = fileport.materialize().map_err(|_| MACH_SEND_NO_BUFFER)?;
+                    fds.push(fd.as_raw_fd());
+                    claims.push(fd);
+                }
             }
         }
         refkind::RECEIVE => {
@@ -686,6 +693,7 @@ fn attach(
         }
         _ => {}
     }
+    Ok(())
 }
 
 /// Place carried sender claims directly after their receive right's required
@@ -860,8 +868,11 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>, descriptor_li
     let mut claims = Vec::new();
     let mut reply = match export(local_name, local_disposition) {
         Ok((mut reference, held)) => {
-            attach(&mut reference, held.as_ref(), &mut fds, &mut claims);
+            let attached = attach(&mut reference, held.as_ref(), &mut fds, &mut claims);
             pending.extend(held);
+            if let Err(code) = attached {
+                return failure(pending, code);
+            }
             reference
         }
         Err(code) => return failure(pending, code),
@@ -892,8 +903,12 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>, descriptor_li
                     let disposition = bytes[at + DESCRIPTOR_DISPOSITION_AT] as u32;
                     match export(name, disposition) {
                         Ok((mut reference, held)) => {
-                            attach(&mut reference, held.as_ref(), &mut fds, &mut claims);
+                            let attached =
+                                attach(&mut reference, held.as_ref(), &mut fds, &mut claims);
                             pending.extend(held);
+                            if let Err(code) = attached {
+                                return failure(pending, code);
+                            }
                             descriptors.push(reference);
                         }
                         Err(code) => return failure(pending, code),
@@ -949,8 +964,11 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>, descriptor_li
                             }),
                         )
                     };
-                    attach(&mut reference, held.as_ref(), &mut fds, &mut claims);
+                    let attached = attach(&mut reference, held.as_ref(), &mut fds, &mut claims);
                     pending.extend(held);
+                    if let Err(code) = attached {
+                        return failure(pending, code);
+                    }
                     descriptors.push(reference);
                     payload_at += OOL_DESCRIPTOR;
                 }
@@ -988,8 +1006,12 @@ unsafe fn send(msg: *mut u8, send_size: u32, timeout: Option<u32>, descriptor_li
                     for name in names.chunks_exact(size_of::<Name>()) {
                         match export(word(name, 0), disposition) {
                             Ok((mut reference, held)) => {
-                                attach(&mut reference, held.as_ref(), &mut fds, &mut claims);
+                                let attached =
+                                    attach(&mut reference, held.as_ref(), &mut fds, &mut claims);
                                 pending.extend(held);
+                                if let Err(code) = attached {
+                                    return failure(pending, code);
+                                }
                                 array_rights.push(reference);
                             }
                             Err(code) => return failure(pending, code),
