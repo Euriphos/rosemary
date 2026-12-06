@@ -5,9 +5,12 @@
 //! here therefore begins with dispatch's [`Header`], so `xpc_retain`,
 //! `os_retain`, `dispatch_retain` and `objc_retain` all move one count.
 
+use std::collections::HashSet;
 use std::ffi::{CStr, CString, c_char};
 use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+
+use objc::class::Class;
 
 use crate::dispatch::object::{self as dispatch, Header, Kind};
 
@@ -81,7 +84,11 @@ impl Type {
 
     /// The address a guest's `XPC_TYPE_*` is.
     pub fn token(self) -> u64 {
-        &TYPE_TOKENS[self as usize] as *const u64 as u64
+        objc::class::ptr(self.class()) as u64
+    }
+
+    pub(super) fn class(self) -> &'static Class {
+        classes().types[self as usize]
     }
 
     pub fn from_token(token: u64) -> Option<Type> {
@@ -89,8 +96,47 @@ impl Type {
     }
 }
 
-/// One word per type; only the addresses matter.
-static TYPE_TOKENS: [u64; TYPES.len()] = [0; TYPES.len()];
+pub(super) struct Classes {
+    pub base: &'static Class,
+    types: [&'static Class; TYPES.len()],
+}
+
+static CLASSES: OnceLock<Classes> = OnceLock::new();
+static LIVE: OnceLock<Mutex<HashSet<Handle>>> = OnceLock::new();
+
+pub(super) fn classes() -> &'static Classes {
+    CLASSES.get_or_init(|| {
+        let base = register(objc::class::os_object_class(), c"OS_xpc_object");
+        let types = TYPES.map(|kind| {
+            let name = CString::new([b"OS_xpc_", kind.name().to_bytes()].concat())
+                .expect("XPC class names are C identifiers");
+            register(base, &name)
+        });
+        Classes { base, types }
+    })
+}
+
+pub(super) fn register(parent: &'static Class, name: &CStr) -> &'static Class {
+    let class = objc::class::allocate_pair(Some(parent), name, 0)
+        .unwrap_or_else(|| objc::fail!("xpc: class name already registered: {name:?}"));
+    objc::class::register_pair(class);
+    class
+}
+
+fn owns_handle(handle: Handle) -> bool {
+    LIVE.get().is_some_and(|live| lock(live).contains(&handle))
+}
+
+pub(crate) fn owns_object(handle: Handle, class: &'static Class) -> bool {
+    // Objective-C can allocate its own instance of one of these classes.
+    // Only XPC's constructors allocate the dispatch header and Rust payload.
+    CLASSES.get().is_some_and(|classes| {
+        class
+            .chain()
+            .any(|parent| std::ptr::eq(parent, classes.base))
+            && owns_handle(handle)
+    })
+}
 
 /// What an object holds.
 pub enum Value {
@@ -143,15 +189,28 @@ pub struct Object {
     pub value: Value,
 }
 
+impl Drop for Object {
+    fn drop(&mut self) {
+        let handle = self as *mut Object as Handle;
+        lock(
+            LIVE.get()
+                .expect("XPC objects are registered at construction"),
+        )
+        .remove(&handle);
+    }
+}
+
 /// An `xpc_object_t` as a guest holds it.
 pub type Handle = u64;
 
 /// A fresh object with one reference, which the caller owns.
 pub fn new(value: Value) -> Handle {
-    Box::into_raw(Box::new(Object {
-        header: Header::new(Kind::Xpc),
+    let handle = Box::into_raw(Box::new(Object {
+        header: Header::with_class(Kind::Xpc, value.kind().class()),
         value,
-    })) as Handle
+    })) as Handle;
+    lock(LIVE.get_or_init(Mutex::default)).insert(handle);
+    handle
 }
 
 /// An object the process owns for its whole life, as `XPC_BOOL_TRUE` and the
@@ -167,13 +226,12 @@ pub fn new_global(value: Value) -> Handle {
 ///
 /// # Safety
 ///
-/// `handle` is null or an object of this crate's dispatch or XPC modules, and
-/// stays alive for `'a`.
+/// `handle` is null, a tagged value, or a live object with a readable class pointer.
+/// An XPC object must stay alive for `'a`.
 pub unsafe fn get<'a>(handle: Handle) -> Option<&'a Object> {
-    // SAFETY: the caller's guarantee.
-    unsafe { dispatch::typed(handle, Kind::Xpc) }?;
-    // SAFETY: the kind check says the allocation is an `Object`.
-    Some(unsafe { &*(handle as *const Object) })
+    // SAFETY: membership identifies an allocation owned by XPC, and the caller
+    // keeps the object alive while borrowing it.
+    owns_handle(handle).then(|| unsafe { &*(handle as *const Object) })
 }
 
 /// The value `handle` holds.
@@ -186,15 +244,19 @@ pub unsafe fn value<'a>(handle: Handle) -> Option<&'a Value> {
 }
 
 pub fn retain(handle: Handle) -> Handle {
-    dispatch::retain(handle);
-    handle
+    if handle & 1 != 0 {
+        return handle;
+    }
+    crate::call_as_darwin!(objc::arc::retain(handle as objc::object::Id)) as Handle
 }
 
 /// # Safety
 ///
-/// `handle` is null or a live object whose reference the caller gives up.
+/// `handle` is null, a tagged value, or a live object whose reference the caller gives up.
 pub unsafe fn release(handle: Handle) {
-    unsafe { dispatch::release(handle) };
+    if handle & 1 == 0 {
+        crate::call_as_darwin!(objc::arc::release(handle as objc::object::Id));
+    }
 }
 
 /// The two booleans, which Darwin keeps as two global objects.
@@ -220,10 +282,11 @@ pub unsafe extern "C" fn xpc_release(object: Handle) {
 
 /// `xpc_type_t xpc_get_type(xpc_object_t)`.
 pub unsafe extern "C" fn xpc_get_type(object: Handle) -> u64 {
-    match unsafe { value(object) } {
-        Some(value) => value.kind().token(),
-        None => 0,
+    if object & 1 != 0 {
+        return 0;
     }
+    unsafe { objc::object::class_of(object as objc::object::Id) }
+        .map_or(0, |class| objc::class::ptr(class) as u64)
 }
 
 /// `const char *xpc_type_get_name(xpc_type_t)`.

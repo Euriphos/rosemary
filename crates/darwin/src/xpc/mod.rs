@@ -8,6 +8,9 @@ pub mod collection;
 pub mod connection;
 pub mod object;
 
+#[cfg(test)]
+mod tests;
+
 use std::ffi::{CStr, c_char};
 
 use collection::*;
@@ -143,31 +146,32 @@ exports::exports! {
         "xpc_connection_set_finalizer_f" => xpc_connection_set_finalizer_f,
         "xpc_connection_copy_entitlement_value" => xpc_connection_copy_entitlement_value,
     }
-    // `XPC_TYPE_*`, `XPC_BOOL_*` and `XPC_ERROR_*` are the addresses of these
-    // symbols, compared by the guest without a call.
-    data {
-        "__xpc_type_connection" => Type::Connection.token(),
-        "__xpc_type_endpoint" => Type::Endpoint.token(),
-        "__xpc_type_null" => Type::Null.token(),
-        "__xpc_type_bool" => Type::Bool.token(),
-        "__xpc_type_int64" => Type::Int64.token(),
-        "__xpc_type_uint64" => Type::Uint64.token(),
-        "__xpc_type_double" => Type::Double.token(),
-        "__xpc_type_date" => Type::Date.token(),
-        "__xpc_type_data" => Type::Data.token(),
-        "__xpc_type_string" => Type::String.token(),
-        "__xpc_type_uuid" => Type::Uuid.token(),
-        "__xpc_type_fd" => Type::Fd.token(),
-        "__xpc_type_shmem" => Type::Shmem.token(),
-        "__xpc_type_array" => Type::Array.token(),
-        "__xpc_type_dictionary" => Type::Dictionary.token(),
-        "__xpc_type_error" => Type::Error.token(),
-        "__xpc_bool_true" => bool_object(true),
-        "__xpc_bool_false" => bool_object(false),
-        "__xpc_error_connection_interrupted" => error_interrupted(),
-        "__xpc_error_connection_invalid" => error_invalid(),
-        "__xpc_error_termination_imminent" => error_termination_imminent(),
-        "__xpc_error_key_description" => ERROR_KEY_DESCRIPTION.address(),
-        "__xpc_event_key_name" => EVENT_KEY_NAME.address(),
+    constants in crate::library::XPC {
+        "_xpc_bool_true" => bool_object(true),
+        "_xpc_bool_false" => bool_object(false),
+        "_xpc_error_connection_interrupted" => error_interrupted(),
+        "_xpc_error_connection_invalid" => error_invalid(),
+        "_xpc_error_termination_imminent" => error_termination_imminent(),
+        "_xpc_error_key_description" => ERROR_KEY_DESCRIPTION.address(),
+        "_xpc_event_key_name" => EVENT_KEY_NAME.address(),
+        "_xpc_type_array" => Type::Array.token(),
+        "_xpc_type_base" => objc::class::ptr(classes().base) as u64,
+        "_xpc_type_bool" => Type::Bool.token(),
+        "_xpc_type_connection" => Type::Connection.token(),
+        "_xpc_type_data" => Type::Data.token(),
+        "_xpc_type_date" => Type::Date.token(),
+        "_xpc_type_dictionary" => Type::Dictionary.token(),
+        "_xpc_type_double" => Type::Double.token(),
+        "_xpc_type_endpoint" => Type::Endpoint.token(),
+        "_xpc_type_error" => Type::Error.token(),
+        "_xpc_type_fd" => Type::Fd.token(),
+        "_xpc_type_int64" => Type::Int64.token(),
+        "_xpc_type_null" => Type::Null.token(),
+        "_xpc_type_shmem" => Type::Shmem.token(),
+        "_xpc_type_string" => Type::String.token(),
+        "_xpc_type_uint64" => Type::Uint64.token(),
+        "_xpc_type_uuid" => Type::Uuid.token(),
+        "OBJC_CLASS_$_OS_xpc_object" => objc::class::ptr(classes().base) as u64,
+        "OBJC_METACLASS_$_OS_xpc_object" => objc::class::ptr(classes().base.metaclass()) as u64,
     }
 }
