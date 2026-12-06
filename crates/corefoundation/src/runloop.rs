@@ -230,9 +230,17 @@ pub struct Observer {
     info: usize,
     valid: AtomicBool,
     _handler: OwnedBlock,
-    // An NSRunLoop ordered perform can observe an active mode, but does not
-    // keep the mode runnable by itself.
-    ordered_context: Option<Arc<dyn Send + Sync>>,
+    role: ObserverRole,
+}
+
+enum ObserverRole {
+    /// Existing clients that use an observer as a source of work in this loop.
+    Running,
+    /// Only observe a turn that actually takes place.
+    Passive,
+    Ordered {
+        _context: Arc<dyn Send + Sync>,
+    },
 }
 
 // SAFETY: as [`Source`].
@@ -649,7 +657,7 @@ impl RunLoop {
             modes.get(name).is_some_and(|m| {
                 m.observers
                     .iter()
-                    .any(|o| o.is_valid() && o.ordered_context.is_none())
+                    .any(|o| o.is_valid() && matches!(o.role, ObserverRole::Running))
             })
         })
     }
@@ -680,6 +688,16 @@ impl RunLoop {
 
     /// Run `mode` for at most `seconds`, as `CFRunLoopRunInMode` does.
     pub fn run_in_mode(&self, mode: &str, seconds: f64, return_after_source: bool) -> i32 {
+        let services_main_queue = self.services_main_queue(mode);
+        // Apple's CFRunLoopRunSpecific does not enter an empty mode. A passive
+        // observer must not receive ENTRY or EXIT if the loop never started.
+        if !services_main_queue
+            && self.is_empty(mode)
+            && !self.has_queued_blocks(mode)
+            && !self.has_observer(mode)
+        {
+            return result::FINISHED;
+        }
         /// Pops the mode [`RunLoop::run_in_mode`] pushed, on every way out.
         struct Running<'a>(&'a Mutex<Vec<String>>);
         impl Drop for Running<'_> {
@@ -698,7 +716,6 @@ impl RunLoop {
             true => Instant::now().checked_add(Duration::from_secs_f64(seconds.min(1e9))),
             false => None,
         };
-        let services_main_queue = self.services_main_queue(mode);
 
         loop {
             if self.stopped.swap(false, Ordering::AcqRel) {
@@ -919,7 +936,26 @@ pub fn new_observer_owning(
         callback,
         info,
         handler,
-        None,
+        ObserverRole::Running,
+    )
+}
+
+/// An observer of an already active mode, without extending its lifetime.
+pub fn new_passive_observer(
+    activities: u32,
+    repeats: bool,
+    order: i32,
+    callback: ObserverCallback,
+    info: usize,
+) -> Arc<Observer> {
+    build_observer(
+        activities,
+        repeats,
+        order as isize,
+        Some(callback),
+        info,
+        OwnedBlock::NONE,
+        ObserverRole::Passive,
     )
 }
 
@@ -938,7 +974,7 @@ pub fn new_ordered_observer<T: Send + Sync + 'static>(
         Some(callback),
         Arc::as_ptr(&context) as usize,
         OwnedBlock::NONE,
-        Some(context),
+        ObserverRole::Ordered { _context: context },
     )
 }
 
@@ -949,7 +985,7 @@ fn build_observer(
     callback: Option<ObserverCallback>,
     info: usize,
     handler: OwnedBlock,
-    context: Option<Arc<dyn Send + Sync>>,
+    role: ObserverRole,
 ) -> Arc<Observer> {
     let observer = Arc::new(Observer {
         activities,
@@ -959,7 +995,7 @@ fn build_observer(
         info,
         valid: AtomicBool::new(true),
         _handler: handler,
-        ordered_context: context,
+        role,
     });
     note(Arc::as_ptr(&observer));
     observer
