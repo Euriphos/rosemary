@@ -31,6 +31,24 @@ pub(super) unsafe extern "C" fn selection_direction(window: Id, _sel: Sel) -> us
     window_of(window).key_view_direction as usize
 }
 
+pub(super) unsafe extern "C" fn autorecalculates(window: Id, _sel: Sel) -> u8 {
+    u8::from(window_of(window).autorecalculates_key_view_loop)
+}
+
+pub(super) unsafe extern "C" fn set_autorecalculates(window: Id, _sel: Sel, enabled: u8) {
+    window_of(window).autorecalculates_key_view_loop = enabled != 0;
+}
+
+pub(super) unsafe extern "C" fn recalculate_if_needed(window: Id, _sel: Sel) {
+    let needed = {
+        let window = window_of(window);
+        window.autorecalculates_key_view_loop && window.key_view_loop_dirty
+    };
+    if needed {
+        unsafe { send_void(window, "recalculateKeyViewLoop") };
+    }
+}
+
 struct Holding(Id);
 
 impl Holding {
@@ -71,6 +89,11 @@ unsafe fn object(receiver: Id, selector: &str) -> Id {
     unsafe { darwin::call_as_darwin!(send(receiver, objc::sel::get(selector))) }
 }
 
+unsafe fn send_void(receiver: Id, selector: &str) {
+    let send: unsafe extern "C" fn(Id, Sel) = unsafe { std::mem::transmute(objc::msg::entry()) };
+    unsafe { darwin::call_as_darwin!(send(receiver, objc::sel::get(selector))) };
+}
+
 unsafe fn flag(receiver: Id, selector: &str) -> bool {
     let send: unsafe extern "C" fn(Id, Sel) -> u8 =
         unsafe { std::mem::transmute(objc::msg::entry()) };
@@ -103,6 +126,7 @@ unsafe fn make_first_responder(window: Id, candidate: Id) {
 
 unsafe fn select(window: Id, from: Id, direction: Direction) {
     let from = Holding::retain(from);
+    unsafe { send_void(window, "_recalculateKeyViewLoopIfNeeded") };
     let neighbor = direction.neighbor();
     if from.0.is_null() || !unsafe { responds(from.0, neighbor) } {
         return;
