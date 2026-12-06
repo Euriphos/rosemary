@@ -314,7 +314,7 @@ mod tests {
             .map(|index| message.take_fd(index + 1).expect("receive queue descriptor"))
             .collect();
         // SAFETY: the descriptors just taken, for the socket bound to `address`.
-        let adopted = unsafe { Receiver::adopt(fd, -1, Vec::new(), true, address, queue) }
+        let adopted = unsafe { Receiver::adopt(fd, -1, Vec::new(), true, address, queue, None) }
             .expect("adopt receive right");
         drop(message);
         send(address, b"after", &[]).expect("send");
