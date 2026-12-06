@@ -1,0 +1,46 @@
+name: Intel Apple library reload acceptance control
+on:
+  push:
+    branches:
+      - qa/private-library-reload-intel
+    paths:
+      - .github/workflows/macos-private-library-reload.yml
+      - .github/qa/private-library-reload/**
+permissions:
+  contents: read
+jobs:
+  apple-reload:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Run exact two-generation reload fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          results="$RUNNER_TEMP/private-reload"
+          mkdir -p "$results"
+          {
+            git rev-parse HEAD
+            uname -m
+            sw_vers
+            clang --version
+          } | tee "$results/host.txt"
+          test "$(uname -m)" = x86_64
+          cd .github/qa/private-library-reload
+          shasum -a 256 build.sh run.py guest.c library.c system-stub.c > "$results/source.sha256"
+          bash build.sh 2>&1 | tee "$results/build.log"
+          file build/* | tee "$results/file.txt"
+          otool -L build/* | tee "$results/dependencies.txt"
+          tar -czf "$results/compiled-x86_64-reload.tar.gz" -C build guest reload-1.dylib reload-2.dylib
+          (cd "$results" && shasum -a 256 compiled-x86_64-reload.tar.gz > compiled.sha256)
+          python3 run.py 2>&1 | tee "$results/apple.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: macos-private-library-reload
+          path: ${{ runner.temp }}/private-reload
+          if-no-files-found: error
+          retention-days: 7
