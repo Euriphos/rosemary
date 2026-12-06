@@ -17,7 +17,7 @@ pub(crate) struct CgRect {
 
 impl CgRect {
     /// The thirty-two bytes the guest expects in its hidden buffer, in order.
-    fn to_le_bytes(self) -> [u8; 32] {
+    pub(crate) fn to_le_bytes(self) -> [u8; 32] {
         let mut out = [0u8; 32];
         for (i, v) in [self.x, self.y, self.width, self.height].iter().enumerate() {
             out[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
