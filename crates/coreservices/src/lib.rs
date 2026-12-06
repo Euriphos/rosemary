@@ -26,3 +26,8 @@ exports::group! {
     textencoding,
     uti,
 }
+
+/// The pointer-typed data globals exported through CoreServices.
+pub fn data_symbols() -> Vec<(String, u64)> {
+    corefoundation::base::string_globals(&[("_kUTTagClassNSPboardType", uti::NSPBOARD_TYPE)])
+}
