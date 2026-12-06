@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::CString;
 use std::ops::Range;
@@ -52,6 +53,7 @@ pub struct Image {
     unloading: AtomicBool,
     /// Keeps the image present while its load callbacks and constructors run.
     initializing: AtomicBool,
+    failed: AtomicBool,
     /// Order of constructor entry, including images whose initialization failed.
     init_started: AtomicU64,
     initialized: AtomicU64,
@@ -70,6 +72,10 @@ pub struct Image {
 impl Image {
     fn file_matches(&self, path: &str) -> bool {
         self.path == path || self.identity.matches(path)
+    }
+
+    fn reusable(&self) -> bool {
+        !self.unloading.load(Ordering::Acquire) && !self.failed.load(Ordering::Acquire)
     }
 
     fn dependencies(&self) -> impl Iterator<Item = &'static Image> + '_ {
@@ -139,6 +145,35 @@ struct SharedSpace(MmapSpace);
 // SAFETY: see the type note.
 unsafe impl Sync for SharedSpace {}
 unsafe impl Send for SharedSpace {}
+
+/// Normal dyld opens and closes serialize through callbacks, distinct from
+/// the image-list writer. The same guest thread may reenter either API from
+/// a constructor or finalizer. RTLD_NOLOAD bypasses this lock.
+static API: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    static API_HELD: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) struct ApiGuard(Option<std::sync::MutexGuard<'static, ()>>);
+
+pub(crate) fn lock_api() -> ApiGuard {
+    if API_HELD.with(Cell::get) {
+        return ApiGuard(None);
+    }
+    let held = API.lock().unwrap_or_else(|e| e.into_inner());
+    API_HELD.with(|state| state.set(true));
+    ApiGuard(Some(held))
+}
+
+impl Drop for ApiGuard {
+    fn drop(&mut self) {
+        if let Some(held) = self.0.take() {
+            API_HELD.with(|state| state.set(false));
+            drop(held);
+        }
+    }
+}
 
 /// Every image `dlopen` has produced and `dlclose` has not unloaded, in load order.
 static IMAGES: Mutex<Vec<&'static Image>> = Mutex::new(Vec::new());
@@ -525,8 +560,7 @@ impl machish::resolve::SymbolProvider for LoadedImages {
         requested_paths(request, selected_path)
             .find_map(|path| {
                 find(|image| {
-                    (!image.unloading.load(Ordering::Acquire) && image.file_matches(&path))
-                        .then_some(image.handle)
+                    (image.reusable() && image.file_matches(&path)).then_some(image.handle)
                 })
             })
             .or_else(|| {
@@ -537,7 +571,7 @@ impl machish::resolve::SymbolProvider for LoadedImages {
                     snapshot()
                         .into_iter()
                         .filter(|image| {
-                            !image.unloading.load(Ordering::Acquire)
+                            image.reusable()
                                 && image.install_name.as_deref() == Some(request.install_name)
                         })
                         .map(|image| image.handle),
@@ -559,10 +593,8 @@ impl machish::resolve::SymbolProvider for LoadedImages {
         header: u64,
         sym: &machish::fixups::SymbolRef<'_>,
     ) -> Option<(machish::resolve::Resolved, Option<u64>)> {
-        find(|image| {
-            (image.handle == header && !image.unloading.load(Ordering::Acquire)).then_some(image)
-        })
-        .and_then(|image| resolve_loaded_with_owner(image, sym.name, 0))
+        find(|image| (image.handle == header && image.reusable()).then_some(image))
+            .and_then(|image| resolve_loaded_with_owner(image, sym.name, 0))
     }
 
     fn resolve(&self, sym: &machish::fixups::SymbolRef<'_>) -> Option<machish::resolve::Resolved> {
@@ -577,7 +609,7 @@ impl machish::resolve::SymbolProvider for LoadedImages {
             return None;
         }
         find(|image| {
-            if image.unloading.load(Ordering::Acquire) || !image.global.load(Ordering::Acquire) {
+            if !image.reusable() || !image.global.load(Ordering::Acquire) {
                 return None;
             }
             resolve_loaded_with_owner(image, sym.name, 0)
@@ -1208,6 +1240,7 @@ pub fn open(path: &str) -> std::result::Result<u64, String> {
 }
 
 fn open_with_visibility(path: &str, global: bool) -> std::result::Result<u64, String> {
+    let _api = lock_api();
     let synthetic = synthetic::find(path);
     let Some(resolved) = real_path(path, synthetic) else {
         let library = synthetic.ok_or_else(|| format!("no such file: {path}"))?;
@@ -1373,6 +1406,7 @@ fn open_with<S: MachSpec + 'static>(
     flavor: Flavor,
     global: bool,
 ) -> std::result::Result<u64, String> {
+    let exec = crate::exec::active().ok_or_else(|| "no execution backend is active".to_string())?;
     let (root, new) = link(resolved, bytes, spec, flavor, global, true)?;
     if new.is_empty() {
         return Ok(root.handle);
@@ -1383,8 +1417,7 @@ fn open_with<S: MachSpec + 'static>(
             .filter_map(|image| image.report.root().cloned())
             .collect(),
     };
-    let exec = crate::exec::active().ok_or_else(|| "no execution backend is active".to_string())?;
-    let result = (|| {
+    let result: Result<u64, String> = (|| {
         crate::tls::register(&report, exec.engine());
         exec.realize_loaded_objc(&report)
             .map_err(|e| format!("{resolved}: objc: {e}"))?;
@@ -1405,6 +1438,11 @@ fn open_with<S: MachSpec + 'static>(
     let reclaim = {
         let images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
         for image in new {
+            // A failed initialization can still have an independently held
+            // NOLOAD reference. It must not become a provider of new opens.
+            if result.is_err() && image.initialized.load(Ordering::Acquire) == 0 {
+                image.failed.store(true, Ordering::Release);
+            }
             image.initializing.store(false, Ordering::Release);
         }
         if result.is_err() {
@@ -1615,6 +1653,7 @@ fn link<S: MachSpec + 'static>(
                     refs: AtomicUsize::new(usize::from(index == 0)),
                     unloading: AtomicBool::new(false),
                     initializing: AtomicBool::new(initialize),
+                    failed: AtomicBool::new(false),
                     init_started: AtomicU64::new(0),
                     initialized: AtomicU64::new(0),
                     announced: AtomicBool::new(false),
@@ -1662,10 +1701,12 @@ fn link<S: MachSpec + 'static>(
             // Runtime binding repairs may have changed the slot after machish
             // recorded its provider. Retain the final address's owner as well.
             .into_iter()
-            .chain(new.iter().chain(images.iter()).copied().find(|other| {
-                !other.unloading.load(Ordering::Acquire)
-                    && region_of(other, binding.resolved).is_some()
-            }));
+            .chain(
+                new.iter()
+                    .chain(images.iter())
+                    .copied()
+                    .find(|other| other.reusable() && region_of(other, binding.resolved).is_some()),
+            );
             for target in target {
                 if !std::ptr::eq(target, *image)
                     && !bound.iter().any(|other| std::ptr::eq(*other, target))
@@ -1751,10 +1792,7 @@ fn never_unloadable(report: &LinkReport) -> bool {
 /// Keep the image at `handle` for the life of the process.
 fn pin(handle: u64) {
     let images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(image) = images
-        .iter()
-        .find(|i| i.handle == handle && !i.unloading.load(Ordering::Acquire))
-    {
+    if let Some(image) = images.iter().find(|i| i.handle == handle && i.reusable()) {
         image.pinned.store(true, Ordering::Release);
     }
 }
@@ -1763,7 +1801,7 @@ fn reuse(images: &[&'static Image], path: &str, global: bool) -> Option<&'static
     let image = images
         .iter()
         .copied()
-        .find(|image| !image.unloading.load(Ordering::Acquire) && image.file_matches(path))?;
+        .find(|image| image.reusable() && image.file_matches(path))?;
     image.refs.fetch_add(1, Ordering::Relaxed);
     if global {
         image.global.store(true, Ordering::Release);
@@ -1787,6 +1825,7 @@ pub(crate) fn linked_images(root: &'static Image) -> Vec<&'static Image> {
 
 /// `dlclose(handle)`.
 fn close(handle: u64) -> std::result::Result<(), String> {
+    let _api = lock_api();
     if handle == global_handle() || handle == RTLD_MAIN_ONLY || native_handle(handle).is_some() {
         return Ok(());
     }
@@ -2429,7 +2468,7 @@ impl Scope {
         }
         let resolved = resolve_path(install_name);
         if let Some(image) = find(|image| {
-            (!image.unloading.load(Ordering::Acquire)
+            (image.reusable()
                 && resolved.as_ref().map_or_else(
                     || {
                         image.install_name.as_deref() == Some(install_name)
@@ -3115,7 +3154,7 @@ fn loaded_handle(path: &str, keep_alive: bool) -> Option<u64> {
         // transition. A returned header must not be concurrently unmapped.
         let images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
         images.iter().find_map(|i| {
-            if i.unloading.load(Ordering::Acquire) {
+            if !i.reusable() {
                 return None;
             }
             if !i.file_matches(&resolved) {
@@ -3926,6 +3965,7 @@ pub(crate) mod entry {
     ///
     /// `path` is null or NUL-terminated.
     pub unsafe extern "C" fn dlopen(path: *const c_char, mode: i32) -> *mut c_void {
+        let _api = (mode & RTLD_NOLOAD == 0).then(super::lock_api);
         let first_only = mode & super::RTLD_FIRST != 0;
         if path.is_null() {
             super::clear_error();
@@ -4164,6 +4204,7 @@ pub(crate) mod entry {
         if options & RETURN_ONLY_IF_LOADED != 0 {
             return super::loaded_handle(&path, true).unwrap_or(0);
         }
+        let _api = super::lock_api();
         // A companion can already be mapped by another link. Do not map it
         // again or run its constructors twice. Synthetic libraries still go
         // through open() so their optional re-exports are loaded as before.
@@ -4497,6 +4538,30 @@ pub fn library_of(name: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn api_lock_is_recursive_and_serializes_other_threads() {
+        use std::{sync::mpsc, time::Duration};
+
+        let outer = lock_api();
+        let nested = lock_api();
+        drop(nested);
+        std::thread::scope(|threads| {
+            let (enter, entered) = mpsc::channel();
+            let (done, finished) = mpsc::channel();
+            threads.spawn(move || {
+                enter.send(()).unwrap();
+                let _api = lock_api();
+                done.send(()).unwrap();
+            });
+            let entered = entered.recv_timeout(Duration::from_secs(2));
+            let early = finished.recv_timeout(Duration::from_millis(50));
+            drop(outer);
+            entered.unwrap();
+            assert!(early.is_err());
+            finished.recv_timeout(Duration::from_secs(2)).unwrap();
+        });
+    }
+
     use super::*;
     use crate::abi::{Classification, Lookup};
 
