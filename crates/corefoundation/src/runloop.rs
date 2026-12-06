@@ -1,7 +1,7 @@
 use std::any::TypeId;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -288,6 +288,12 @@ struct Mode {
 }
 
 pub struct RunLoop {
+    /// Persistent CF ownership: the thread's loop, plus CFRetain and scoped
+    /// holds such as an external callback registration. Temporary Rust Arc
+    /// clones for delivery are not CF retains.
+    retains: AtomicUsize,
+    /// Explicit CFRetain calls, independent of holds owned by Rust guards.
+    guest_retains: AtomicUsize,
     modes: Mutex<BTreeMap<String, Mode>>,
     /// What `kCFRunLoopCommonModes` stands for: the modes in the set, and every
     /// item added under the alias, which a mode joining the set later receives.
@@ -321,6 +327,8 @@ pub mod result {
 impl RunLoop {
     fn new() -> RunLoop {
         RunLoop {
+            retains: AtomicUsize::new(1),
+            guest_retains: AtomicUsize::new(0),
             modes: Mutex::new(BTreeMap::new()),
             common: Mutex::new(Common {
                 names: vec![DEFAULT_MODE.to_string()],
@@ -805,6 +813,85 @@ impl RunLoop {
     }
 }
 
+/// One published retain on a run loop, together with the Arc that keeps it
+/// live. Borrow or clone the Arc for short-lived work; neither modifies CF's
+/// reference count. Creating a second guard is a second CF ownership claim.
+pub struct RetainedRunLoop(Arc<RunLoop>);
+
+impl RetainedRunLoop {
+    pub fn new(loop_: Arc<RunLoop>) -> Self {
+        loop_.retains.fetch_add(1, Ordering::Relaxed);
+        Self(loop_)
+    }
+
+    pub fn as_arc(&self) -> &Arc<RunLoop> {
+        &self.0
+    }
+}
+
+impl Drop for RetainedRunLoop {
+    fn drop(&mut self) {
+        self.0.retains.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn run_loop_handle(pointer: CFTypeRef) -> Option<*const RunLoop> {
+    is_noted::<RunLoop>(pointer as usize).then_some(pointer.cast())
+}
+
+/// # Safety
+///
+/// The caller has a live CF object, including borrowed RunLoop Get results.
+pub(crate) unsafe fn cf_retain(pointer: CFTypeRef) {
+    let Some(pointer) = run_loop_handle(pointer) else {
+        return;
+    };
+    // SAFETY: this live handle originated at Arc::as_ptr; the new C ownership
+    // reference keeps it live even after the canonical TLS reference drops.
+    unsafe { Arc::increment_strong_count(pointer) };
+    let loop_ = unsafe { &*pointer };
+    loop_.retains.fetch_add(1, Ordering::Relaxed);
+    loop_.guest_retains.fetch_add(1, Ordering::Release);
+}
+
+/// # Safety
+///
+/// A live CF object. A run-loop release may consume a prior CFRetain only,
+/// not the loop's canonical thread owner or another framework's Rust guard.
+pub(crate) unsafe fn cf_release(pointer: CFTypeRef) {
+    let Some(pointer) = run_loop_handle(pointer) else {
+        return;
+    };
+    let loop_ = unsafe { &*pointer };
+    let mut count = loop_.guest_retains.load(Ordering::Acquire);
+    while count > 0 {
+        match loop_.guest_retains.compare_exchange_weak(
+            count,
+            count - 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                loop_.retains.fetch_sub(1, Ordering::Relaxed);
+                // SAFETY: this consumes one C reference counted by CFRetain.
+                unsafe { Arc::decrement_strong_count(pointer) };
+                break;
+            }
+            Err(now) => count = now,
+        }
+    }
+}
+
+/// # Safety
+///
+/// The caller has a live CF object.
+pub(crate) unsafe fn cf_retain_count(pointer: CFTypeRef) -> Option<isize> {
+    let pointer = run_loop_handle(pointer)?;
+    // Short-lived Rust snapshots can still keep a borrowed object live after
+    // a thread's final permanent owner releases it.
+    Some(unsafe { &*pointer }.retains.load(Ordering::Relaxed).max(1) as isize)
+}
+
 /// Build an observer.
 pub fn new_observer(
     activities: u32,
@@ -1044,7 +1131,21 @@ fn build_timer(
 
 thread_local! {
     /// This thread's run loop, made on the first `CFRunLoopGetCurrent`.
-    static CURRENT: std::cell::OnceCell<Arc<RunLoop>> = const { std::cell::OnceCell::new() };
+    static CURRENT: std::cell::OnceCell<Current> = const { std::cell::OnceCell::new() };
+}
+
+struct Current {
+    loop_: Arc<RunLoop>,
+    /// Main has its permanent owner in MAIN, not a second one here.
+    worker: bool,
+}
+
+impl Drop for Current {
+    fn drop(&mut self) {
+        if self.worker {
+            self.loop_.retains.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// The main thread's, which `CFRunLoopGetMain` answers from any thread.
@@ -1060,10 +1161,12 @@ pub fn current() -> Arc<RunLoop> {
     let on_main = || unsafe { darwin::pthread::main_np() } != 0;
     CURRENT
         .try_with(|cell| {
-            Arc::clone(cell.get_or_init(|| match on_main() {
-                true => main(),
-                false => fresh(),
-            }))
+            let current = cell.get_or_init(|| {
+                let worker = !on_main();
+                let loop_ = if worker { fresh() } else { main() };
+                Current { loop_, worker }
+            });
+            Arc::clone(&current.loop_)
         })
         .unwrap_or_else(|_| {
             // Asked from a destructor as the thread exits - a guest's `atexit`
@@ -1115,6 +1218,35 @@ fn fresh() -> Arc<RunLoop> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn cf_and_framework_retains_are_counted_but_temporary_arc_snapshots_are_not() {
+        use crate::api::{CFGetRetainCount, CFRelease, CFRetain, CFRunLoopGetCurrent};
+        let (handle, registration) = std::thread::spawn(|| unsafe {
+            let handle = CFRunLoopGetCurrent();
+            let snapshot = current();
+            let duplicate_snapshot = Arc::clone(&snapshot);
+            assert_eq!(CFGetRetainCount(handle), 1);
+            let registration = RetainedRunLoop::new(snapshot);
+            assert_eq!(CFGetRetainCount(handle), 2);
+            assert_eq!(CFRetain(handle), handle);
+            assert_eq!(CFGetRetainCount(handle), 3);
+            drop(duplicate_snapshot);
+            assert_eq!(CFGetRetainCount(handle), 3);
+            (handle as usize, registration)
+        })
+        .join()
+        .unwrap();
+        let pointer = handle as CFTypeRef;
+        assert!(is_noted::<RunLoop>(handle));
+        // The worker is gone; guest and framework references retain it until
+        // they are independently released from this other thread.
+        assert_eq!(unsafe { CFGetRetainCount(pointer) }, 2);
+        drop(registration);
+        assert_eq!(unsafe { CFGetRetainCount(pointer) }, 1);
+        unsafe { CFRelease(pointer) };
+        assert!(!is_noted::<RunLoop>(handle));
+    }
 
     #[test]
     fn a_mode_returns_finished_after_its_last_timer_fires_without_a_pending_wakeup() {
