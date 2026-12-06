@@ -52,6 +52,8 @@ pub struct Image {
     unloading: AtomicBool,
     /// Keeps the image present while its load callbacks and constructors run.
     initializing: AtomicBool,
+    /// Order of constructor entry, including images whose initialization failed.
+    init_started: AtomicU64,
     initialized: AtomicU64,
     /// Add notices have been published to registered image observers.
     announced: AtomicBool,
@@ -1393,11 +1395,10 @@ fn open_with<S: MachSpec + 'static>(
         exec.run_loaded_load_methods(&report)
             .map_err(|e| format!("{resolved}: objc +load: {e}"))?;
         for image in initialization_order(&new) {
+            let order = NEXT_INITIALIZATION.fetch_add(1, Ordering::Relaxed);
+            image.init_started.store(order, Ordering::Release);
             run_initializers(image)?;
-            image.initialized.store(
-                NEXT_INITIALIZATION.fetch_add(1, Ordering::Relaxed),
-                Ordering::Release,
-            );
+            image.initialized.store(order, Ordering::Release);
         }
         Ok(root.handle)
     })();
@@ -1614,6 +1615,7 @@ fn link<S: MachSpec + 'static>(
                     refs: AtomicUsize::new(usize::from(index == 0)),
                     unloading: AtomicBool::new(false),
                     initializing: AtomicBool::new(initialize),
+                    init_started: AtomicU64::new(0),
                     initialized: AtomicU64::new(0),
                     announced: AtomicBool::new(false),
                     objc_announced: AtomicBool::new(false),
@@ -1840,7 +1842,7 @@ fn mark_unreachable(images: &[&'static Image]) -> Vec<&'static Image> {
         .copied()
         .filter(|image| !live.contains(&identity(image)))
         .collect();
-    reclaim.sort_by_key(|image| std::cmp::Reverse(image.initialized.load(Ordering::Relaxed)));
+    reclaim.sort_by_key(|image| std::cmp::Reverse(image.init_started.load(Ordering::Relaxed)));
     for image in &reclaim {
         image.unloading.store(true, Ordering::Release);
     }
@@ -5279,6 +5281,40 @@ mod tests {
         release(second).unwrap();
         assert!(!mapped(second) && !mapped(shared));
         assert!(Scope::of_handle(shared.handle).is_none());
+
+        // A failed parent's registered cleanup runs before its initialized
+        // dependency, even though the parent's terminator is not eligible.
+        let failed = local(&left);
+        let dependency = linked_images(failed)[1];
+        dependency.init_started.store(1, Ordering::Release);
+        dependency.initialized.store(1, Ordering::Release);
+        failed.init_started.store(2, Ordering::Release);
+        static CLEANUP_ORDER: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn record_cleanup(arg: *mut libc::c_void) {
+            CLEANUP_ORDER
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prior| {
+                    Some(10 * prior + arg as usize)
+                })
+                .unwrap();
+        }
+        // Register dependency last to ensure this is image order, not
+        // simply the process-global reverse registration order.
+        darwin::exit::register(
+            record_cleanup,
+            1_usize as *mut _,
+            failed.handle,
+            failed.handle,
+        );
+        darwin::exit::register(
+            record_cleanup,
+            2_usize as *mut _,
+            dependency.handle,
+            dependency.handle,
+        );
+        release(failed).unwrap();
+        assert_eq!(CLEANUP_ORDER.load(Ordering::Acquire), 12);
+        assert!(failed.with_memory(|_| ()).is_none());
+        assert!(dependency.with_memory(|_| ()).is_none());
 
         // Both forms of NSAddImage expose a directly queried local image and
         // keep it alive independently of the original ordinary reference.
