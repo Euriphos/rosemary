@@ -59,8 +59,16 @@ impl Dispatch<wl_output::WlOutput, ()> for Client {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_output::Event::Mode { refresh, .. } = event {
-            client.refresh.insert(output.id().protocol_id(), refresh);
+        match event {
+            wl_output::Event::Mode { refresh, .. } => {
+                client.refresh.insert(output.id().protocol_id(), refresh);
+            }
+            wl_output::Event::Geometry {
+                physical_width,
+                physical_height,
+                ..
+            } => assert!(physical_width > 0 && physical_height > 0),
+            _ => {}
         }
     }
 }

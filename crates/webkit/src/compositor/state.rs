@@ -269,6 +269,23 @@ fn start(
     Ok((event_loop, state, sender))
 }
 
+/// WebKitGTK divides the pixel diagonal by the physical diagonal for the
+/// page's DPI. A zero-sized output can leave the page with an infinite scale
+/// even after it moves to a real monitor. Use 96 dpi until a size is known.
+fn output_properties(mode: Mode, measured: Option<(u32, u32)>) -> PhysicalProperties {
+    let millimetres = |pixels: i32| (f64::from(pixels) * 25.4 / 96.0).round().max(1.0) as i32;
+    let size = match measured {
+        Some((width, height)) if width > 0 && height > 0 => (width as i32, height as i32),
+        _ => (millimetres(mode.size.w), millimetres(mode.size.h)),
+    };
+    PhysicalProperties {
+        size: size.into(),
+        subpixel: Subpixel::Unknown,
+        make: "Rosemary".to_string(),
+        model: "WebKit".to_string(),
+    }
+}
+
 impl State {
     fn new(
         display: DisplayHandle,
@@ -320,19 +337,11 @@ impl State {
             })
             .ok();
         let pointer = seat.add_pointer();
-        let output = Output::new(
-            "rosemary".to_string(),
-            PhysicalProperties {
-                size: (0, 0).into(),
-                subpixel: Subpixel::Unknown,
-                make: "Rosemary".to_string(),
-                model: "WebKit".to_string(),
-            },
-        );
         let mode = Mode {
             size: (1920, 1080).into(),
             refresh: 60_000,
         };
+        let output = Output::new("rosemary".to_string(), output_properties(mode, None));
         output.change_current_state(
             Some(mode),
             Some(Transform::Normal),
@@ -851,24 +860,20 @@ impl State {
         if !seen(&self.connectors) {
             self.connectors = monitor::connectors();
         }
-        let (width_mm, height_mm) =
-            monitor::physical_size(&self.connectors, &monitor).unwrap_or((0, 0));
+        let mode = Mode {
+            size: (monitor.width.max(1), monitor.height.max(1)).into(),
+            refresh: monitor.refresh as i32,
+        };
+        let properties =
+            output_properties(mode, monitor::physical_size(&self.connectors, &monitor));
+        let (width_mm, height_mm) = (properties.size.w, properties.size.h);
         let output = Output::new(
             monitor
                 .name
                 .clone()
                 .unwrap_or_else(|| "rosemary".to_string()),
-            PhysicalProperties {
-                size: (width_mm as i32, height_mm as i32).into(),
-                subpixel: Subpixel::Unknown,
-                make: "Rosemary".to_string(),
-                model: "WebKit".to_string(),
-            },
+            properties,
         );
-        let mode = Mode {
-            size: (monitor.width.max(1), monitor.height.max(1)).into(),
-            refresh: monitor.refresh as i32,
-        };
         output.change_current_state(
             Some(mode),
             Some(Transform::Normal),

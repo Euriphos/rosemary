@@ -2253,6 +2253,55 @@ mod tests {
 
     #[test]
     #[ignore = "requires WebKitGTK and a private compositor; run alone"]
+    fn a_page_has_a_usable_viewport_before_its_view_is_shown() {
+        crate::bootstrap();
+        let frame = NSRect {
+            origin: foundation::geometry::NSPoint { x: 0.0, y: 0.0 },
+            size: foundation::geometry::NSSize {
+                width: 320.0,
+                height: 240.0,
+            },
+        };
+        let class = objc::class::lookup(c"WKWebView").unwrap();
+        let view = objc::object::create_instance(class, 0);
+        // SAFETY: a newly allocated view, its own GTK widget, and a static page.
+        unsafe {
+            let view = init_with_frame(view, objc::sel::get("initWithFrame:"), frame);
+            let (engine, gtk) = gtk_of(view).expect("WebKitGTK must start");
+            let surface = with_object(view, |v| v.surface).unwrap();
+            engine.compositor.send(Command::Configure {
+                surface,
+                width: 320,
+                height: 240,
+                scale: 1.0,
+                suspended: true,
+                monitor: Some(Monitor {
+                    name: Some("Virtual-0".to_owned()),
+                    width: 1100,
+                    height: 760,
+                    refresh: 60_000,
+                }),
+                dmabuf: false,
+            });
+            let page = c"<script>document.title = [innerWidth,innerHeight,devicePixelRatio].join(',')</script>";
+            (engine.api.webkit_web_view_load_html)(gtk, page.as_ptr(), std::ptr::null());
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                while (engine.api.g_main_context_iteration)(std::ptr::null_mut(), 0) != 0 {}
+                let title = gtk::text((engine.api.webkit_web_view_get_title)(gtk));
+                if !title.is_empty() {
+                    assert_eq!(title, "320,240,1");
+                    break;
+                }
+                assert!(Instant::now() < deadline, "page did not set its title");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            objc::arc::release(view);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires WebKitGTK and a private compositor; run alone"]
     fn load_request_sends_custom_headers_to_http_server() {
         let thread = std::thread::Builder::new();
         // Match the app fiber size only where WebKit can switch stacks.
